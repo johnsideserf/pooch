@@ -12,8 +12,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use super::small;
 
-/// Room for two million answers, more than somebody can make necessary in a
-/// week of writing without a pause.
+/// Room for two million answers about two nodes. Somebody with two devices
+/// who never stops writing can fill it in about four days.
 const MOST: usize = 64 << 20;
 
 /// At most what one about two nodes takes: 13 bytes in a table that may be
