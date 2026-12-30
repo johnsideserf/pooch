@@ -519,7 +519,7 @@ Pop-up rooms (protocol-outline §17): a host starts a temporary room with one cl
 - **A recovery code is as good as the account** (spike 17). Whoever finds it can take the account over, and whoever skipped it can lose the account to a stolen device.
 - **Social recovery, if it is built, depends on guardians.** Colluding guardians can take over an identity. Absent guardians mean a lost one.
 - **A hand-rolled log and conflict layer is new code with no audit.** It needs an external review before 1.0.
-- **Legal exposure for hosts** depends on their jurisdiction. Get a lawyer check before launch (DD §7).
+- **Legal exposure for hosts** depends on their jurisdiction. No lawyer has looked at it yet (DD §7).
 
 ## 9. Out of scope
 

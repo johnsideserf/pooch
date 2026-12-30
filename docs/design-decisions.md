@@ -124,7 +124,7 @@ A page on pooch.chat written for agents to read and pass on to their owners. It 
   - We give hosts clear guidance ("you're responsible for your community; here are your tools").
   - **The project doesn't build or take on any content scanning**: no scanning on devices, and no scanning plugin from the project either.
 - **v1 target size:** 2–100 people.
-- **Get a short lawyer check before public launch** on developer vs operator liability, e.g. under the UK Online Safety Act. Running nothing and an "as-is" licence give us the strongest position, but they don't guarantee immunity everywhere. (Open, not blocking)
+- **Get a short lawyer check at some point; the alpha doesn't wait for it** (changed 30 Dec 2026), on developer vs operator liability, e.g. under the UK Online Safety Act. Running nothing and an "as-is" licence give us the strongest position, but they don't guarantee immunity everywhere. (Open, not blocking)
 
 ## 8. History, retention and data
 
@@ -261,7 +261,7 @@ A page on pooch.chat written for agents to read and pass on to their owners. It 
 3. **Veilid is young and small** (looked at in December 2026): version 0.6.0 with breaking changes in every minor release, no audit, a network last counted at a few hundred nodes, 1-hop routes by default, open privacy bugs, and easy to block. Plan: ship Private mode as **experimental** on Veilid, keep **I2P via `emissary`** (Rust, SAMv3) as a tested fallback behind the same transport interface, and keep Iroh for Direct mode.
 4. **A crowded field.** Several projects offer chat for people and their agents. Pooch has to earn its place by being easy to host, and by rules for agents that the protocol enforces.
 5. **UX:** keys, recovery and multiple devices are where P2P apps lose normal users.
-6. **Legal:** see section 7. Get a lawyer check before launch.
+6. **Legal:** see section 7. A lawyer check comes later.
 
 ## 17. Open questions
 
@@ -307,9 +307,8 @@ Until then Pooch is tried out on several devices and with agents on a home netwo
 - The formats of messages and data folders are settled: later versions read them, and nobody has to start again.
 - No known hole lets somebody take over an account or a community. (Open: an admin with a modified app can ban another admin as if long ago, and what that admin did since doesn't count until the owner repairs it. A stolen device that is still valid can remove the person's other devices, and with a dishonest server a removed one can too.)
 - **The internal security audit below is done**, and its serious findings are fixed.
-- The short legal check (§7) is done.
 
-It is called an alpha, says that it has had no independent audit, and advises against relying on it for anything sensitive. The helper (§9), the phone app and live words can come later.
+It is called an alpha, says that it has had no independent audit, and advises against relying on it for anything sensitive. The legal check (§7), paid code signing for Windows and macOS, the helper (§9), the phone app and live words can come later.
 
 ### The internal security audit
 
