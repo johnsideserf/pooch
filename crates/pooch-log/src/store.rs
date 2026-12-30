@@ -46,7 +46,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use pooch_auth::{ContentReason, ContentVerdict, MembershipView, Verdict};
 use pooch_crypto::{AeadAlg, PublicKey};
 use pooch_wire::body::{Body, Role};
-use pooch_wire::dag::CausalGraph;
+use pooch_wire::dag::LogGraph;
 use pooch_wire::envelope::{Sealed, key_log_id};
 use pooch_wire::{CommunityId, EntryId, Hash, IdentityId, Kind, LogClass, LogId, SignedEntry};
 
@@ -63,7 +63,7 @@ const _: () = assert!(2 * CITED <= pooch_wire::MAX_CITED);
 #[derive(Clone, Debug)]
 pub(crate) struct ContentLog {
     pub(crate) log: LogRef,
-    pub(crate) graph: CausalGraph,
+    pub(crate) graph: LogGraph,
     /// Entries aligned with graph indices.
     pub(crate) entries: Vec<SignedEntry>,
 }
@@ -451,7 +451,7 @@ impl CommunityStore {
             LogRef::Channel(l) | LogRef::Thread { thread: l, .. } | LogRef::Keys(l) => {
                 let content = self.content.entry(l).or_insert_with(|| ContentLog {
                     log,
-                    graph: CausalGraph::new(),
+                    graph: LogGraph::new(),
                     entries: Vec::new(),
                 });
                 content
@@ -933,7 +933,7 @@ impl CommunityStore {
     }
 
     /// The causal graph of a log (the membership log's for `community`).
-    pub(crate) fn graph_of(&self, log: &LogId) -> Option<&CausalGraph> {
+    pub(crate) fn graph_of(&self, log: &LogId) -> Option<&LogGraph> {
         if *log == self.community {
             Some(self.membership().graph())
         } else {
@@ -964,8 +964,7 @@ impl CommunityStore {
         1 + content
             .graph
             .parents(node)
-            .iter()
-            .map(|&p| self.agent_run(content, p, budget - 1))
+            .map(|p| self.agent_run(content, p, budget - 1))
             .max()
             .unwrap_or(0)
     }
@@ -974,11 +973,11 @@ impl CommunityStore {
     /// `ts`, then entry ID. Includes every stored entry; callers filter by
     /// status. `ts` affects display only.
     pub fn display_order(&self, log: &LogId) -> Option<Vec<EntryId>> {
-        let (graph, entries) = if *log == self.community {
-            (self.membership().graph(), self.membership().entries())
+        let graph = self.graph_of(log)?;
+        let entries = if *log == self.community {
+            self.membership().entries()
         } else {
-            let c = self.content.get(log)?;
-            (&c.graph, c.entries.as_slice())
+            self.entries_in(log)
         };
         Some(
             graph

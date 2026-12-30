@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use pooch_auth::ContentFlag;
 use pooch_crypto::AeadAlg;
 use pooch_wire::body::{Body, TaskStatus};
-use pooch_wire::dag::CausalGraph;
+use pooch_wire::dag::LogGraph;
 use pooch_wire::file::Attachment;
 use pooch_wire::{EntryId, IdentityId, Kind, LogId, SignedEntry};
 
@@ -191,13 +191,25 @@ pub struct Opened {
     pub origin: Option<EntryId>,
 }
 
-/// Picks the last writer among `writes`: causally latest, then highest ID.
-fn last_writer(graph: &CausalGraph, writes: &[usize]) -> Option<usize> {
-    writes
-        .iter()
-        .copied()
-        .filter(|&w| !writes.iter().any(|&o| graph.before(w, o)))
-        .max_by_key(|&w| graph.id(w))
+/// Picks the last writer of each list of writes: causally latest, then
+/// highest ID.
+fn last_writers(graph: &LogGraph, writes: Vec<Vec<usize>>) -> Vec<Option<usize>> {
+    let latest = graph.latest(writes).into_iter();
+    latest
+        .map(|w| w.into_iter().max_by_key(|&w| graph.id(w)))
+        .collect()
+}
+
+/// The entry in the same log that this one is about.
+fn target_of(body: &Body) -> Option<EntryId> {
+    match body {
+        Body::Edit(b) => Some(b.target),
+        Body::Delete(b) => Some(b.target),
+        Body::React(b) => Some(b.target),
+        Body::ThreadOpen(b) => Some(b.root),
+        Body::ApprovalResponse(b) => Some(b.request),
+        _ => None,
+    }
 }
 
 impl CommunityStore {
@@ -313,6 +325,19 @@ impl CommunityStore {
         }
         let resolve = |t: &EntryId| alias.get(t).copied().unwrap_or(*t);
 
+        // Which entries came after the one they are about. All at once: in a
+        // long log somebody can make a single answer take long.
+        let mut asked: Vec<(usize, usize)> = Vec::new();
+        for (n, o, _) in &opened {
+            if let Some(t) = o.as_ref().and_then(|o| target_of(&o.body)) {
+                let shown = resolve(&t);
+                let targets = std::iter::once(t).chain((shown != t).then_some(shown));
+                asked.extend(targets.filter_map(|t| Some((graph.idx(&t)?, *n))));
+            }
+        }
+        let in_order = graph.in_order(&asked);
+        let before = |a: usize, b: usize| in_order.contains(&(a, b));
+
         // Readable, not superseded, passing the body rules.
         let mut accepted: Vec<(usize, Body, EntryStatus)> = Vec::new();
         let mut shown: HashMap<usize, (Kind, IdentityId)> = HashMap::new();
@@ -364,9 +389,7 @@ impl CommunityStore {
                 let tn = graph.idx(&resolve(t))?;
                 let named = graph.idx(t).unwrap_or(tn);
                 match shown.get(&tn) {
-                    Some((Kind::MESSAGE, who)) if graph.before(named, n) || graph.before(tn, n) => {
-                        Some(*who)
-                    }
+                    Some((Kind::MESSAGE, who)) if before(named, n) || before(tn, n) => Some(*who),
                     _ => None,
                 }
             };
@@ -383,7 +406,7 @@ impl CommunityStore {
                         && (target(&b.root).is_some()
                             || graph
                                 .idx(&b.root)
-                                .is_some_and(|r| locked.contains(&r) && graph.before(r, n)))
+                                .is_some_and(|r| locked.contains(&r) && before(r, n)))
                 }
                 Body::TaskSet(b) => {
                     in_thread
@@ -404,7 +427,7 @@ impl CommunityStore {
                 }
                 Body::ApprovalResponse(b) => graph
                     .idx(&resolve(&b.request))
-                    .filter(|&rn| graph.before(rn, n))
+                    .filter(|&rn| before(rn, n))
                     .and_then(|rn| requests.get(&rn))
                     .is_some_and(|req| {
                         let role = view.state_at(&f.auth_heads).role(&author);
@@ -485,8 +508,9 @@ impl CommunityStore {
         let body_of = |n: usize| accepted_at.get(&n).map(|i| &accepted[*i].1);
         // Message → emoji → who reacts with it now (sorted, as `reacts` is).
         let mut reacting: HashMap<EntryId, BTreeMap<String, Vec<IdentityId>>> = HashMap::new();
-        for ((target, emoji, who), writes) in &reacts {
-            if let Some(Body::React(r)) = last_writer(graph, writes).and_then(body_of)
+        let (reacts, writes): (Vec<_>, Vec<_>) = reacts.into_iter().unzip();
+        for ((target, emoji, who), last) in reacts.iter().zip(last_writers(graph, writes)) {
+            if let Some(Body::React(r)) = last.and_then(body_of)
                 && r.on
             {
                 let of = reacting.entry(*target).or_default();
@@ -494,11 +518,15 @@ impl CommunityStore {
             }
         }
 
+        let (edited, writes): (Vec<_>, Vec<_>) = edits.into_iter().unzip();
+        let edits = edited.into_iter().zip(last_writers(graph, writes));
+        let edits: HashMap<EntryId, Option<usize>> = edits.collect();
+
         let mut messages = Vec::new();
         for (n, body, status) in &accepted {
             let Body::Message(m) = body else { continue };
             let id = graph.id(*n);
-            let edit = edits.get(&id).and_then(|w| last_writer(graph, w));
+            let edit = edits.get(&id).copied().flatten();
             let deletion = deleted.get(&id).copied();
             let is_deleted = deletion.is_some();
             let text = if is_deleted {
@@ -557,26 +585,26 @@ impl CommunityStore {
             }
         }
 
-        let task_field = |writes: &[usize]| last_writer(graph, writes).and_then(body_of);
-        let task = if status_w.is_empty() && assignee_w.is_empty() && due_w.is_empty() {
+        let last = last_writers(graph, vec![status_w, assignee_w, due_w]);
+        let task = if last.iter().all(Option::is_none) {
             None
         } else {
-            let status = match task_field(&status_w) {
+            let status = match last[0].and_then(body_of) {
                 Some(Body::TaskSet(t)) => t.status.unwrap_or(TaskStatus::Open),
                 _ => TaskStatus::Open,
             };
-            let assignee = match task_field(&assignee_w) {
+            let assignee = match last[1].and_then(body_of) {
                 Some(Body::TaskSet(t)) => t.assignee.flatten(),
                 _ => None,
             };
-            let due = match task_field(&due_w) {
+            let due = match last[2].and_then(body_of) {
                 Some(Body::TaskSet(t)) => t.due.flatten(),
                 _ => None,
             };
             Some(TaskState {
                 status,
                 assignee,
-                assigned_in: last_writer(graph, &assignee_w).map(|n| graph.id(n)),
+                assigned_in: last[1].map(|n| graph.id(n)),
                 due,
             })
         };
