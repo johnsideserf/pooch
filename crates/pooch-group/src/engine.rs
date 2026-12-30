@@ -49,9 +49,10 @@ use pooch_wire::envelope::{SealHeader, file_refs};
 use pooch_wire::file::FileRefs;
 use pooch_wire::{CommunityId, Entry, EntryId, IdentityId, LogId, SignedEntry};
 
-use crate::chain::{CommitRec, KeyLog, Slot};
+use crate::chain::{CommitRec, KeyLog, KpRec, Slot};
 use crate::history::{HistoryPolicy, decode_keys, encode_keys, grant_aad, grant_info};
 use crate::ids::{GroupKind, group_of};
+use crate::mls::Package;
 use crate::period::{WEEK_MS, key_id, open_body, period_key, seal_body, sealed_of, week_of};
 use crate::provider::Prov;
 use crate::roster::{GroupSpec, Leaf, committers, desired, sequencers};
@@ -255,6 +256,14 @@ pub struct Engine {
     /// How often the keys this device can open messages with have changed
     /// (spike 11). Not persisted.
     keys_changed: u64,
+    /// What the published key packages say, as far as it was asked for
+    /// (`None`: no good). A server looks at them for every leaf of every
+    /// channel at every step, and checking one takes two signatures.
+    packages: BTreeMap<EntryId, Option<Package>>,
+    /// How often it has checked a published key package. Not persisted.
+    checked: u64,
+    /// Private keys were deleted since [`Engine::take_forgot_key`].
+    forgot_key: bool,
     /// What is on disk, for incremental saves (see `persist`).
     pub(crate) disk: crate::persist::DiskState,
 }
@@ -339,6 +348,9 @@ impl Engine {
             specs_at: BTreeMap::new(),
             dirty: true,
             keys_changed: 0,
+            packages: BTreeMap::new(),
+            checked: 0,
+            forgot_key: false,
             disk: crate::persist::DiskState::default(),
         })
     }
@@ -406,13 +418,15 @@ impl Engine {
     /// Makes the next key package in good time: others can't add this device
     /// to anything with one that has expired.
     ///
-    /// An expired one goes a week after the server got the next, and never
-    /// because of its age alone: this device may have been away for months,
-    /// and what was made for it with the old one is still in the log. For
-    /// the same reason a device without a connection makes no more than one.
+    /// An expired one goes four weeks later, if the server has had a later
+    /// one for a week, and never because of its age alone: this device may
+    /// have been away for months, and what was made for it with the old one
+    /// is still in the log. For the same reason a device without a
+    /// connection makes no more than one.
     fn renew_key_package(
         &mut self,
         store: &CommunityStore,
+        servers: &[IdentityId],
         log: &KeyLog,
         key: &SigningKey,
         now: u64,
@@ -422,8 +436,11 @@ impl Engine {
         {
             let mine = log.kps.get(&self.device).into_iter().flatten();
             let there = mine.filter(|r| r.bytes == newest.bytes).any(|r| {
+                // Only a server's: the apps of the owner and of admins sign
+                // statements of their own while they have no connection.
                 let heads = store
                     .statements()
+                    .filter(|s| servers.contains(&s.signer))
                     .flat_map(|s| s.heads_of(&store.key_log()));
                 heads.into_iter().any(|h| store.is_ancestor(&r.entry, h))
             });
@@ -442,15 +459,68 @@ impl Engine {
         if newest.out > 0 && (old || early) && self.new_key_package(key, now).is_err() {
             return;
         }
-        while let [first, next, ..] = self.kps.as_slice()
-            && next.out > 0
-            && now >= next.out.saturating_add(mls::PACKAGE_KEPT_MS)
-            && now >= first.made.saturating_add(mls::PACKAGE_LASTS_MS)
-        {
-            mls::forget_key_package(&self.crypto, &self.kp_store, &first.bytes);
-            self.kps.remove(0);
-            self.dirty = true;
+        let mut i = 0;
+        while i < self.kps.len() {
+            if self.key_package_over(i, now) {
+                let gone = self.kps.remove(i);
+                mls::forget_key_package(&self.crypto, &self.kp_store, &gone.bytes);
+                self.dirty = true;
+                self.forgot_key = true;
+            } else {
+                i += 1;
+            }
         }
+    }
+
+    /// Whether the private keys of `self.kps[i]` can go (see
+    /// [`Engine::renew_key_package`]). Never those of the newest.
+    fn key_package_over(&self, i: usize, now: u64) -> bool {
+        let (kp, later) = (&self.kps[i], &self.kps[i + 1..]);
+        let replaced = later
+            .iter()
+            .any(|l| l.out > 0 && now >= l.out.saturating_add(mls::PACKAGE_KEPT_MS));
+        // One from a time when the clock was ahead is as old as the first
+        // that was made after the clock was right again.
+        let mut made = std::iter::once(kp).chain(later).map(|k| k.made);
+        let made = made.find(|made| *made <= now);
+        let lasts = mls::PACKAGE_LASTS_MS + mls::PACKAGE_LATE_MS;
+        replaced && made.is_some_and(|made| now >= made.saturating_add(lasts))
+    }
+
+    /// True if private keys were deleted since the last call: what the file
+    /// still holds of them has to go too.
+    pub fn take_forgot_key(&mut self) -> bool {
+        std::mem::take(&mut self.forgot_key)
+    }
+
+    /// Checks the device's published key packages, each one only once.
+    fn look_at_packages(&mut self, log: &KeyLog, device: &PublicKey) {
+        for r in log.kps.get(device).into_iter().flatten() {
+            if !self.packages.contains_key(&r.entry) {
+                self.checked += 1;
+                let p = Package::read(&self.crypto, &self.community, &r.bytes);
+                self.packages.insert(r.entry, p);
+            }
+        }
+    }
+
+    /// Remembers no more key packages than the log has.
+    fn forget_packages(&mut self, log: &KeyLog) {
+        if self.packages.len() > log.kps.values().map(Vec::len).sum() {
+            let there: BTreeSet<EntryId> = log.kps.values().flatten().map(|r| r.entry).collect();
+            self.packages.retain(|id, _| there.contains(id));
+        }
+    }
+
+    /// The newest key package that `leaf` can be added with now. Not simply
+    /// the newest: if the device's clock is ahead, that one isn't valid yet.
+    /// (After [`Engine::look_at_packages`].)
+    fn usable_package<'a>(&self, log: &'a KeyLog, leaf: &Leaf, now: u64) -> Option<&'a KpRec> {
+        log.kps.get(&leaf.device)?.iter().rev().find(|r| {
+            let p = self.packages.get(&r.entry).and_then(Option::as_ref);
+            r.identity == leaf.identity
+                && p.is_some_and(|p| p.leaf == Some(*leaf) && p.valid_at(now))
+        })
     }
 
     /// The newest proposed Welcome in the key log for the key package
@@ -498,7 +568,8 @@ impl Engine {
         let specs = desired(view, &state);
         let seqs = sequencers(view, &state);
 
-        self.renew_key_package(store, &log, key, now);
+        self.renew_key_package(store, &state.servers, &log, key, now);
+        self.forget_packages(&log);
         let published = log.kps.get(&self.device).is_some_and(|v| {
             let newest = self.kps.last().map(|k| &k.bytes);
             v.iter().any(|r| Some(&r.bytes) == newest)
@@ -936,6 +1007,7 @@ impl Engine {
             self.refused.insert(c);
             return;
         };
+        storage.forget_key_packages();
         // Every leaf must be one the log wants (at the Commit's heads).
         let spec = self.spec_at(view, &rec.auth_heads, kind);
         let ok = group.epoch().as_u64() == chain.len() as u64 + 1
@@ -1130,22 +1202,12 @@ impl Engine {
         let have: BTreeSet<Leaf> = current.iter().filter_map(|(_, l)| *l).collect();
         let mut adds = Vec::new();
         for leaf in spec.leaves.iter().filter(|l| !have.contains(l)) {
-            let Some(kp) = log.latest_kp(&leaf.device) else {
+            self.look_at_packages(log, &leaf.device);
+            let Some(kp) = self.usable_package(log, leaf, now) else {
                 continue;
             };
-            if kp.identity != leaf.identity {
-                continue;
-            }
-            let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes, now) else {
-                continue;
-            };
-            let ln = parsed.leaf_node();
-            if mls::leaf_of(
-                &self.community,
-                ln.credential(),
-                ln.signature_key().as_slice(),
-            ) == Some(*leaf)
-            {
+            self.checked += 1;
+            if let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes, now) {
                 adds.push(parsed);
             }
         }
@@ -1254,6 +1316,7 @@ impl Engine {
             .collect();
         let mut out = Vec::new();
         for leaf in leaves {
+            self.look_at_packages(log, &leaf.device);
             let added = self.added_by(log, &g, &leaf).map(|r| r.id);
             if self.no_grant.contains(&(g, leaf.device, added)) {
                 continue;
@@ -1269,7 +1332,7 @@ impl Engine {
             }) {
                 continue;
             }
-            let Some(kp) = log.latest_kp(&leaf.device) else {
+            let Some(kp) = self.usable_package(log, &leaf, now) else {
                 continue;
             };
             // Every joiner gets the period that was current when it was
@@ -1293,6 +1356,7 @@ impl Engine {
             let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes, now) else {
                 continue;
             };
+            self.checked += 1;
             let info = grant_info(&self.community, &g, &leaf.device);
             let Ok((kem_output, ciphertext)) = mls::hpke_seal(
                 &self.crypto,
@@ -1348,17 +1412,17 @@ impl Engine {
     }
 
     /// The Commit on this device's chain for `g` whose Welcome added
-    /// `leaf` (names one of its key packages).
+    /// `leaf` (names one of its key packages). (After
+    /// [`Engine::look_at_packages`].)
     fn added_by<'a>(&self, log: &'a KeyLog, g: &GroupRef, leaf: &Leaf) -> Option<&'a CommitRec> {
-        let refs: Vec<Vec<u8>> = log
+        let refs: Vec<&Vec<u8>> = log
             .kps
             .get(&leaf.device)
-            .map(|v| {
-                v.iter()
-                    .filter_map(|r| mls::kp_ref(&self.crypto, &r.bytes))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter_map(|r| self.packages.get(&r.entry)?.as_ref())
+            .map(|p| &p.kp_ref)
+            .collect();
         let chain = self.heads.get(g)?;
         // The latest such Commit: a leaf removed (a channel restricted)
         // and added again (opened again, spike 7) reuses its last-resort
@@ -1370,7 +1434,7 @@ impl Engine {
             .find(|rec| {
                 rec.welcome
                     .as_ref()
-                    .is_some_and(|w| mls::welcome_targets(w).iter().any(|t| refs.contains(t)))
+                    .is_some_and(|w| mls::welcome_targets(w).iter().any(|t| refs.contains(&t)))
             })
     }
 
@@ -1908,6 +1972,13 @@ impl Engine {
         self.keys_changed
     }
 
+    /// How often this engine has checked the signatures of a published key
+    /// package (tests).
+    #[doc(hidden)]
+    pub fn packages_checked(&self) -> u64 {
+        self.checked
+    }
+
     /// Number of history keys received.
     pub fn history_key_count(&self) -> usize {
         self.history.len()
@@ -2011,4 +2082,30 @@ pub fn key_entry_raw(
         ..Entry::default()
     }
     .sign(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_remembers_no_more_key_packages_than_the_log_has() {
+        let id = |n: u8| pooch_wire::Hash([n; 32]);
+        let key = SigningKey::from_seed([1; 32]);
+        let mut e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
+        let mut log = KeyLog::default();
+        let rec = |n: u8| KpRec {
+            entry: id(n),
+            identity: id(2),
+            device: key.public(),
+            bytes: vec![n],
+        };
+        log.kps.insert(key.public(), (10..15).map(rec).collect());
+        e.look_at_packages(&log, &key.public());
+        e.look_at_packages(&log, &key.public());
+        assert_eq!((e.packages.len(), e.checked), (5, 5));
+        log.kps.insert(key.public(), vec![rec(12)]);
+        e.forget_packages(&log);
+        assert_eq!(e.packages.keys().collect::<Vec<_>>(), [&id(12)]);
+    }
 }

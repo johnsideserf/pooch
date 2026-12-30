@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pooch_core::memnet::MemCommunity;
 use pooch_wire::LogId;
@@ -115,6 +116,72 @@ fn all_files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::Pat
         }
     }
     out
+}
+
+/// How far Bob's clock is ahead (ms).
+static AHEAD: AtomicU64 = AtomicU64::new(0);
+
+fn bobs_clock() -> u64 {
+    pooch_core::entries::now_ms() + AHEAD.load(Ordering::Relaxed)
+}
+
+/// Whether `data` has the key `private`, as it is or the way openmls's
+/// values are stored (JSON: a list of numbers).
+fn has_key(data: &[u8], private: &[u8]) -> bool {
+    let list: Vec<String> = private.iter().map(u8::to_string).collect();
+    let list = list.join(",").into_bytes();
+    let has = |x: &[u8]| data.windows(x.len()).any(|w| w == x);
+    has(private) || has(&list)
+}
+
+/// The private key of a key package that was replaced long ago is nowhere in
+/// the person's folder any more, not even in what a file no longer uses.
+#[test]
+fn an_old_private_key_is_gone_from_the_disk() {
+    let (d, mut c, general) = community(105);
+    let dir = c.node("bob").unwrap().dir.clone();
+    let private = {
+        let records = c.node("bob").unwrap().core.groups().engine().records();
+        let mut r = pooch_wire::codec::Dec::new(&records[&b"p"[..]]);
+        assert!(r.array_any().unwrap() > 0);
+        r.array_of(4).unwrap();
+        r.bytes().unwrap();
+        r.bytes().unwrap().to_vec()
+    };
+    let holding = |private: &[u8]| {
+        let mut files = all_files(d.path());
+        files.retain(|_, data| has_key(data, private));
+        files.into_keys().collect::<Vec<_>>()
+    };
+    assert_eq!(holding(&private), [dir.join("mls.kv")]);
+    c.node("bob").unwrap().core.set_clock(bobs_clock);
+    let mut gone_after = 0;
+    for round in 1..=20 {
+        AHEAD.fetch_add(10 * 24 * 3_600_000, Ordering::Relaxed);
+        for _ in 0..40 {
+            c.step().unwrap();
+        }
+        c.settle(2000).unwrap();
+        let records = c.node("bob").unwrap().core.groups().engine().records();
+        if gone_after == 0 && !has_key(&records[&b"p"[..]], &private) {
+            // At once, not when the file happens to be written anew.
+            gone_after = round;
+            assert!(holding(&private).is_empty(), "{:?}", holding(&private));
+        }
+    }
+    assert_eq!(gone_after, 12);
+    let kept = |c: &mut MemCommunity| {
+        let groups = c.node("bob").unwrap().core.groups();
+        groups.engine().key_packages_kept()
+    };
+    assert!(holding(&private).is_empty(), "{:?}", holding(&private));
+    let before = kept(&mut c);
+    assert!((4..=5).contains(&before), "{before}");
+    // And what is left is whole.
+    c.restart("bob").unwrap();
+    c.node("bob").unwrap().core.set_clock(bobs_clock);
+    assert_eq!(kept(&mut c), before);
+    say_and_check(&mut c, "bob", general, "still here");
 }
 
 /// A member's and a host's folder from another version: refused in plain

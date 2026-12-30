@@ -30,9 +30,12 @@ pub(crate) const PACKAGE_LASTS_MS: u64 = 84 * DAY_MS;
 /// After how long a device publishes a new one. That leaves eight weeks in
 /// which it can be away without anybody being unable to add it.
 pub(crate) const PACKAGE_NEW_MS: u64 = 28 * DAY_MS;
-/// How long a device keeps the private keys of one that has expired, from
-/// when the server had the next: a Commit made with it may have waited in
-/// the log while the device was away.
+/// How long a device keeps the private keys of one that has expired: whoever
+/// had no connection may have added the device just before the expiry, and
+/// their Commit comes when they are back.
+pub(crate) const PACKAGE_LATE_MS: u64 = 28 * DAY_MS;
+/// And how long at least from when the server had the next: a Commit made
+/// with it may have waited in the log while the device was away.
 pub(crate) const PACKAGE_KEPT_MS: u64 = 7 * DAY_MS;
 const DAY_MS: u64 = 24 * 3_600_000;
 /// For clocks that are behind.
@@ -121,6 +124,38 @@ fn parse_under(
 pub(crate) fn made_at(crypto: &CryptoProvider, bytes: &[u8]) -> Option<u64> {
     let kp = parse_under(crypto, bytes, LeafNodeLifetimePolicy::Skip).ok()?;
     Some((kp.life_time().not_before() + MARGIN_S) * 1000)
+}
+
+/// What a published key package says, once its signatures have been checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Package {
+    /// What a Welcome calls it.
+    pub(crate) kp_ref: Vec<u8>,
+    /// The leaf it makes.
+    pub(crate) leaf: Option<Leaf>,
+    /// Seconds: the first one it may be used in, and the first it may not.
+    valid: (u64, u64),
+}
+
+impl Package {
+    pub(crate) fn read(
+        crypto: &CryptoProvider,
+        community: &CommunityId,
+        bytes: &[u8],
+    ) -> Option<Package> {
+        let kp = parse_under(crypto, bytes, LeafNodeLifetimePolicy::Skip).ok()?;
+        let ln = kp.leaf_node();
+        Some(Package {
+            kp_ref: kp.hash_ref(crypto).ok()?.as_slice().to_vec(),
+            leaf: leaf_of(community, ln.credential(), ln.signature_key().as_slice()),
+            valid: (kp.life_time().not_before(), kp.life_time().not_after()),
+        })
+    }
+
+    /// Whether [`parse_key_package`] takes it at `now` (ms).
+    pub(crate) fn valid_at(&self, now: u64) -> bool {
+        (self.valid.0..self.valid.1).contains(&(now / 1000))
+    }
 }
 
 /// Deletes the private parts of a key package.

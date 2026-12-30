@@ -201,11 +201,6 @@ impl KeyLog {
         k
     }
 
-    /// The device's most recent key package.
-    pub fn latest_kp(&self, device: &PublicKey) -> Option<&KpRec> {
-        self.kps.get(device).and_then(|v| v.last())
-    }
-
     /// Every Commit proposed at a slot, sorted by entry ID.
     pub fn candidates(&self, slot: &Slot) -> &[EntryId] {
         self.slots.get(slot).map(Vec::as_slice).unwrap_or(&[])

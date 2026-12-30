@@ -194,6 +194,20 @@ impl MlsStorage {
         c
     }
 
+    /// Deletes every key package with its private keys, for the storage of
+    /// a group that was just joined: it began as a copy of the key-package
+    /// store. openmls leaves last-resort ones there, and has put what the
+    /// group does need, the private key of its own leaf, with the group's
+    /// keys.
+    pub(crate) fn forget_key_packages(&self) {
+        let mut g = self.lock();
+        let all = g.values.keys().filter(|k| k.starts_with(KEY_PACKAGE));
+        for k in all.cloned().collect::<Vec<_>>() {
+            g.values.remove(&k);
+            g.touched.insert(k);
+        }
+    }
+
     /// Makes the next [`MlsStorage::take_changes`] return everything (after
     /// a failed flush).
     pub(crate) fn mark_reset(&self) {

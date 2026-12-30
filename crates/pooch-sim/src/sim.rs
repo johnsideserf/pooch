@@ -622,6 +622,7 @@ impl SimBuilder {
                 engine: None,
                 saved_engine: None,
                 outbox: VecDeque::new(),
+                ahead: 0,
             });
         }
         sim
@@ -659,6 +660,8 @@ pub struct SimNode {
     saved_engine: Option<Vec<u8>>,
     /// MLS mode: messages waiting until they can be sealed.
     outbox: VecDeque<(LogId, Body)>,
+    /// How far its clock is ahead of everybody else's (ms).
+    ahead: i64,
 }
 
 impl SimNode {
@@ -851,6 +854,7 @@ impl Sim {
             engine,
             saved_engine: None,
             outbox: VecDeque::new(),
+            ahead: 0,
         });
     }
 
@@ -974,6 +978,15 @@ impl Sim {
         self.clock_skip += ms;
     }
 
+    /// Makes `name`'s clock wrong: ahead of everybody else's by `ms`, or
+    /// behind if that is negative. 0 puts it right.
+    pub fn set_clock_ahead(&mut self, name: &str, ms: i64) -> Result<(), SimError> {
+        let i = self.idx(name)?;
+        self.trace.push(format!("{} clock {name} {ms}", self.tick));
+        self.nodes[i].ahead = ms;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Acting
     // ------------------------------------------------------------------
@@ -1031,6 +1044,7 @@ impl Sim {
         if !node.up {
             return Err(SimError::Down(name.into()));
         }
+        let ts = ts.saturating_add_signed(node.ahead);
         let author = node
             .author
             .as_mut()
@@ -1080,6 +1094,7 @@ impl Sim {
         if !node.up {
             return Err(SimError::Down(name.into()));
         }
+        let ts = ts.saturating_add_signed(node.ahead);
         let (Some(author), Some(engine), Some(view)) = (
             node.author.as_mut(),
             node.engine.as_ref(),
@@ -1632,7 +1647,8 @@ impl Sim {
                     }
                 }
             }
-            run_engine(node, T0 + now * 1000 + self.clock_skip);
+            let ts = T0 + now * 1000 + self.clock_skip;
+            run_engine(node, ts.saturating_add_signed(node.ahead));
         }
     }
 
