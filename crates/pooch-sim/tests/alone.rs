@@ -11,9 +11,9 @@ use pooch_group::{FORK_WINDOW_MS, GroupKind};
 use pooch_sim::{SeedGuard, Sim, SimBuilder, SimError, T0};
 use pooch_sync::Limits;
 use pooch_transport_mem::SimRng;
-use pooch_wire::EntryId;
 use pooch_wire::body::{Body, ChannelCreate, MlsOrder, Role};
 use pooch_wire::codec::Dec;
+use pooch_wire::{EntryId, SignedEntry};
 
 const DAY: u64 = 24 * 3_600_000;
 const ALL: [&str; 5] = ["server", "owner", "alice", "bob", "carl"];
@@ -316,9 +316,9 @@ fn a_statement_that_comes_before_what_it_states() {
 }
 
 /// Bob's app goes on alone, the owner's follows it, and then each goes on
-/// alone. When they meet, Bob would have to go back to a point after
-/// Commits of his own that openmls can't apply again. He keeps his copy,
-/// and with the server, who has Commits for earlier slots, all is well.
+/// alone. When they meet, Bob has to go back to a point after Commits of
+/// his own, which openmls can't apply again: he needs the copy from just
+/// there. Then the server comes, with Commits for earlier slots, and wins.
 #[test]
 fn two_apps_that_met_before_the_server_came() {
     for (seed, first, apart) in [(9217, 15, 9), (9218, 22, 16)] {
@@ -345,11 +345,45 @@ fn two_apps_that_met_before_the_server_came() {
         write(&mut sim, "bob");
         sim.partition(&[others, &["owner", "bob"]]).unwrap();
         days(&mut sim, 5);
+        // Those two can go on together without waiting for the server.
+        let log = sim.channel("general").unwrap();
+        for who in ["owner", "bob"] {
+            let there = sim.texts(who, &log).unwrap();
+            for text in ["owner, no. 2", "bob, no. 3"] {
+                let n = there.iter().filter(|t| *t == text).count();
+                assert_eq!(n, 1, "{who}: {text}");
+            }
+        }
         write(&mut sim, "alice");
         sim.heal();
         settle(&mut sim);
         each_read_once(&sim, &texts);
-        all_talk(&mut sim);
+        these_talk(&mut sim, &ALL, "together");
+        only_reposts_are_hidden(&sim);
+    }
+}
+
+/// What somebody can't open was sealed again on a branch that lost later:
+/// its author still can, and it is a copy of an earlier message.
+fn only_reposts_are_hidden(sim: &Sim) {
+    let log = sim.channel("general").unwrap();
+    let opened = |who: &str, e: &SignedEntry| {
+        let store = sim.store(who).unwrap();
+        sim.engine(who).unwrap().open(store, e)
+    };
+    for who in ALL {
+        let hidden = sim.view(who, &log).unwrap().unwrap().hidden;
+        let entries = sim.log_entries(who, &log).unwrap();
+        let copies = entries
+            .iter()
+            .filter(|e| opened(who, e).is_none())
+            .filter(|e| {
+                ALL.iter()
+                    .filter_map(|a| opened(a, e))
+                    .any(|o| o.origin.is_some())
+            })
+            .count();
+        assert!(hidden <= copies, "{who}: {hidden} hidden, {copies} copies");
     }
 }
 
@@ -375,16 +409,17 @@ fn copies(sim: &Sim, who: &str, now: u64) -> Vec<(u64, Vec<u8>)> {
         .collect()
 }
 
-/// While it is alone, an app keeps one copy that is older than the 72
-/// hours, never more, and it holds no private key of a key package. Once a
-/// server has ordered what the app has, the 72 hours apply again. Whoever
-/// has a connection keeps none at all.
+/// While it is alone, an app keeps copies that are older than the 72 hours
+/// only from before Commits of its own, and they hold no private key of a
+/// key package. Once a server has ordered what the app has, the 72 hours
+/// apply again. Whoever has a connection keeps none at all.
 #[test]
-fn only_one_old_copy_is_kept_and_only_while_alone() {
+fn old_copies_are_kept_only_while_alone() {
     let (mut sim, mut skipped) = old_community(9215);
     sim.partition(&[&everybody_but(&["bob"]), &["bob"]])
         .unwrap();
     let mut kept_for = 0;
+    let mut most = 0;
     for day in 1..=60 {
         days(&mut sim, 1);
         skipped += DAY;
@@ -398,17 +433,27 @@ fn only_one_old_copy_is_kept_and_only_while_alone() {
             assert!(old(who).is_empty(), "day {day}: {who}");
         }
         let bobs = old("bob");
-        assert!(bobs.len() <= 1, "day {day}: {}", bobs.len());
-        if let Some((age, copy)) = bobs.first() {
-            // Always the first one, not the latest.
+        // One from before the first Commit he made alone, and one for each
+        // later one of his: he makes one a week.
+        assert!(
+            bobs.len() as u64 <= day / 7 + 1,
+            "day {day}: {}",
+            bobs.len()
+        );
+        most = most.max(bobs.len());
+        if let Some((age, _)) = bobs.first() {
+            // Always from the first one on.
             assert!(*age > kept_for, "day {day}");
             kept_for = *age;
+        }
+        for (_, copy) in &bobs {
             for private in privates(&sim, "bob") {
                 assert!(!has_key(copy, &private), "day {day}");
             }
         }
     }
     assert!(kept_for > 45 * DAY, "{} days", kept_for / DAY);
+    assert!(most > 1);
     sim.heal();
     settle(&mut sim);
     days(&mut sim, 4);
@@ -594,6 +639,45 @@ fn somebody_put_out_on_a_branch_that_loses_is_in_again() {
         settle(&mut sim);
         these_talk(&mut sim, &ALL, round);
     }
+}
+
+/// Two Commits by Bob reach the server, but the connection goes before its
+/// orders for them are back. Bob's app goes on alone, and so does the
+/// server. Bob has to go back to after those two, which were his own, or his
+/// app stays outside for good, with people in its group that were put out.
+#[test]
+fn a_connection_lost_before_the_servers_orders() {
+    let mut sim = two_who_order(9234, 200);
+    let g = general(&sim);
+    let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);
+    let apart: [&[&str]; 2] = [&["server", "owner", "alice", "carl"], &["bob"]];
+    sim.partition(&apart).unwrap();
+    for who in ["dora", "eve"] {
+        sim.ban("bob", who).unwrap();
+        sim.run(100);
+    }
+    let bobs = chain(&sim, "bob");
+    // (Otherwise Bob could hear of the orders through the others.)
+    sim.partition(&[&["server", "bob"], &["owner", "alice", "carl"]])
+        .unwrap();
+    while chain(&sim, "server") != bobs {
+        sim.step();
+    }
+    sim.partition(&apart).unwrap();
+    days(&mut sim, 9);
+    sim.ban("owner", "carl").unwrap();
+    days(&mut sim, 9);
+    let store = sim.store("bob").unwrap();
+    let me = sim.identity("server").unwrap();
+    let theirs = KeyLog::read(store).orders;
+    let known = |c: &EntryId| theirs.iter().any(|o| o.author == me && o.commit == *c);
+    assert!(
+        !known(&bobs[bobs.len() - 2]),
+        "the orders were quicker: no test"
+    );
+    sim.heal();
+    settle(&mut sim);
+    these_talk(&mut sim, &["server", "owner", "alice", "bob"], "together");
 }
 
 /// Each of `who` writes, and each of them reads all of it once.

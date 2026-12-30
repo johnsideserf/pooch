@@ -26,7 +26,8 @@
 //!    was sent (a channel restricted without them, then opened again);
 //! 7. deletes losing-branch secrets and snapshots older than 72 hours,
 //!    except for one snapshot per group while the first server hasn't
-//!    ordered the Commit after it (see [`Engine::expire`]).
+//!    ordered the Commit after it, and those from before later Commits of
+//!    this device's (see [`Engine::expire`]).
 //!
 //! Outside `step`, [`Engine::reposts_due`] lists this device's entries
 //! sealed on a losing branch, for the caller to seal again.
@@ -1790,7 +1791,8 @@ impl Engine {
     /// Deletes what was only kept for a fork, after 72 hours.
     ///
     /// One copy per group may stay longer: the one from before the first
-    /// Commit on this device's chain that the first server hasn't ordered.
+    /// Commit on this device's chain that the first server hasn't ordered,
+    /// and with it those from before each later Commit of its own.
     /// Another may still win there. Without a connection the apps of the
     /// owner and of admins order Commits of their own, week after week. If
     /// the server has others for the same slots, they win, and the way back
@@ -1832,8 +1834,13 @@ impl Engine {
                 continue;
             }
             let stay = way_back(by_server, l);
+            // From there on, those from before each Commit of its own too:
+            // openmls can't apply one again, except from just such a copy.
+            // So the device can go back to any slot.
+            let own = |i: usize, s: &Snap| stay.is_some_and(|f| i > f) && s.pending.is_some();
             let n = l.snapshots.len();
-            l.snapshots.retain(|i, s| !old(s) || Some(*i) == stay);
+            l.snapshots
+                .retain(|i, s| !old(s) || Some(*i) == stay || own(*i, s));
             changed |= n != l.snapshots.len();
         }
         // Somebody who was put out needs no more than the way back.
