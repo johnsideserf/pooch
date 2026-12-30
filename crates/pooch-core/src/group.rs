@@ -36,6 +36,13 @@ pub enum Kill {
     /// After the sealed entry is stored and sent, before the outbox
     /// records it as sent.
     BeforeOutboxDone,
+    /// After a private letter is signed and saved, before it is handed over
+    /// ([`crate::mail`]).
+    BeforeDrop,
+    /// After private letters came, before they are saved.
+    BeforeMailKept,
+    /// After they are saved, before the server hears it.
+    BeforeGot,
 }
 
 /// Rounds per [`Groups::step`]: a Commit, its order and the follow-up
@@ -137,6 +144,9 @@ impl Groups {
                 Kill::AfterMlsSave => "after the MLS state was saved",
                 Kill::BeforeSeal => "before sealing a queued message",
                 Kill::BeforeOutboxDone => "before the outbox noted a sent message",
+                Kill::BeforeDrop => "before a private letter was handed over",
+                Kill::BeforeMailKept => "before private letters were saved",
+                Kill::BeforeGot => "before the server heard that they are",
             }));
         }
         Ok(())

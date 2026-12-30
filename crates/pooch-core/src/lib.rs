@@ -57,6 +57,7 @@ pub mod files;
 pub mod group;
 pub mod host;
 pub mod joining;
+pub mod mail;
 pub mod member;
 pub mod memnet;
 pub mod moderation;
@@ -151,6 +152,7 @@ fn kind_of(frame: &[u8]) -> String {
         control::CH_CONTROL => control::Control::decode(rest)
             .map_or_else(|_| "control".into(), |c| format!("control {}", c.name())),
         control::CH_SYNC => "sync".into(),
+        mail::CH_MAIL => "mail".into(),
         _ => "file".into(),
     }
 }

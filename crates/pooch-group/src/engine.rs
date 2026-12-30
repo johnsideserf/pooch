@@ -1585,6 +1585,29 @@ impl Engine {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Sealing to one device (experiment: the mailbox in `pooch-core`)
+    // ------------------------------------------------------------------
+
+    /// HPKE-seals `plain` to the device that published `to`. Returns the KEM
+    /// output and the ciphertext. It says nothing about who sealed it.
+    pub fn seal_to(
+        &self,
+        to: &KpRec,
+        info: &[u8],
+        plain: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), GroupError> {
+        mls::seal_to(&self.crypto, &to.bytes, info, plain)
+    }
+
+    /// Opens what was sealed to this device, with whichever of its key
+    /// packages it was.
+    pub fn open_sealed(&self, info: &[u8], kem: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+        let open =
+            |k: &MyKp| mls::hpke_open(&self.crypto, &k.private, info, b"", kem, ciphertext).ok();
+        self.kps.iter().rev().find_map(open)
+    }
+
     fn expire(&mut self, now: u64) {
         let before = self.secrets.len();
         self.secrets.retain(|s| {

@@ -56,6 +56,8 @@ use crate::error::CoreError;
 use crate::files::FileLimits;
 use crate::files::host::{Asker, HostFiles};
 use crate::group::Groups;
+use crate::mail::desk::{Desk, Who};
+use crate::mail::{CH_MAIL, MailLimits, MailMsg};
 use crate::profile::{Profile, parse_hash};
 use crate::recovery::only_replaces;
 use crate::report::{MAX_OTHERS, MAX_OWN, MAX_TIED, Report};
@@ -262,6 +264,12 @@ pub struct HostCore {
     put_back: bool,
     /// When [`HostEvent::AtLimit`] was said of each person.
     at_limit: BTreeMap<IdentityId, u64>,
+    /// Sealed envelopes that wait for their devices (experiment).
+    mail: Desk,
+    /// The membership heads the mailbox knows. `None`: not since the start.
+    mail_at: Option<Vec<EntryId>>,
+    /// Trouble with its file, for the next drain.
+    mail_error: Option<CoreError>,
 }
 
 /// Why `identity` may not be connected with `device`, if so: the device
@@ -288,6 +296,18 @@ fn ended(
     } else {
         None
     }
+}
+
+/// Every member's devices at `heads`.
+fn devices_at(view: &MembershipView, heads: &[EntryId]) -> BTreeMap<PublicKey, IdentityId> {
+    let past = view.graph().closure_of_ids(heads);
+    let state = view.state_shared(heads);
+    let members = state.members.keys().filter(|id| state.is_member(id));
+    let each = members.flat_map(|id| {
+        let devices = view.identities().devices_in(id, &past);
+        devices.into_iter().map(|d| (d, *id))
+    });
+    each.collect()
 }
 
 /// How often (ticks) the host re-checks the presence list, so that a
@@ -358,7 +378,11 @@ impl HostCore {
         node.enable_statement_journal();
         let book = profile.read_invites()?;
         let groups = Groups::load(&profile)?;
+        let mail = Desk::open(profile.dir())?;
         Ok(HostCore {
+            mail,
+            mail_at: None,
+            mail_error: None,
             groups,
             group_due: true,
             profile,
@@ -588,6 +612,56 @@ impl HostCore {
         }
         self.presence_new.remove(peer);
         self.files.peer_gone(peer);
+        self.mail.gone(peer);
+    }
+
+    /// Changes the limits of the mailbox (tests).
+    #[doc(hidden)]
+    pub fn set_mail_limits(&mut self, limits: MailLimits) {
+        self.mail.limits = limits;
+    }
+
+    fn today(&self) -> u32 {
+        u32::try_from((self.clock)() / 86_400).unwrap_or(u32::MAX)
+    }
+
+    /// Tells the mailbox who may have mail, if that changed.
+    fn tell_mail(&mut self) -> Result<(), CoreError> {
+        let view = self.node.store().membership();
+        let heads = view.heads();
+        if self.mail_at.as_ref() == Some(&heads) {
+            return Ok(());
+        }
+        let was = match (&self.mail_at, self.mail.was_at()) {
+            (Some(at), _) => at.clone(),
+            (None, Some(at)) => at.to_vec(),
+            (None, None) => heads.clone(),
+        };
+        let (before, now) = (devices_at(view, &was), devices_at(view, &heads));
+        self.mail.community_is(heads.clone(), &before, now)?;
+        self.mail_at = Some(heads);
+        Ok(())
+    }
+
+    /// A mailbox frame from a signed-in session. It is never told to
+    /// anybody, nor counted anywhere but in the mailbox's own memory.
+    fn on_mail(&mut self, from: PeerId, bytes: &[u8]) {
+        let Some(Session::Authed { identity, device }) = self.sessions.get(&from) else {
+            return;
+        };
+        let who = Who {
+            peer: from,
+            identity: *identity,
+            device: *device,
+        };
+        let Ok(m) = MailMsg::decode(bytes) else {
+            return;
+        };
+        let today = self.today();
+        let done = self.tell_mail();
+        if let Err(e) = done.and_then(|()| self.mail.handle(who, m, today)) {
+            self.mail_error = Some(e);
+        }
     }
 
     /// Replaces the wall clock (seconds), for tests of expiry.
@@ -1850,6 +1924,7 @@ impl Core for HostCore {
                     }
                     Some(&CH_CONTROL) => self.on_control(from, &bytes[1..]),
                     Some(&CH_FILE) => self.on_file(from, &bytes[1..]),
+                    Some(&CH_MAIL) => self.on_mail(from, &bytes[1..]),
                     _ => {}
                 }
             }
@@ -1873,6 +1948,9 @@ impl Core for HostCore {
         self.count_holds();
         self.group_due = true;
         self.files_due = true;
+        if let Err(e) = self.mail.tick(self.today()) {
+            self.mail_error = Some(e);
+        }
         let (tick, time) = (self.tick, self.time());
         let stale: Vec<PeerId> = self
             .sessions
@@ -1918,7 +1996,18 @@ impl Core for HostCore {
         {
             self.send_presence();
         }
+        self.tell_mail()?;
+        if let Some(e) = self.mail_error.take() {
+            return Err(e);
+        }
+        let mail = self.mail.drain()?;
         let mut outs: Vec<Out> = self.out.drain(..).collect();
+        for (to, m) in mail {
+            if self.authed(&to) {
+                let bytes = m.to_frame();
+                outs.push(Out::Send { to, bytes });
+            }
+        }
         outs.extend(self.node.take_unsent().into_iter().map(Out::unsent));
         while let Some(o) = self.node.poll_output() {
             match o {
