@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::Path;
 
 use pooch_crypto::PublicKey;
-use pooch_group::chain::KeyLog;
+use pooch_group::chain::{KeyLog, KpRec};
 use pooch_store::{KvOp, KvStore};
 use pooch_wire::codec::{Dec, Enc};
 use pooch_wire::{EntryId, Hash, IdentityId, WireError};
@@ -197,6 +197,12 @@ fn key(kind: &[u8], id: &[u8]) -> Vec<u8> {
     [kind, id].concat()
 }
 
+/// The key package that `device` signed last: the one whose private key it
+/// will still have for longest.
+pub(crate) fn latest_kp<'a>(log: &'a KeyLog, device: &PublicKey) -> Option<&'a KpRec> {
+    log.kps.get(device)?.last()
+}
+
 fn number(b: Option<&[u8]>) -> u64 {
     b.and_then(|b| <[u8; 8]>::try_from(b).ok())
         .map_or(0, u64::from_be_bytes)
@@ -343,6 +349,12 @@ impl Private {
         }
         self.talks.entry(talk).or_default().insert(l.id());
         self.letters.insert(l.id(), l);
+    }
+
+    /// A letter as it was signed (tests).
+    #[cfg(test)]
+    pub(crate) fn letter(&self, id: &LetterId) -> &Letter {
+        self.letters[id].letter()
     }
 
     /// Where everything stands (tests).
@@ -929,9 +941,9 @@ impl MemberCore {
         let mut stops = Vec::new();
         for (who, own) in [(other, false), (&me, true)] {
             for (device, _) in view.devices_of(who) {
-                let theirs = |k: &pooch_group::chain::KpRec| k.identity == *who;
+                let theirs = |k: &KpRec| k.identity == *who;
                 if device != self.profile.device.public()
-                    && log.latest_kp(&device).is_some_and(theirs)
+                    && latest_kp(log, &device).is_some_and(theirs)
                 {
                     let taken = None;
                     stops.push(Stop { device, own, taken });
@@ -985,7 +997,7 @@ impl MemberCore {
             let plain = letter.and_then(|l| pad(l.bytes()));
             let info = envelope_info(&community, &device);
             // The one signed last is the one its device will open soonest.
-            let sealed = plain.zip(log.latest_kp(&device)).and_then(|(plain, kp)| {
+            let sealed = plain.zip(latest_kp(log, &device)).and_then(|(plain, kp)| {
                 let engine = self.groups.engine();
                 engine.seal_to(kp, &info, &plain).ok()
             });

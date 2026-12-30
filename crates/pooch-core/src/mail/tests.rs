@@ -154,7 +154,7 @@ fn seal_for(c: &MemCommunity, as_: &str, letter: &letter::Signed, to: &PublicKey
     let log = KeyLog::read(core.store());
     let info = envelope_info(&core.store().community(), to);
     let plain = pad(letter.bytes()).unwrap();
-    let kp = log.latest_kp(to).unwrap();
+    let kp = bag::latest_kp(&log, to).unwrap();
     join(core.groups.engine().seal_to(kp, &info, &plain).unwrap())
 }
 
