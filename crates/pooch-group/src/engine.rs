@@ -22,7 +22,9 @@
 //!    everyone, and older ones under the history setting. Under "from
 //!    join", never a key to something the person was shut out of when it
 //!    was sent (a channel restricted without them, then opened again);
-//! 7. deletes losing-branch secrets and snapshots older than 72 hours.
+//! 7. deletes losing-branch secrets and snapshots older than 72 hours,
+//!    except for one snapshot per group while no server has stated the
+//!    Commit after it (see [`Engine::expire`]).
 //!
 //! Outside `step`, [`Engine::reposts_due`] lists this device's entries
 //! sealed on a losing branch, for the caller to seal again.
@@ -301,6 +303,27 @@ fn descends(store: &CommunityStore, later: EntryId, earlier: EntryId) -> bool {
         }
     }
     false
+}
+
+/// The copy to go back to if the servers' Commits win: the last one from
+/// before the first Commit of `l`'s chain that none of `servers` has
+/// stated. `None` if they have stated them all.
+///
+/// A statement only counts if every head in it is here. Then so is every
+/// Commit that its server had, and whoever still follows their own has
+/// won.
+fn way_back(store: &CommunityStore, servers: &[IdentityId], l: &Local) -> Option<usize> {
+    let heads: Vec<&EntryId> = store
+        .statements()
+        .filter(|s| servers.contains(&s.signer))
+        .map(|s| s.heads_of(&store.key_log()))
+        .filter(|heads| heads.iter().all(|h| store.get(h).is_some()))
+        .flatten()
+        .collect();
+    let stated = |c: &EntryId| heads.iter().any(|h| store.is_ancestor(c, h));
+    let from = *l.snapshots.keys().next()?;
+    let first = (from..l.applied.len()).find(|i| !stated(&l.applied[*i]))?;
+    l.snapshots.range(..=first).next_back().map(|(i, _)| *i)
 }
 
 fn crypto() -> Result<CryptoProvider, GroupError> {
@@ -596,7 +619,7 @@ impl Engine {
             }
             out.extend(self.grants(store, view, &state, &log, &spec, kind, g, now));
         }
-        self.expire(now);
+        self.expire(store, &state.servers, now);
         out
     }
 
@@ -655,7 +678,10 @@ impl Engine {
                         picked = Some(c);
                         break;
                     }
-                    self.rollback(&g, e, now);
+                    if !self.rollback(log, &g, e, now) {
+                        picked = Some(c);
+                        break;
+                    }
                 }
                 // A group's first Commit can only be checked by its
                 // creator (who holds it as pending); a competing creator
@@ -704,35 +730,50 @@ impl Engine {
     }
 
     /// Rolls a group back to the state before `applied[to]`, or drops it if
-    /// there is no snapshot for that point.
-    fn rollback(&mut self, g: &GroupRef, to: usize, now: u64) {
+    /// there is no copy to start from. If the nearest copy is an earlier
+    /// one, the Commits in between are applied again (at the next step).
+    ///
+    /// openmls can't do that with this device's own Commits, except for the
+    /// first, which the copy has as pending. Then nothing happens (`false`):
+    /// the device can't take part for now, but it keeps the copy, and goes
+    /// back to it if a Commit wins that is early enough. A server that went
+    /// on by itself meanwhile has one.
+    fn rollback(&mut self, log: &KeyLog, g: &GroupRef, to: usize, now: u64) -> bool {
         let Some(l) = self.groups.get_mut(g) else {
-            return;
+            return true;
         };
-        let orphan: Vec<EntryId> = l.applied[to.min(l.applied.len())..].to_vec();
-        let snap = if to >= l.joined_at {
-            l.snapshots.get(&to).cloned()
-        } else {
-            None
-        };
-        let restored = snap.and_then(|s| {
+        let copy = l.snapshots.range(..=to).next_back();
+        if let Some((from, _)) = copy {
+            let own = |c: &EntryId| {
+                let rec = log.commits.get(c);
+                rec.is_none_or(|r| r.device == self.device)
+            };
+            if l.applied.iter().take(to).skip(*from + 1).any(own) {
+                return false;
+            }
+        }
+        let copy = copy.map(|(from, s)| (*from, s.clone()));
+        // All that leaves the chain: what is applied again counts again.
+        let gone = copy.as_ref().map_or(to, |(from, _)| *from);
+        let orphan: Vec<EntryId> = l.applied[gone.min(l.applied.len())..].to_vec();
+        let restored = copy.and_then(|(from, s)| {
             let storage = MlsStorage::restored(s.map);
             let gid = openmls::prelude::GroupId::from_slice(&g.0);
             MlsGroup::load(&storage, &gid)
                 .ok()
                 .flatten()
-                .map(|group| (storage, group, s.pending))
+                .map(|group| (from, storage, group, s.pending))
         });
         match restored {
-            Some((storage, mut group, pending)) => {
+            Some((from, storage, mut group, pending)) => {
                 if pending.is_none() {
                     let _ = group.clear_pending_commit(&storage);
                 }
                 l.storage = storage;
                 l.group = group;
-                l.applied.truncate(to);
+                l.applied.truncate(from);
                 l.pending = pending;
-                l.snapshots.retain(|i, _| *i < to);
+                l.snapshots.retain(|i, _| *i < from);
             }
             None => {
                 self.groups.remove(g);
@@ -740,6 +781,7 @@ impl Engine {
         }
         self.orphan(g, &orphan, now);
         self.dirty = true;
+        true
     }
 
     fn drop_group(&mut self, g: &GroupRef, now: u64) {
@@ -1585,7 +1627,16 @@ impl Engine {
         }
     }
 
-    fn expire(&mut self, now: u64) {
+    /// Deletes what was only kept for a fork, after 72 hours.
+    ///
+    /// One copy per group may stay longer: the one from before the first
+    /// Commit on this device's chain that no server has stated. Without a
+    /// connection the apps of the owner and of admins order Commits of
+    /// their own, week after week. If the server has others for the same
+    /// slots, they win, and the way back is that copy. (Joining anew isn't:
+    /// the Welcome is for a key package that may be gone long since, and
+    /// nobody adds a device whose leaf is still there.)
+    fn expire(&mut self, store: &CommunityStore, servers: &[IdentityId], now: u64) {
         let before = self.secrets.len();
         self.secrets.retain(|s| {
             s.orphaned_at
@@ -1593,10 +1644,14 @@ impl Engine {
         });
         let mut changed = before != self.secrets.len();
         self.keys_changed += u64::from(changed);
+        let old = |s: &Snap| now >= s.taken_at.saturating_add(FORK_WINDOW_MS);
         for l in self.groups.values_mut() {
+            if !l.snapshots.values().any(old) {
+                continue;
+            }
+            let stay = way_back(store, servers, l);
             let n = l.snapshots.len();
-            l.snapshots
-                .retain(|_, s| now < s.taken_at.saturating_add(FORK_WINDOW_MS));
+            l.snapshots.retain(|i, s| !old(s) || Some(*i) == stay);
             changed |= n != l.snapshots.len();
         }
         if changed {
