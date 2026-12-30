@@ -14,7 +14,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "README.md", "CONTRIBUTING.md", "SECURITY.md"]
+    paths-ignore: ["docs/**", "site/**", ".github/workflows/site.yml", "README.md", "CONTRIBUTING.md", "SECURITY.md"]
   workflow_dispatch:
     inputs:
       systems:
@@ -65,7 +65,7 @@ jobs:
           code=true
           if [ "$EVENT" = pull_request ]; then
             changed=$(git diff --name-only HEAD^1 HEAD)
-            if ! grep -qvE '^(docs/.*|README\.md|CONTRIBUTING\.md|SECURITY\.md)$' <<<"$changed"; then
+            if ! grep -qvE '^(docs/.*|site/.*|\.github/workflows/site\.yml|README\.md|CONTRIBUTING\.md|SECURITY\.md)$' <<<"$changed"; then
               code=false
             fi
           fi
