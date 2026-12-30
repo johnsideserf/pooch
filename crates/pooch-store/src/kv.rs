@@ -1,0 +1,527 @@
+//! A small durable key-value store for device state (spike 5): MLS group
+//! state and the outbox.
+//!
+//! ## File format
+//!
+//! ```text
+//! header  = "POOCHKV1"                        (8 bytes)
+//! record  = len:u32le  check:[u8; 8]  txn     (the entry log's framing)
+//! txn     = 0x01 op*
+//! op      = 0x00 klen:u32le key vlen:u32le value      put
+//!         / 0x01 klen:u32le key                       delete
+//!         / 0x02 klen:u32le prefix                    delete every key with this prefix
+//! ```
+//!
+//! **One record is one transaction.** [`KvStore::commit`] appends the
+//! whole transaction in one write and `fsync`s it before returning; on
+//! open, records are replayed in order. A crash mid-write leaves a torn
+//! last record, which fails its length or checksum, so opening cuts it
+//! off: that transaction never happened, and every earlier one is whole.
+//! A caller that does something visible (sends an entry) only after
+//! `commit` returns can never be ahead of what is on disk.
+//!
+//! **Compaction.** Overwritten values stay in the file until it grows to
+//! several times the live data; then the live map is written to a new
+//! file with [`crate::files::write_atomic`] (temporary file, `fsync`,
+//! rename, directory `fsync`), so a crash leaves either the old file or
+//! the new one.
+//!
+//! **Privacy.** The file holds secrets (MLS private keys, epoch secrets),
+//! so it is created owner-only (`0600` on Unix) and made so again on open
+//! if something loosened it. Windows relies on the per-user data folder's
+//! ACLs, as for key files.
+//!
+//! The whole map is kept in memory: device state for one community is
+//! small (kilobytes to a few megabytes).
+
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+
+use crate::StoreError;
+use crate::files::{Privacy, PrivacyCheck, check_private, make_private, sync_dir, write_atomic};
+use crate::log::{RECORD_HEADER, Repair, frame_max, parse_max};
+
+const MAGIC: &[u8; 8] = b"POOCHKV1";
+const TXN_VERSION: u8 = 1;
+/// The largest transaction accepted (a big group's ratchet tree fits many
+/// times over; anything larger is corruption).
+pub const MAX_TXN: usize = 64 << 20;
+/// Compaction packs this much into one record.
+const CHUNK: usize = 4 << 20;
+/// No compaction below this file size.
+const COMPACT_MIN: u64 = 1 << 20;
+
+/// One change in a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KvOp {
+    /// Sets `key` to `value`.
+    Put(Vec<u8>, Vec<u8>),
+    /// Removes `key` (a no-op if absent).
+    Delete(Vec<u8>),
+    /// Removes every key starting with the prefix.
+    DeletePrefix(Vec<u8>),
+}
+
+/// A durable, transactional key-value map in one owner-only file.
+#[derive(Debug)]
+pub struct KvStore {
+    path: PathBuf,
+    file: File,
+    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    file_len: u64,
+    live: u64,
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), &'static str> {
+    let len = u32::try_from(b.len()).map_err(|_| "value too large")?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn encode_txn(ops: &[KvOp]) -> Result<Vec<u8>, &'static str> {
+    let mut out = vec![TXN_VERSION];
+    for op in ops {
+        match op {
+            KvOp::Put(k, v) => {
+                out.push(0);
+                put_bytes(&mut out, k)?;
+                put_bytes(&mut out, v)?;
+            }
+            KvOp::Delete(k) => {
+                out.push(1);
+                put_bytes(&mut out, k)?;
+            }
+            KvOp::DeletePrefix(p) => {
+                out.push(2);
+                put_bytes(&mut out, p)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn take<'a>(data: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    if data.len() < n {
+        return None;
+    }
+    let (a, b) = data.split_at(n);
+    *data = b;
+    Some(a)
+}
+
+fn take_bytes(data: &mut &[u8]) -> Option<Vec<u8>> {
+    let mut len = [0u8; 4];
+    len.copy_from_slice(take(data, 4)?);
+    let n = usize::try_from(u32::from_le_bytes(len)).ok()?;
+    take(data, n).map(<[u8]>::to_vec)
+}
+
+fn decode_txn(mut data: &[u8]) -> Option<Vec<KvOp>> {
+    let d = &mut data;
+    if take(d, 1)? != [TXN_VERSION] {
+        return None;
+    }
+    let mut ops = Vec::new();
+    while !d.is_empty() {
+        let tag = take(d, 1)?[0];
+        let k = take_bytes(d)?;
+        ops.push(match tag {
+            0 => KvOp::Put(k, take_bytes(d)?),
+            1 => KvOp::Delete(k),
+            2 => KvOp::DeletePrefix(k),
+            _ => return None,
+        });
+    }
+    Some(ops)
+}
+
+fn size(k: &[u8], v: &[u8]) -> u64 {
+    (k.len() + v.len() + 9) as u64
+}
+
+fn open_owner_only(path: &Path) -> std::io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
+impl KvStore {
+    /// Opens (or creates) the store at `path`. A torn last transaction is
+    /// cut off and reported.
+    pub fn open(path: &Path) -> Result<(KvStore, Option<Repair>), StoreError> {
+        let existed = path.exists();
+        let mut file = open_owner_only(path).map_err(|e| StoreError::io(path, "open", e))?;
+        if existed && let Ok(PrivacyCheck::Exposed(_)) = check_private(path) {
+            make_private(path)?;
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|e| StoreError::io(path, "read", e))?;
+        let mut repair = None;
+        let mut map = BTreeMap::new();
+        if data.len() < MAGIC.len() {
+            if !data.is_empty() && !MAGIC.starts_with(&data) {
+                return Err(StoreError::NotAPoochLog(path.to_path_buf()));
+            }
+            if !data.is_empty() {
+                repair = Some(Repair {
+                    dropped_bytes: data.len() as u64,
+                    kept_records: 0,
+                    reason: "incomplete file header",
+                });
+            }
+            file.set_len(0)
+                .map_err(|e| StoreError::io(path, "reset", e))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| StoreError::io(path, "seek in", e))?;
+            file.write_all(MAGIC)
+                .map_err(|e| StoreError::io(path, "write", e))?;
+            file.sync_all()
+                .map_err(|e| StoreError::io(path, "flush", e))?;
+            if !existed && let Some(dir) = path.parent() {
+                sync_dir(dir)?;
+            }
+            data = MAGIC.to_vec();
+        } else {
+            if &data[..MAGIC.len()] != MAGIC {
+                return Err(StoreError::NotAPoochLog(path.to_path_buf()));
+            }
+            let (records, good, why) = parse_max(&data[MAGIC.len()..], MAX_TXN);
+            let mut kept = MAGIC.len();
+            let mut stop = why;
+            let mut applied = 0;
+            for r in &records {
+                let Some(ops) = decode_txn(r) else {
+                    stop = Some("unreadable transaction");
+                    break;
+                };
+                apply(&mut map, ops);
+                kept += RECORD_HEADER + r.len();
+                applied += 1;
+            }
+            debug_assert!(kept <= MAGIC.len() + good);
+            if let Some(reason) = stop {
+                file.set_len(kept as u64)
+                    .map_err(|e| StoreError::io(path, "repair", e))?;
+                file.sync_all()
+                    .map_err(|e| StoreError::io(path, "flush", e))?;
+                repair = Some(Repair {
+                    dropped_bytes: (data.len() - kept) as u64,
+                    kept_records: applied,
+                    reason,
+                });
+                data.truncate(kept);
+            }
+        }
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| StoreError::io(path, "seek in", e))?;
+        let live = map.iter().map(|(k, v)| size(k, v)).sum();
+        Ok((
+            KvStore {
+                path: path.to_path_buf(),
+                file,
+                map,
+                file_len: data.len() as u64,
+                live,
+            },
+            repair,
+        ))
+    }
+
+    /// The file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The value at `key`.
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        self.map.get(key).map(Vec::as_slice)
+    }
+
+    /// Every key and value, sorted by key.
+    pub fn map(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
+        &self.map
+    }
+
+    /// Keys and values starting with `prefix`, in key order.
+    pub fn scan<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        self.map
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(move |(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+    }
+
+    /// True if the store holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Applies `ops` as one transaction. On `Ok` they survive a crash; on
+    /// `Err` none of them took effect, in memory or (after a restart) on
+    /// disk.
+    pub fn commit(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let txn = encode_txn(&ops).map_err(|what| self.corrupt(what))?;
+        let mut buf = Vec::with_capacity(txn.len() + RECORD_HEADER);
+        frame_max(&txn, MAX_TXN, &mut buf).map_err(|what| self.corrupt(what))?;
+        let written = self
+            .file
+            .write_all(&buf)
+            .and_then(|()| self.file.sync_data());
+        if let Err(e) = written {
+            // Leave the file as it was, so a later commit doesn't append
+            // after a half-written record.
+            let _ = self.file.set_len(self.file_len);
+            let _ = self.file.seek(SeekFrom::End(0));
+            return Err(StoreError::io(&self.path, "write", e));
+        }
+        self.file_len += buf.len() as u64;
+        apply(&mut self.map, ops);
+        self.live = self.map.iter().map(|(k, v)| size(k, v)).sum();
+        if self.file_len > COMPACT_MIN && self.file_len > 4 * self.live {
+            self.compact()?;
+        }
+        Ok(())
+    }
+
+    /// Rewrites the file with only the live data (atomically).
+    pub fn compact(&mut self) -> Result<(), StoreError> {
+        let mut out = MAGIC.to_vec();
+        let mut chunk: Vec<KvOp> = Vec::new();
+        let mut chunk_len = 0usize;
+        let flush = |chunk: &mut Vec<KvOp>, out: &mut Vec<u8>| -> Result<(), &'static str> {
+            if !chunk.is_empty() {
+                let txn = encode_txn(chunk)?;
+                frame_max(&txn, MAX_TXN, out)?;
+                chunk.clear();
+            }
+            Ok(())
+        };
+        for (k, v) in &self.map {
+            if chunk_len + k.len() + v.len() > CHUNK {
+                flush(&mut chunk, &mut out).map_err(|w| self.corrupt(w))?;
+                chunk_len = 0;
+            }
+            chunk_len += k.len() + v.len() + 9;
+            chunk.push(KvOp::Put(k.clone(), v.clone()));
+        }
+        flush(&mut chunk, &mut out).map_err(|w| self.corrupt(w))?;
+        write_atomic(&self.path, &out, Privacy::OwnerOnly)?;
+        let mut file =
+            open_owner_only(&self.path).map_err(|e| StoreError::io(&self.path, "open", e))?;
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| StoreError::io(&self.path, "seek in", e))?;
+        self.file = file;
+        self.file_len = out.len() as u64;
+        Ok(())
+    }
+
+    /// Bytes in the file now (for tests and doctor).
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    fn corrupt(&self, what: &str) -> StoreError {
+        StoreError::Corrupt {
+            path: self.path.clone(),
+            what: what.into(),
+        }
+    }
+}
+
+fn apply(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
+    for op in ops {
+        match op {
+            KvOp::Put(k, v) => {
+                map.insert(k, v);
+            }
+            KvOp::Delete(k) => {
+                map.remove(&k);
+            }
+            KvOp::DeletePrefix(p) => {
+                let doomed: Vec<Vec<u8>> = map
+                    .range::<[u8], _>((Bound::Included(p.as_slice()), Bound::Unbounded))
+                    .take_while(|(k, _)| k.starts_with(&p))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in doomed {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+}
+
+/// Applies `ops` to a plain map, as [`KvStore::commit`] would (for
+/// callers that keep a copy).
+pub fn apply_ops(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
+    apply(map, ops);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(k: &str, v: &str) -> KvOp {
+        KvOp::Put(k.as_bytes().to_vec(), v.as_bytes().to_vec())
+    }
+
+    fn scratch() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.kv");
+        (d, p)
+    }
+
+    #[test]
+    fn round_trip_across_reopen() {
+        let (_d, p) = scratch();
+        {
+            let (mut kv, r) = KvStore::open(&p).unwrap();
+            assert!(r.is_none() && kv.is_empty());
+            kv.commit(vec![put("a/1", "x"), put("a/2", "y"), put("b", "z")])
+                .unwrap();
+            kv.commit(vec![KvOp::Delete(b"b".to_vec()), put("a/1", "x2")])
+                .unwrap();
+        }
+        let (kv, r) = KvStore::open(&p).unwrap();
+        assert!(r.is_none());
+        assert_eq!(kv.get(b"a/1"), Some(&b"x2"[..]));
+        assert_eq!(kv.get(b"b"), None);
+        let a: Vec<_> = kv.scan(b"a/").map(|(k, _)| k.to_vec()).collect();
+        assert_eq!(a, vec![b"a/1".to_vec(), b"a/2".to_vec()]);
+    }
+
+    #[test]
+    fn delete_prefix_removes_only_that_prefix() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.commit(vec![
+            put("g/1/a", "1"),
+            put("g/1/b", "2"),
+            put("g/2/a", "3"),
+        ])
+        .unwrap();
+        kv.commit(vec![
+            KvOp::DeletePrefix(b"g/1/".to_vec()),
+            put("g/1/c", "4"),
+        ])
+        .unwrap();
+        drop(kv);
+        let (kv, _) = KvStore::open(&p).unwrap();
+        let keys: Vec<_> = kv.map().keys().cloned().collect();
+        assert_eq!(keys, vec![b"g/1/c".to_vec(), b"g/2/a".to_vec()]);
+    }
+
+    /// Every cut of the file lands on a whole number of transactions: a
+    /// torn transaction is rolled back entirely, never half-applied.
+    #[test]
+    fn a_torn_transaction_is_rolled_back_whole() {
+        let (_d, p) = scratch();
+        let txns = vec![
+            vec![put("k1", "one"), put("k2", "two")],
+            vec![
+                put("k1", "uno"),
+                KvOp::Delete(b"k2".to_vec()),
+                put("k3", "tre"),
+            ],
+            vec![KvOp::DeletePrefix(b"k".to_vec()), put("z", "end")],
+        ];
+        let mut ends = vec![MAGIC.len()];
+        let mut states = vec![BTreeMap::new()];
+        {
+            let (mut kv, _) = KvStore::open(&p).unwrap();
+            for t in &txns {
+                kv.commit(t.clone()).unwrap();
+                ends.push(kv.file_len() as usize);
+                states.push(kv.map().clone());
+            }
+        }
+        let full = std::fs::read(&p).unwrap();
+        for cut in MAGIC.len()..=full.len() {
+            std::fs::write(&p, &full[..cut]).unwrap();
+            let (kv, repair) = KvStore::open(&p).unwrap();
+            let whole = ends.iter().filter(|&&e| e <= cut).count() - 1;
+            assert_eq!(kv.map(), &states[whole], "cut at {cut}");
+            assert_eq!(repair.is_some(), !ends.contains(&cut), "cut at {cut}");
+            assert_eq!(std::fs::metadata(&p).unwrap().len() as usize, ends[whole]);
+        }
+    }
+
+    #[test]
+    fn compaction_keeps_the_live_map_and_shrinks_the_file() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        let big = "v".repeat(64 << 10);
+        for i in 0..40 {
+            kv.commit(vec![put("hot", &format!("{i}{big}")), put("cold", "c")])
+                .unwrap();
+        }
+        // Compaction ran on its own along the way.
+        assert!(kv.file_len() < 40 * (64 << 10), "{}", kv.file_len());
+        let before = kv.map().clone();
+        kv.compact().unwrap();
+        drop(kv);
+        let (kv, r) = KvStore::open(&p).unwrap();
+        assert!(r.is_none());
+        assert_eq!(kv.map(), &before);
+        let names: Vec<_> = std::fs::read_dir(p.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "no temporary files left: {names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.commit(vec![put("secret", "s")]).unwrap();
+        assert_eq!(check_private(&p).unwrap(), PrivacyCheck::Private);
+        kv.compact().unwrap();
+        assert_eq!(check_private(&p).unwrap(), PrivacyCheck::Private);
+        drop(kv);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = KvStore::open(&p).unwrap();
+        assert_eq!(check_private(&p).unwrap(), PrivacyCheck::Private);
+    }
+
+    #[test]
+    fn foreign_files_are_left_alone() {
+        let (_d, p) = scratch();
+        std::fs::write(&p, b"not a pooch file at all").unwrap();
+        assert!(matches!(
+            KvStore::open(&p),
+            Err(StoreError::NotAPoochLog(_))
+        ));
+        assert_eq!(std::fs::read(&p).unwrap(), b"not a pooch file at all");
+    }
+
+    #[test]
+    fn garbage_inside_a_good_frame_is_cut_off() {
+        let (_d, p) = scratch();
+        {
+            let (mut kv, _) = KvStore::open(&p).unwrap();
+            kv.commit(vec![put("a", "1")]).unwrap();
+        }
+        // A well-framed record whose transaction is not readable.
+        let mut data = std::fs::read(&p).unwrap();
+        frame_max(&[9, 9, 9], MAX_TXN, &mut data).unwrap();
+        std::fs::write(&p, &data).unwrap();
+        let (kv, r) = KvStore::open(&p).unwrap();
+        assert_eq!(kv.get(b"a"), Some(&b"1"[..]));
+        assert_eq!(r.unwrap().reason, "unreadable transaction");
+    }
+}

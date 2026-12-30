@@ -1,0 +1,21 @@
+[package]
+name = "pooch-log"
+description = "Pooch entry store: DAG validation on receipt, equivocation detection, display order and channel views"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-crypto.workspace = true
+pooch-wire.workspace = true
+pooch-identity.workspace = true
+pooch-auth.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

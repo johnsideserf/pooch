@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-links-off"
+description = "Enables the links_off command without any pre-configured scope."
+commands.allow = ["links_off"]
+
+[[permission]]
+identifier = "deny-links-off"
+description = "Denies the links_off command without any pre-configured scope."
+commands.deny = ["links_off"]

@@ -1,0 +1,141 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pooch-crypto",
+    "crates/pooch-wire",
+    "crates/pooch-identity",
+    "crates/pooch-auth",
+    "crates/pooch-log",
+    "crates/pooch-transport",
+    "crates/pooch-transport-mem",
+    "crates/pooch-transport-iroh",
+    "crates/pooch-sync",
+    "crates/pooch-group",
+    "crates/pooch-sim",
+    "crates/pooch-store",
+    "crates/pooch-files",
+    "crates/pooch-invite",
+    "crates/pooch-pairing",
+    "crates/pooch-doctor",
+    "crates/pooch-core",
+    "crates/pooch-mcp",
+    "crates/pooch-client",
+    "crates/pooch-cli",
+    # Needs WebKitGTK on Linux; CI builds it in the `desktop` job.
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+repository = "https://github.com/johnsideserf/pooch"
+publish = false
+
+[workspace.dependencies]
+# Internal crates.
+pooch-crypto = { path = "crates/pooch-crypto" }
+pooch-wire = { path = "crates/pooch-wire" }
+pooch-identity = { path = "crates/pooch-identity" }
+pooch-auth = { path = "crates/pooch-auth" }
+pooch-log = { path = "crates/pooch-log" }
+pooch-transport = { path = "crates/pooch-transport" }
+pooch-transport-mem = { path = "crates/pooch-transport-mem" }
+pooch-sync = { path = "crates/pooch-sync" }
+pooch-group = { path = "crates/pooch-group" }
+pooch-sim = { path = "crates/pooch-sim" }
+pooch-transport-iroh = { path = "crates/pooch-transport-iroh" }
+pooch-store = { path = "crates/pooch-store" }
+pooch-files = { path = "crates/pooch-files" }
+pooch-invite = { path = "crates/pooch-invite" }
+pooch-pairing = { path = "crates/pooch-pairing" }
+pooch-doctor = { path = "crates/pooch-doctor" }
+pooch-core = { path = "crates/pooch-core" }
+pooch-mcp = { path = "crates/pooch-mcp" }
+pooch-client = { path = "crates/pooch-client" }
+
+# External crates: kept few and well known.
+blake3 = { version = "1.8", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+minicbor = { version = "2.3", features = ["alloc"] }
+proptest = "1.12"
+# Iroh is pinned exactly (protocol-outline §12; spike 2 day-one notes in
+# docs/poc/spike-2.md). Default features are off: no portmapper (UPnP/PCP
+# probing of the local router), PQ-hybrid TLS key exchange kept.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server"] }
+tokio = { version = "1.52", default-features = false }
+
+# Spike 3. Security-relevant crates are pinned exactly.
+# AEAD for the device-add channel (RustCrypto; NCC Group audited the crate,
+# not Pooch's use of it).
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+# OS randomness for keys, invite secrets and challenges.
+getrandom = "=0.4.4"
+# The PAKE for device add (RustCrypto PAKEs).
+spake2 = "=0.4.0"
+# UPnP / NAT-PMP / PCP to the local router only (n0, the iroh team).
+portmapper = { version = "=0.20.3", default-features = false }
+# The official Rust MCP SDK; stdio server only.
+rmcp = { version = "=3.16.0", default-features = false, features = ["macros", "server", "transport-io"] }
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+directories = "6.0"
+qrcode = { version = "0.15", default-features = false }
+data-encoding = "2.11"
+tempfile = "3.20"
+
+# Spike 4: MLS (RFC 9420). Release candidates, pinned exactly; the PQ
+# feature enables ciphersuite 0x0010 (X-Wing hybrid KEM, docs/poc/spike-4.md).
+# These need Rust 1.94, so only the crates that use them set that MSRV.
+openmls = { version = "=0.10.0-rc.3", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.3", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0-rc.3", features = ["draft-ietf-mls-pq-ciphersuites"] }
+# Spike 7: NFKC for display names (already in the tree via the URL stack).
+unicode-normalization = "0.1.26"
+# Spike 9: picture previews (decode, resize, encode), four formats only, and
+# lossless access to a picture's metadata segments. They parse untrusted
+# bytes, so they are pinned exactly.
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+img-parts = "=0.4.2"
+# Spike 5: openmls's storage trait is implemented by pooch-group over
+# pooch-store; openmls_memory_storage is no longer used.
+
+# Line numbers in backtraces, no variable info: with full debug info every
+# test binary is over 500 MB, which fills CI's disk and a small machine's
+# memory at link time. For a debugger: CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+# Optimise dependencies (Ed25519, BLAKE3) even in dev and test builds: the
+# property tests sign and verify thousands of entries.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The same for our own crates that every test leans on: checking signatures
+# and working out who may do what. Unoptimised, that is most of the time the
+# tests take. The other crates stay quick to compile.
+[profile.dev.package.pooch-auth]
+opt-level = 2
+
+[profile.dev.package.pooch-crypto]
+opt-level = 2
+
+[profile.dev.package.pooch-identity]
+opt-level = 2
+
+[profile.dev.package.pooch-log]
+opt-level = 2
+
+[profile.dev.package.pooch-wire]
+opt-level = 2
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rejoin"
+description = "Enables the rejoin command without any pre-configured scope."
+commands.allow = ["rejoin"]
+
+[[permission]]
+identifier = "deny-rejoin"
+description = "Denies the rejoin command without any pre-configured scope."
+commands.deny = ["rejoin"]

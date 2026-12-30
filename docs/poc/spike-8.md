@@ -1,0 +1,437 @@
+# POC spike 8: anchoring late entries
+
+Status: proof of concept. Not a product, not audited, not stable.
+
+Spike 7 left this gap open (its "Gaps" list, first item): a paused or
+muted agent's entry that cites only heads from before the stop was
+accepted, so a modified agent could backdate posts. The same hole exists
+for a stolen device after its revocation, and for a removed member's
+chat. Hash links alone can't tell a late but genuine entry from a
+backdated one (threat-model §6.1, Keyhive's point).
+
+Spike 8 uses the community's sequencers' signed **heads statements**
+(spike 2) as an **anchor**: a "first seen by the community" order that
+every replica can check from data it holds. Entries from a stopped or
+revoked actor that the community first saw after the stop are rejected
+everywhere, deterministically.
+
+For people this is normally invisible. The only visible changes: a
+stopped agent's or revoked device's late posts never appear; a removed
+member's chat that the community first saw after the removal never
+appears; and a post that is waiting for the order to be settled shows,
+dimmed, as **Pending** for a moment.
+
+## The rule set, in plain words
+
+### Words
+
+- A **statement** is what a sequencer signs: its heads for every log, a
+  sequence number, and (new in spike 8) who signed it and the statement
+  before it in its own chain (`prev`). One signing device of one identity
+  makes one **chain**.
+- A statement **covers** an entry if the entry is one of the statement's
+  heads for its log, or in their causal past within that log. A statement
+  that doesn't list a log covers nothing in it.
+- **Sequencers** are the same list, in the same order, as the MLS
+  sequencer priority of spike 4 (protocol-outline §7.4): the servers in
+  `server_list` order, then the owner and the admins by rank, ties by
+  seniority. Two devices of one identity: the lower device key first.
+- A **cut-off** is a membership entry that changes whether someone may
+  post: a ban, an unban or a (re-)add of the author; a `device_remove` or
+  `device_add` of the signing device; an agent's pause or mute, on or
+  off; and for an agent, the same for its owner's membership.
+- A **boundary pair** for a cut-off `y` on a chain is the first statement
+  `A` of that chain that covers `y`, and the statement `B` before it
+  (`A.prev`), which doesn't. `B` is "everything this sequencer had seen
+  just before it saw `y`". If `A` is the first statement of its chain,
+  `B` is "nothing".
+
+### Which entries are anchored
+
+Only content entries (messages, edits, reactions, threads, tasks,
+approvals) whose author has a cut-off that is **not** in the causal past
+of the entry's own `auth_heads`. Everyone else's entries, which is every
+entry in the normal case, are decided exactly as before, with no change
+and no waiting.
+
+Membership and key-log entries are not anchored: authority entries keep
+the strong-removal rule (protocol-outline §5.4), which already rejects
+everything a removed admin signs concurrently with the removal. Anchoring
+only ever adds rejections.
+
+### Seen before or after
+
+For one cut-off `y` and one entry `E`, walk the sequencers in priority
+order as they were at `y` (the server list and roles in `y`'s causal
+past, plus `y`), skipping chains that are forked (below), and use the
+first chain that has a boundary pair `(B, A)` for `y`:
+
+1. `B` covers `E`: **E was seen before y**. Done.
+2. Neither `B` nor `A` covers `E`: **E was seen after y**. Done. (This
+   can be decided before `E` has reached anyone: neither statement lists
+   it.)
+3. `A` covers both: a **tie**. This chain saw both in one step (for
+   example, it was offline and caught up on both at once), so it says
+   nothing about their order. Try the next sequencer.
+4. A head that `B` or `A` lists for `E`'s log is not stored here, or `A`'s
+   predecessor isn't held: **undecided** for now. Stop (don't fall
+   through, or replicas holding fewer entries would decide differently).
+
+A chain whose signing device was not valid at `A`'s membership heads is
+skipped. If the walk ends after at least one tie, `E` counts as **after**
+`y`. If no chain has a pair for `y` at all, it is **undecided**.
+
+### The verdict
+
+For an entry `E` that the existing rules accept:
+
+- Any of its cut-offs undecided: **pending**. Shown as pending, takes no
+  effect (an edit doesn't apply, a reaction doesn't count, a reply or
+  thread built on it is pending too), until the anchor arrives.
+- Otherwise, take the membership state at `E`'s `auth_heads` **plus**
+  every cut-off seen before `E` (with their causal past). This is "the
+  community's state when it first saw `E`". If the author was stopped,
+  removed, or their device revoked in that state, `E` is **invalid**
+  (`SeenAfter`, with the reason the existing rule would give:
+  `AgentPaused`, `AgentMuted`, `NotAMember`, `DeviceNotValid`,
+  `AgentOwnerNotMember`).
+- Otherwise the existing verdict stands: valid, or flagged for a message
+  concurrent with a removal (decision 10).
+
+A resume or a re-add is a cut-off too, so an agent that was paused and
+resumed can still post late entries the community first saw after the
+resume (it may post anything then anyway).
+
+### Removed members (decision 10, sharpened)
+
+- A removed member's message the community saw **after** the removal is
+  rejected, whether it cites old heads (backdated) or new ones
+  (concurrent).
+- One seen **before** the removal but written concurrently with it (its
+  `auth_heads` include something the removal hadn't seen) keeps decision
+  10's treatment: kept, collapsed, labelled "sent around the time X was
+  removed", deletable by admins.
+- One seen before and not concurrent is a normal message: it really was
+  sent first.
+
+What members see changes only for chat the community first saw after the
+removal: under spike 7 it showed (labelled if provably concurrent,
+unlabelled if not); now it never shows. The typical case is a member who
+keeps chatting on the far side of a partition after the server has taken
+in the ban (sim test `rejoin_after_ban`).
+
+### What statements count
+
+- Signed by a device that is valid in its identity at the statement's own
+  membership heads, of an identity that is a sequencer at `y`.
+- Not from a **forked** chain: two statements with one sequence number,
+  or a later statement that drops a head an earlier one listed (spike 2's
+  `SameSeq` and `Rollback`). A forked chain counts for nothing, for every
+  cut-off, on every replica that holds the evidence; the fork is surfaced
+  (the existing fork proofs, plus the store's own list, which is synced).
+  Entries it would have decided fall to the next sequencer, or stay
+  pending.
+
+### How statements are kept and synced
+
+- **Every replica keeps statements durably**: the latest of each chain,
+  each chain's first statement, every consecutive pair whose membership
+  heads differ (any pair that could be a boundary pair), and fork
+  evidence. Statements whose step only moved content heads are dropped
+  once superseded: they can never be a boundary. Because every possible
+  boundary is durable and synced, two replicas with the same entries and
+  statements reach the same verdict.
+- **They sync like entries:** nodes announce the IDs of the statements
+  they keep (on connect and with every full heads exchange), fetch the
+  ones they lack, and forward new ones. A late joiner gets every boundary
+  pair, so it reaches the same verdicts on old history.
+- **A sequencer signs only at a quiet point** (nothing missing, nothing
+  parked), every 3 ticks (150 ms), or after 20 ticks (1 s) without one.
+  So what it learns while catching up lands in one step: a tie, never a
+  made-up order.
+- **The server signs with its member device key** (it is an identity in
+  `server_list`), so who may sign is read from the membership log, not
+  from configuration.
+- **Owners and admins sign when no server is reachable** (after 10 ticks,
+  500 ms, without a server session) or once the server's chain is proven
+  forked, as §7.4's fallback sequencers. Members and agents never sign.
+- **A signer never contradicts its own chain:** it chains to its own last
+  statement, and if it has lost its store it waits until sync gives back
+  what its last statement listed. Otherwise an honest admin restarting
+  from scratch would look like a fork.
+- **The host persists its statements** next to its store
+  (`statements.kv`), before sending anything that depends on them; so do
+  members, for the statements they keep.
+
+### Any number of logs
+
+A statement lists the heads of every log. With some hundreds of threads, or
+about 900 loose ends in one channel, that used to be too large for a frame:
+it wasn't sent, and an app that connected afterwards sent nothing. What a
+statement *means* is as it was; how it is signed, sent and stored changed:
+
+- **The signature covers a hash of the list**, beside the community, signer,
+  device, number and previous statement. So whoever gets a statement can
+  check who signed it, and ask for it by its ID, before knowing the list.
+- **What is sent and stored is what differs** from an earlier statement of
+  the same chain that the other side has, or that is on disk for good. A
+  message in one of 1,000 threads makes a statement of less than 500 bytes.
+  The list that comes out must have the signed hash, or it isn't used. If
+  the earlier statement is missing, because a frame was lost, the receiver
+  asks for the whole.
+- **What doesn't fit a frame comes in parts**: the first statement of a
+  connection, a whole one that was asked for, and a fork proof, which holds
+  two. The parts name the hash of the whole message, come in any order, and
+  are looked at only once all are there and the hash is right. Unfinished
+  messages are limited to 4 per peer, and to 4 MiB (64 MiB from the
+  community's own server).
+- **In memory a list that is the same in many statements is there once.**
+
+Measured: 500 threads and 2,000 membership changes (4,000 statements) took
+141 MB as whole statements and take 1.6 MB now.
+
+A limit on loose ends keeps the list short as well, however many devices and
+logs somebody spreads them over: see "Loose ends in channels" in the
+[protocol outline](../protocol-outline.md), §5.
+
+**How much of it is taken and kept**. Anybody can make up logs:
+
+- A statement by anybody but the community's server may list 1,000 logs that
+  this node doesn't have. An honest admin lists only what they hold, and what
+  is missing here arrives sooner or later; then it is asked for again. The
+  server may list twice as many as are here and 10,000 more, because somebody
+  who just joined has none, and must hear the server's word before they can
+  write. The same goes for what is read back from disk.
+- The kept statements of one signer count as long as their lists are
+  together, with 2,000 more for each: 32 million for the server (2,000
+  membership changes with 3,000 threads from the start, or 8,000 in a small
+  community) and 4 million for anybody else. The larger number is for whoever
+  was ever on the server list, so what a replaced server had stated stays.
+- Over that, pairs that nothing depends on go first: those that name entries
+  nobody here has or whose signer wasn't a sequencer at their heads, then
+  those between which nobody was put out (joins, names, channels). The
+  boundary of a ban, a removal, a removed device or a paused agent goes only
+  if even those are too many together, and then the newest of whoever signed
+  the most. That is normally the busiest honest moderator: if somebody else
+  makes the lists long enough (over 100,000 threads, about two weeks of all
+  that one person may write), the newest bans of that moderator lose their
+  boundary first. A cut-off has at most two statements on a chain, so there is
+  room for 2,000 with 3,000 threads and 8,000 in a small community. Whoever
+  signs one pays for it at the server's door.
+- A check for a rollback looks for a missing entry first, and is made again
+  only when that one arrives. Each chain has its own list of open checks. The
+  past of a list is worked out once for each log.
+- The heads of a log are never ancestors of each other. A statement that
+  lists such heads is refused with its chain, like a fork. If entries are
+  missing for that, it is looked at again when they arrive.
+- Once a chain has forked, only the evidence is kept, and nothing more of it
+  is taken.
+
+## Worked example
+
+`#general`, owner Olivia, her agent `helper`, server S (primary).
+
+1. S signs statement 41: heads `M7` (membership), `G20` (`#general`).
+2. helper posts `G21` ("deploying now"), citing membership `M7`.
+3. Olivia pauses helper: membership entry `M8` (`agent_pause on`).
+4. S receives `G21`, then `M8`, and signs 42 with `M8`, `G21`.
+   No statement shows one before the other.
+5. A modified helper, now paused, signs `G22` ("all done!"), citing only
+   `M7` (before the pause) and parent `G21`. S receives it and signs 43.
+
+The boundary pair for `M8` on S's chain is `(41, 42)`:
+
+- `G21`: 41 doesn't cover it, 42 covers both `G21` and `M8`: a **tie**.
+  No other chain has a pair: **after**. The state at `M7` plus `M8` has
+  helper paused: **invalid** (`SeenAfter(AgentPaused)`).
+  - If `G21` had reached S one statement earlier (41 covers it), it
+    would be **before**: accepted.
+- `G22`: neither 41 nor 42 covers it: **after**: **invalid**. Under
+  spike 7 it was accepted (its `auth_heads` lie wholly before the pause).
+
+Every replica computes this from the entries and statements 41 and 42.
+One that has `G22` but only statement 41 shows it as **pending**, until
+42 arrives.
+
+If S had been down and the backup server B had stated `(41', 42')` with
+`M8` first, B's pair would decide while S has none for `M8`. When S comes
+back and states `M8` and `G22` in one step, that is a tie on S's chain,
+so B's order still decides.
+
+## What a malicious server can and can't do
+
+**Can:**
+- **Delay anchoring.** Hold back a member's entry, or sign statements
+  late, so that the community "first sees" a genuine entry after a stop
+  or removal: that entry is then rejected. It could already drop entries
+  outright (threat-model §6.7), so this adds a subtler way to do what it
+  already could. It can only do it to entries of people who have a
+  cut-off.
+- **Stall a decision.** Never sign a statement covering a cut-off: the
+  affected actor's late entries stay pending (not accepted). Admins only
+  step in when the server is unreachable or proven forked, so a server
+  that stays connected but never states a cut-off stalls those entries
+  for as long as it does.
+- **Order by arrival, which it controls.** Within its own chain it
+  decides what it "saw first", and as the first sequencer its order wins.
+- **Overrule an admin's order after a heal.** In a split brain, the
+  primary's view decides, as for MLS Commits (spike 4). A verdict reached
+  from an admin's or backup's statements can change when the primary's
+  statements arrive.
+
+**Can't:**
+- Make a backdated entry from a stopped actor accepted after a stop it
+  already anchored: its own earlier statement proves the stop came first.
+  To pretend otherwise it must sign a statement that drops what it
+  already listed (`Rollback`) or two with one number (`SameSeq`). Whoever
+  gets both has the proof; a forked chain then counts for nothing, and the
+  admins sequence instead. But apps connect only to the server, so one that
+  shows each member only one of the two isn't caught today.
+- Use forked statements to decide anything, on any replica that has the
+  evidence (sim test `an_equivocating_servers_chain_decides_nothing`).
+- Forge statements for another sequencer, or entries for anyone.
+- Affect anyone without a cut-off: their entries are never anchored.
+
+## Trade-offs
+
+- **A genuine late post can be lost.** An agent's post written before a
+  pause but delivered after it (an offline outbox) is rejected. The
+  community can't tell it from a backdated one; that is the price
+  (Keyhive's point). Tested:
+  `a_genuine_offline_post_delivered_after_a_pause_is_rejected`.
+- **Ties count against the entry.** An entry and a stop that reach the
+  sequencer within one statement interval (150 ms) are a tie, so the
+  entry is rejected unless a lower sequencer saw them apart.
+- **Pending is visible.** A stopped actor's entry that reaches a replica
+  before the statement that orders it shows as pending (dimmed, "Pending")
+  for a moment. Agents (MCP) don't see pending messages at all.
+- **Verdicts can change** while statements are still arriving: from
+  pending to accepted or rejected, and in a split brain from an admin's
+  order to the primary's. Statuses are computed on demand, so this is the
+  same "converges after exchanging" property as before. The app updates a
+  pending message in place, or removes it.
+- **Late entries seen after a stop and its undoing are accepted.** A
+  backdated post the community first saw after both a pause and the
+  resume is accepted: the agent may post then anyway.
+- **Statements are kept for every membership change**: two per change per
+  chain, plus each chain's first. Statement IDs are announced in full on
+  each full heads exchange. Membership changes are rare compared with
+  messages; a community with a very long membership history would want a
+  summary here (gap below).
+
+## What was built
+
+- `pooch-wire`: `HeadsStatement`: signer identity, device, `seq`, `prev`,
+  heads per log; canonical CBOR, domain separated from entries so device
+  keys can sign both. Now version 3 (`pooch/heads-statement/v3`), which
+  signs a hash of the list, and `StatementDelta`. Golden vectors in
+  `tests/vectors/statements.txt`.
+- `pooch-auth`: the sequencer list moved here from `pooch-group` (one
+  definition for MLS and anchoring); `cut_offs` and `standing_in`.
+- `pooch-log`: `anchor` (the statement book, admission, fork detection,
+  retention, the side rule) and the verdict in the store's content
+  status, so every caller gets one answer; `EntryStatus::Pending`,
+  `Invalid::SeenAfter`, `MessageView.pending`.
+- `pooch-sync`: statement ID announce and fetch (`StatementIds`,
+  `WantStatements`); who signs and when; `Signer`. Now sync version 3, with
+  statements as deltas, `Part` and `Summary`.
+- `pooch-core`: the host signs with its device key; host and members
+  persist kept statements in `statements.kv` and reload them.
+- `pooch-client`: `MessageItem.pending`; pending messages are sent to the
+  app and updated (or removed) when they settle.
+- Desktop: a dimmed "Pending" note on such messages, with a tooltip. CLI:
+  "(pending)". MCP: pending messages are not shown to agents.
+- `pooch-sim`: the server is always an identity; admins and backups sign;
+  `without_server()`; helpers for pauses, mutes and backdated posts; the
+  random script now includes those.
+
+## Tests
+
+- `pooch-wire`: statement vectors, decode/verify/chain.
+- `pooch-log` `tests/anchor.rs`: only sequencers count, priority, ties
+  fall through then count as after, servers first, forked chains count
+  for nothing, rollbacks found once entries arrive, durable statements
+  survive a restart. `tests/agents.rs`: spike 7's gap test now asserts
+  the fix, in two delivery orders. `tests/adversarial.rs`: stolen device,
+  removed member (after: rejected; before and concurrent: flagged; pending
+  in between). `tests/properties.rs`: random histories with statements,
+  heals and delivery orders converge; and statements that come as
+  differences, over the network and from disk, give the same verdicts,
+  sides and forks as whole ones.
+- `pooch-sync` `tests/statements.rs`: a list that doesn't fit a frame
+  arrives, a lost statement or part is asked for.
+- `pooch-sim` `tests/anchoring.rs`: paused agent, muted agent, stolen
+  device and removed member backdating, each in three delivery orders
+  (straight to the server; behind a partition; to an admin who sequences
+  it before a stop it hasn't seen); chat seen before a concurrent ban
+  keeps its label; a genuine offline post delivered after a pause is
+  rejected; split brain with two sequencers then heal; backup sequences
+  while the primary is down; no servers, admins sequence; equivocating
+  server; restart without state; and a property test over random runs
+  (`PROPTEST_CASES` runs; partitions, crashes, faults, pauses, backdated
+  posts): every honest node ends with the same accepted and pending sets,
+  and nothing pending.
+- `pooch-core` `tests/memnet.rs`: a restarted host keeps its statements
+  and carries on its chain without a fork.
+- Desktop: a pending post shows "Pending", then stays or goes.
+
+## Gaps
+
+- **A server that stays connected but never states a cut-off** stalls
+  the affected entries as pending. Admins only take over when it is
+  unreachable or proven forked. A timeout on pending entries could hand
+  over to the admins.
+- **A signer that states an entry only it has, and then loses its store,**
+  leaves a statement behind that nobody can ever judge. Late entries around
+  a cut-off can then stay pending for good, if nobody earlier in the order
+  has decided about them. Rare (the simulator, which crashes nodes all the
+  time, finds a few in 10,000 runs), but an admin with a modified app can do
+  the same on purpose by naming entries that don't exist. The same goes for a
+  statement that only its signer had when the store was lost.
+- **No statement checkpoints.** Pairs are kept for every membership
+  change. Every 25 ticks (1.25 s) one hash over all their IDs and one over
+  the heads of all logs go to everybody; the lists follow only where those
+  differ.
+- **What is kept of a signer is capped** ("Any number of logs"). A sequencer
+  that fabricates membership churn to exceed it loses pairs. Entries around a
+  ban or a removed device then still count, unless there are thousands of
+  those too. In memory an ID takes 32 bytes, and lists are shared only while
+  they are the same. So the cap is up to 1 GB for the server and 128 MB for
+  each admin, and the 65 newest statements of each device aren't counted. If
+  two devices hold different statements of somebody who is over the cap, they
+  can keep different ones.
+- **An entry that the server first listed together with a cut-off** (0.15 s
+  apart) is a tie on the server's chain. The admins' statements are asked
+  then. An admin with a modified app who names a made-up head can leave such
+  an entry pending for good.
+- **An admin can still keep two lists of statements different.** The regular
+  comparison leaves out statements whose signer wasn't a sequencer at the
+  heads they list. But if one of those shows that the admin's chain is
+  forked, whoever joins after the admin's demotion never takes it, and has
+  the rest of the chain. It works without a fork too: after one real
+  statement the admin signs 66 that list a made-up membership head. Whoever is
+  online drops the real one to make room, and whoever was offline meanwhile
+  keeps it. The two then send each other their list of IDs in every round, 34
+  bytes for each statement kept. No verdict about an entry changes for a
+  cut-off that the server's chain decides.
+- **Old profiles are not migrated.** The host used a separate statement
+  key before; spike 8 signs with the device key and ignores the old file.
+  Sync version 2 doesn't talk to spike 7 nodes, nor version 3 to 2, and
+  statements kept by a version 2 build aren't read.
+- **A signer that lost its store and whose last statement reached nobody
+  stops signing** on that chain (it can't know what it listed). Servers
+  keep their store; for an admin this is a liveness gap only.
+- **The app removes a rejected pending message without saying why.** The
+  only words are the tooltip while it is pending.
+
+## Not verified
+
+- Real networks: anchoring is tested in the deterministic simulator and
+  the in-memory core network, not across machines over Iroh (the Iroh
+  end-to-end test's server is not an identity, so its statements serve
+  fork detection only).
+- Cost on long histories: the side rule runs per anchored entry on every
+  status read, which is cheap for the few entries with cut-offs but was
+  not measured at scale.
+- The desktop's "Pending" note was checked in component tests with the
+  pretend backend, not in the built app against a real community.

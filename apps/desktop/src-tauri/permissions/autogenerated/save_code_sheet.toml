@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-code-sheet"
+description = "Enables the save_code_sheet command without any pre-configured scope."
+commands.allow = ["save_code_sheet"]
+
+[[permission]]
+identifier = "deny-save-code-sheet"
+description = "Denies the save_code_sheet command without any pre-configured scope."
+commands.deny = ["save_code_sheet"]

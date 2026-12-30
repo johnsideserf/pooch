@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5ca5814e1eea3297d6638d3e94570f6ceaa374dc74201c353628482e88e51e0f # shrinks to ops = [Act { r: 1, a: 1, t: 4, action: 2 }, Act { r: 0, a: 1, t: 0, action: 7 }, Act { r: 0, a: 0, t: 4, action: 0 }, Merge { r: 2, s: 1 }, Act { r: 1, a: 0, t: 0, action: 2 }]
+cc fc3e9432e3a35100ad1cadc487dffc08c5caedd57613960db1c639b11e611bc8 # shrinks to ops = [Act { r: 2, a: 0, t: 1, action: 0 }, Act { r: 1, a: 0, t: 1, action: 2 }, Act { r: 1, a: 0, t: 0, action: 2 }, Act { r: 2, a: 0, t: 0, action: 2 }]
+cc 6f2a1df11a7ede8f8463a7bb2095dd70059031101374b5a8bed6db8338cede5d # shrinks to ops = [Act { r: 0, a: 0, t: 3, action: 2 }, Act { r: 2, a: 0, t: 1, action: 0 }, Act { r: 0, a: 0, t: 1, action: 0 }, Act { r: 2, a: 0, t: 3, action: 0 }]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-decide-review"
+description = "Enables the decide_review command without any pre-configured scope."
+commands.allow = ["decide_review"]
+
+[[permission]]
+identifier = "deny-decide-review"
+description = "Denies the decide_review command without any pre-configured scope."
+commands.deny = ["decide_review"]

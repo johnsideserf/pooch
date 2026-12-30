@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-attach-preview"
+description = "Enables the attach_preview command without any pre-configured scope."
+commands.allow = ["attach_preview"]
+
+[[permission]]
+identifier = "deny-attach-preview"
+description = "Denies the attach_preview command without any pre-configured scope."
+commands.deny = ["attach_preview"]

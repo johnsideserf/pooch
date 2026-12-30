@@ -1,0 +1,40 @@
+[package]
+name = "pooch-core"
+description = "Pooch host, member and agent logic: control channel, invites, device add, persistence, reachability"
+version.workspace = true
+edition.workspace = true
+# iroh 1.7 needs Rust 1.91; pooch-group (openmls 0.10.0-rc.3) needs 1.94.
+rust-version = "1.94"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-crypto.workspace = true
+pooch-wire.workspace = true
+pooch-auth.workspace = true
+pooch-log.workspace = true
+pooch-transport.workspace = true
+pooch-transport-iroh.workspace = true
+pooch-transport-mem.workspace = true
+pooch-sync.workspace = true
+pooch-group.workspace = true
+pooch-store.workspace = true
+pooch-files.workspace = true
+pooch-invite.workspace = true
+pooch-pairing.workspace = true
+pooch-doctor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true
+portmapper.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+image.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[lints]
+workspace = true

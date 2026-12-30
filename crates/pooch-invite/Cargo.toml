@@ -1,0 +1,20 @@
+[package]
+name = "pooch-invite"
+description = "Pooch invite links: fragment payload, invite secrets and proof of possession"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-crypto.workspace = true
+pooch-wire.workspace = true
+data-encoding.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

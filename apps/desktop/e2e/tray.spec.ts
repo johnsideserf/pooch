@@ -1,0 +1,123 @@
+// X and the tray, with the pretend backend's `?tray`.
+import { fileURLToPath } from 'node:url';
+import type { Page } from '@playwright/test';
+import { expect, openSeeded, test } from './fixtures';
+
+const DIR = fileURLToPath(new URL('../../../docs/ui/screens/', import.meta.url));
+const pressX = (page: Page) => page.evaluate(() => window.__poochMock!.closing());
+const state = (page: Page) =>
+  page.evaluate(() => {
+    const m = window.__poochMock!;
+    return { closed: m.closed, hidden: m.hidden, choice: m.prefs.onClose };
+  });
+const question = (page: Page) => page.getByRole('dialog', { name: 'Keep Pooch running in the background?' });
+
+async function addFile(page: Page) {
+  await page
+    .locator('input[type=file]')
+    .first()
+    .setInputFiles({ name: 'plan.txt', mimeType: 'text/plain', buffer: Buffer.from('the plan') });
+  await expect(page.getByText('plan.txt', { exact: true })).toBeVisible();
+}
+
+for (const size of [
+  { width: 1240, height: 800 },
+  { width: 800, height: 600 },
+]) {
+  test.describe(`${size.width}x${size.height}`, () => {
+    test.use({ viewport: size });
+
+    test('the first X asks, warns a host, and the answer is kept', async ({ page }) => {
+      await openSeeded(page, '/?tray');
+      await pressX(page);
+      const q = question(page);
+      await expect(q.getByText('You host Pack on this computer.')).toBeVisible();
+      await expect(q.getByRole('button', { name: 'Keep running' })).toBeFocused();
+      await expect(q.getByRole('button', { name: 'Close Pooch' })).toBeInViewport({ ratio: 1 });
+      // Esc: neither.
+      await page.keyboard.press('Escape');
+      await expect(q).toHaveCount(0);
+      expect(await state(page)).toEqual({ closed: false, hidden: false, choice: undefined });
+
+      await pressX(page);
+      await expect(q.getByRole('button', { name: 'Keep running' })).toBeFocused();
+      await page.keyboard.press('Enter');
+      await expect.poll(() => state(page)).toEqual({ closed: false, hidden: true, choice: 'keep' });
+      // Never asked again.
+      await page.evaluate(() => void (window.__poochMock!.hidden = false));
+      await pressX(page);
+      await expect.poll(() => state(page)).toEqual({ closed: false, hidden: true, choice: 'keep' });
+      await expect(q).toHaveCount(0);
+    });
+
+    test('Settings changes it', async ({ page }) => {
+      await openSeeded(page, '/?tray');
+      await page.getByRole('button', { name: 'Settings', exact: true }).press('Enter');
+      const group = page.getByRole('radiogroup', { name: 'When you close the window' });
+      await group.getByRole('radio', { name: 'Close Pooch' }).press('Space');
+      await expect.poll(async () => (await state(page)).choice).toBe('close');
+      await page.keyboard.press('Escape');
+      await pressX(page);
+      expect((await state(page)).closed).toBe(true);
+    });
+  });
+}
+
+test('someone who hosts nothing gets no warning', async ({ page }) => {
+  await openSeeded(page, '/?tray');
+  await page.evaluate(() => window.__poochMock!.handle('stop_hosting', { community: window.__poochMock!.order[0] }));
+  await expect(page.getByText('Not hosting right now')).toBeVisible();
+  await pressX(page);
+  await expect(question(page)).toBeVisible();
+  await expect(question(page).getByText(/You host/)).toHaveCount(0);
+});
+
+test('files that were not sent are asked about when Pooch really closes', async ({ page }) => {
+  await openSeeded(page, '/?tray');
+  await addFile(page);
+  await pressX(page);
+  await question(page).getByRole('button', { name: 'Close Pooch' }).click();
+  const files = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(files.getByText(/added a file/)).toBeVisible();
+  expect((await state(page)).closed).toBe(false);
+  await files.getByRole('button', { name: 'Stay' }).click();
+  // Hiding loses nothing, so it asks nothing; Quit in the tray does.
+  await page.evaluate(() => void (window.__poochMock!.prefs.onClose = 'keep'));
+  await pressX(page);
+  await expect(files).toHaveCount(0);
+  expect((await state(page)).hidden).toBe(true);
+  await page.evaluate(() => window.__poochMock!.quit());
+  await expect(files).toBeVisible();
+  expect(await state(page)).toMatchObject({ closed: false, hidden: false });
+});
+
+test('without an icon in the tray, X closes and Settings offers nothing else', async ({ page }) => {
+  await openSeeded(page);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(page.getByRole('radiogroup', { name: 'Theme' })).toBeVisible();
+  await expect(page.getByRole('radiogroup', { name: 'When you close the window' })).toHaveCount(0);
+  await pressX(page);
+  expect(await state(page)).toMatchObject({ closed: true, hidden: false });
+});
+
+test('before there is a community, X just closes', async ({ page }) => {
+  await page.goto('/?fresh&tray');
+  await expect(page.getByRole('heading', { name: 'Welcome to Pooch' })).toBeVisible();
+  await pressX(page);
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
+for (const theme of ['dark', 'light'] as const) {
+  test(`screens, ${theme}`, async ({ page }) => {
+    await page.clock.setSystemTime(new Date(2026, 11, 21, 20, 12));
+    await openSeeded(page, `/?tray&theme=${theme}`);
+    await pressX(page);
+    await expect(question(page)).toBeVisible();
+    await page.screenshot({ path: `${DIR}on-close-${theme}.png` });
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const group = page.getByRole('radiogroup', { name: 'When you close the window' });
+    await group.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${DIR}on-close-settings-${theme}.png` });
+  });
+}

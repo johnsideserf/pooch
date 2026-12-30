@@ -1,0 +1,15 @@
+[package]
+name = "pooch-transport-mem"
+description = "Deterministic in-memory Pooch transport with scriptable loss, delay, duplication and partitions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-transport.workspace = true
+
+[lints]
+workspace = true

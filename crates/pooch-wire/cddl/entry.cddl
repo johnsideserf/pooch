@@ -1,0 +1,147 @@
+; Pooch wire format, protocol version 1 (spike 1).
+;
+; Encoding rules beyond what CDDL can say (RFC 8949 §4.2.1 "core
+; deterministic encoding", plus):
+;   - definite lengths only; integers and lengths in their shortest form;
+;   - map keys in ascending order; exactly the keys listed (no extras at v1);
+;   - set-like arrays (marked "sorted set") are strictly ascending by
+;     bytewise comparison, so no duplicates;
+;   - absent optional values are `null`, never omitted;
+;   - a decoder re-encodes what it read and rejects the input if the bytes
+;     differ.
+;
+; Entry ID = BLAKE3-256(entry bytes).
+; Signature = Ed25519 (verify_strict) over `unsigned-entry`: the same map
+; without key 13, so its header says 13 pairs instead of 14.
+
+entry = {
+  0: 1,                   ; v: protocol version
+  1: hash,                ; community: community ID (zero in community genesis)
+  2: hash,                ; log: membership = community ID, channel =
+                          ;   channel_create ID, thread = thread_open ID
+                          ;   (zero in community genesis)
+  3: kind,                ; kind
+  4: hash,                ; author: identity ID (zero in a genesis entry)
+  5: pubkey,              ; device: signing device key
+  6: uint,                ; seq: per-device counter
+  7: [* hash],            ; parents: sorted set, heads of this log
+  8: [* hash],            ; auth_heads: sorted set, membership heads
+                          ;   (empty in membership-log entries)
+  9: uint / null,         ; epoch: null = plaintext body
+  10: uint,               ; ts: author's clock, ms since Unix epoch (display only)
+  11: bstr,               ; body: canonical CBOR of the kind's body
+  12: alg,                ; algorithm IDs
+  13: signature,          ; sig
+}
+
+unsigned-entry = { 0: 1, 1: hash, 2: hash, 3: kind, 4: hash, 5: pubkey,
+  6: uint, 7: [* hash], 8: [* hash], 9: uint / null, 10: uint, 11: bstr,
+  12: alg }
+
+hash = bstr .size 32
+pubkey = bstr .size 32
+signature = bstr .size 64
+alg = [sig: 1, hash: 1, aead: 0 / 1 / 2]
+      ; Ed25519, BLAKE3, none / ChaCha20-Poly1305 / XChaCha20-Poly1305
+      ; (spike 4: sealed content bodies use aead 2)
+
+; Kind codes: even = critical, odd = optional (store, sync, ignore). A
+; critical kind that is added later counts only above the community's level
+; at the time (protocol_level); an app stops in a community above its own.
+; Fields 7 and 8 together have at most 250 hashes.
+kind = &(
+  community_genesis: 0, identity_genesis: 2, device_add: 4,
+  device_remove: 6, member_add: 8, role_set: 10, ban: 12, unban: 14,
+  channel_create: 16, channel_set: 18, agent_cert: 20, agent_cap: 22,
+  server_list: 24, channel_members: 26, dm_open: 28,
+  member_remove: 34,      ; spike 10
+  identity_recover: 36,   ; spike 17
+  protocol_level: 38,
+  message: 64, edit: 66, delete: 68,
+  react: 65, thread_open: 67, task_set: 69,
+  ; key log (spike 4): log = derive_key("pooch key log id v1", community)
+  key_package: 128, mls_commit: 130, mls_order: 132, history_grant: 134,
+  key_blob: 136,
+) / uint
+
+; ---------------------------------------------------------------- bodies
+
+role = &(member: 0, mod: 1, admin: 2, owner: 3)
+task-status = &(open: 0, in-progress: 1, blocked: 2, done: 3)
+
+; Spike 17: recovery is the public half of a recovery code. A person always
+; has one; an agent and a server never do.
+community-genesis = [name: tstr, community-kind: 0 / 1, expires-at: uint / null,
+                     recovery: pubkey]
+identity-genesis = [0, recovery: pubkey]         ; a person
+                 / [1, agent-of: hash]           ; an agent, and its owner
+                 / [2]                           ; a community server
+; Spike 17. The entry's device field (5) holds the recovery key that signs
+; it, not a device. devices = null only replaces the code.
+identity-recover = [next: pubkey, devices: [1*32 pubkey] / null] ; sorted set
+device-change = [device: pubkey]                 ; device_add, device_remove
+member-add = [identity: hash]
+role-set = [target: hash, role: role]
+ban = [target: hash, reason: tstr / null]
+unban = [target: hash]
+member-remove = [target: hash]                   ; spike 10; no reason, on purpose
+protocol-level = [level: uint .size 4]           ; by the owner
+channel-create = [name: tstr, topic: tstr]
+channel-set = [channel: hash, name: tstr / null, topic: tstr / null]
+agent-cert = [agent: hash, provider: tstr, memory: bool, requested: caps,
+              ask: scope, command: scope, expires-at: uint / null]
+agent-cap = [agent: hash, caps: caps]
+message = [text: tstr, mentions: [* hash], reply-to: hash / null,  ; mentions: sorted set
+           ? files: [1*10 attachment]]                             ; spike 9; left out when empty
+; Spike 9: a file of a message. key opens its chunks; id = BLAKE3(manifest).
+attachment = [name: tstr, type: tstr, size: uint, key: bstr .size 32, id: hash,
+              dims: [width: uint .size 4, height: uint .size 4] / null,
+              alt: tstr / null,
+              thumb: [key: bstr .size 32, id: hash,
+                      width: uint .size 4, height: uint .size 4] / null]
+edit = [target: hash, text: tstr]
+delete = [target: hash]
+react = [target: hash, emoji: tstr, on: bool]
+thread-open = [root: hash, title: tstr]
+task-set = [status: task-status / null,
+            assignee: update<hash>, due: update<uint>]
+
+; null = keep, [] = clear, [x] = set
+update<T> = null / [] / [T]
+
+; Spike 4 membership bodies.
+server-list = [servers: [* hash]]                  ; primary first, no repeats
+channel-members = [channel: hash, members: [* hash] / null]  ; sorted set; null = open
+dm-open = [members: [* hash]]                      ; sorted set, author included
+
+; Spike 4 key-log bodies.
+key-package = [key-package: bstr]                  ; TLS-serialized MLS KeyPackage
+blob = [0, bytes: bstr] / [1, parts: [+ hash]]     ; parts: BLAKE3 of key_blob data
+mls-commit = [group: hash, epoch: uint, prev: hash / null,
+              commit: blob, welcome: blob / null]
+mls-order = [group: hash, epoch: uint, commit: hash]
+history-grant = [group: hash, device: pubkey, key-package: hash,
+                 kem-output: bstr, ciphertext: bstr]
+key-blob = [data: bstr]
+
+; Spike 4: the body of a content entry with epoch != null (aead 2).
+; AEAD associated data = canonical CBOR of
+;   ["pooch sealed body v1", community, log, kind, author, device, seq, epoch]
+sealed = [v: 1, key-id: bstr .size 16, nonce: bstr .size 24, ciphertext: bstr,
+          ? refs: file-refs]
+; Spike 9: readable by the server, which has no key in a DM. 0: a message's
+; files (first: on a re-post, the message's first entry); 1: on a delete, the
+; message with files it deletes (its first entry). Only on such entries.
+file-refs = [0, files: [1*10 [file: hash, thumb: hash / null]], first: hash / null]
+          / [1, message: hash]
+; The plaintext inside the ciphertext. origin is set on a re-post of an
+; entry sealed on the losing side of a split brain: the message's first
+; entry (decided 21 Dec 2026).
+plain = [origin: hash / null, body: bstr]
+
+caps = [channels: [* hash] / null,   ; sorted set; null = all channels
+        can-post: bool, can-read-history: bool, can-dm: bool,
+        can-read-attachments: bool, rate-limit-per-min: uint .size 4]
+
+scope = [users: [* hash], channels: [* hash], roles: [* role],
+         everyone: bool]             ; all three lists are sorted sets

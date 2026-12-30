@@ -1,0 +1,23 @@
+[package]
+name = "pooch-files"
+description = "Pooch file sharing: sealing and hashing chunks, the piece store, picture previews, metadata removal, safe names"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-crypto.workspace = true
+pooch-wire.workspace = true
+pooch-store.workspace = true
+image.workspace = true
+img-parts.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

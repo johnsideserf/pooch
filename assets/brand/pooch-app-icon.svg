@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024"><defs><g id="A">
+<path d="M256 92 C392 92 430 146 430 240 C430 334 384 382 300 388 L318 442 C322 454 312 460 302 452 L238 390 C124 384 82 334 82 240 C82 146 120 92 256 92 Z" fill="#ef8a3c"/>
+<path d="M214 100 C166 82 116 96 94 146 C70 200 76 284 100 318 C118 344 150 334 158 302 C166 266 176 196 214 100 Z" fill="#a8521a"/><path d="M 298 100 C 346 82 396 96 418 146 C 442 200 436 284 412 318 C 394 344 362 334 354 302 C 346 266 336 196 298 100 Z" fill="#a8521a"/>
+<ellipse cx="208" cy="218" rx="19" ry="24" fill="#23283f"/><ellipse cx="304" cy="218" rx="19" ry="24" fill="#23283f"/>
+<circle cx="214" cy="209" r="6.5" fill="#fff"/><circle cx="310" cy="209" r="6.5" fill="#fff"/>
+<ellipse cx="256" cy="298" rx="66" ry="50" fill="#ffd9b8"/>
+<path d="M230 272 C230 260 282 260 282 272 C282 288 266 298 256 298 C246 298 230 288 230 272 Z" fill="#23283f"/>
+<path d="M256 298 L256 308 M224 306 C234 324 250 322 256 308 C262 322 278 324 288 306" stroke="#23283f" stroke-width="9" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="B">
+<path d="M256 92 C392 92 430 146 430 240 C430 334 384 382 300 388 L318 442 C322 454 312 460 302 452 L238 390 C124 384 82 334 82 240 C82 146 120 92 256 92 Z" fill="#e57d30"/>
+<path d="M214 104 C170 88 124 100 104 146 C84 196 88 270 110 300 C126 322 154 314 160 286 C166 254 178 192 214 104 Z" fill="#a8521a"/><path d="M 298 104 C 342 88 388 100 408 146 C 428 196 424 270 402 300 C 386 322 358 314 352 286 C 346 254 334 192 298 104 Z" fill="#a8521a"/>
+<ellipse cx="208" cy="222" rx="17" ry="21" fill="#fff"/><ellipse cx="304" cy="222" rx="17" ry="21" fill="#fff"/>
+<path d="M236 272 C236 262 276 262 276 272 C276 284 264 292 256 292 C248 292 236 284 236 272 Z" fill="#fff"/>
+<path d="M218 304 C230 326 250 324 256 310 C262 324 282 326 294 304" stroke="#fff" stroke-width="11" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="C"><use href="#A"/>
+<path d="M243 318 C243 352 269 352 269 318 Z" fill="#e8576b"/>
+<path d="M224 306 C234 324 250 322 256 308 C262 322 278 324 288 306" stroke="#23283f" stroke-width="9" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g></defs><rect x="64" y="64" width="896" height="896" rx="200" fill="#23283f"/><g transform="translate(152 152) scale(1.8367) translate(-60 -76)"><use href="#A"/></g></svg>

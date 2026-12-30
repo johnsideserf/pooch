@@ -1,0 +1,28 @@
+[package]
+name = "pooch-group"
+description = "Pooch group encryption: MLS groups that follow the membership log, sequenced Commits, period keys and history grants"
+version.workspace = true
+edition.workspace = true
+# openmls 0.10.0-rc.3 and openmls_libcrux_crypto 0.5.0-rc.3 need Rust 1.94.
+rust-version = "1.94"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-crypto.workspace = true
+pooch-wire.workspace = true
+pooch-auth.workspace = true
+pooch-log.workspace = true
+openmls.workspace = true
+openmls_libcrux_crypto.workspace = true
+openmls_traits.workspace = true
+pooch-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

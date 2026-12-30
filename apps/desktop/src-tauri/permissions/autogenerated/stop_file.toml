@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-file"
+description = "Enables the stop_file command without any pre-configured scope."
+commands.allow = ["stop_file"]
+
+[[permission]]
+identifier = "deny-stop-file"
+description = "Denies the stop_file command without any pre-configured scope."
+commands.deny = ["stop_file"]

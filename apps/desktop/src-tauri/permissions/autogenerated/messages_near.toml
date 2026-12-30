@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-messages-near"
+description = "Enables the messages_near command without any pre-configured scope."
+commands.allow = ["messages_near"]
+
+[[permission]]
+identifier = "deny-messages-near"
+description = "Denies the messages_near command without any pre-configured scope."
+commands.deny = ["messages_near"]

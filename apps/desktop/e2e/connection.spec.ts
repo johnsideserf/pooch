@@ -1,0 +1,167 @@
+// The connection in the real window: whose trouble it is, and hosting that
+// starts, with the keyboard and in a small window.
+import { fileURLToPath } from 'node:url';
+import type { Page } from '@playwright/test';
+import { expect, messages, openSeeded, test } from './fixtures';
+
+const DIR = fileURLToPath(new URL('../../../docs/ui/screens/', import.meta.url));
+const NO_ANSWER = "Can't reach Book club. The host's computer may be off.";
+
+async function openPanel(page: Page, name: string) {
+  await page.getByRole('button', { name: new RegExp(`^${name}$`) }).focus();
+  await page.keyboard.press('Enter');
+  await page.getByRole('menuitem', { name: 'Connection' }).press('Enter');
+  return page.getByRole('dialog', { name: 'Connection' });
+}
+
+async function openClub(page: Page, theme = 'dark') {
+  await page.goto(`/?theme=${theme}`);
+  await expect(messages(page, '#general')).toBeVisible();
+  await page.evaluate(() => {
+    const m = window.__poochMock!;
+    m.prefs.last = undefined;
+  });
+  await page.getByRole('button', { name: /^Book club/ }).first().click();
+  await expect(page.getByRole('button', { name: /^Book club$/ }).last()).toBeVisible();
+}
+
+// On a Windows computer the check-up stayed on "Checking…" for good,
+// because it found the same thing twice.
+test('the check-up finishes with what Windows finds', async ({ page }) => {
+  await openSeeded(page);
+  await page.evaluate(() => window.__poochMock!.windowsFindings());
+  await page.getByRole('button', { name: /^Pack$/ }).click();
+  await page.getByRole('menuitem', { name: 'Connection' }).click();
+  const dlg = page.getByRole('dialog', { name: 'Connection' });
+  await expect(dlg.getByText('Everything looks fine.')).toBeVisible();
+  const again = dlg.getByRole('button', { name: 'Check again' });
+  await expect(again).toBeEnabled();
+  await again.press('Enter');
+  await expect(dlg.getByText('Everything looks fine.')).toBeVisible();
+  await dlg.getByText('What was checked (7)').click();
+  await expect(dlg.getByText(/Your secrets for you in Pack/)).toHaveCount(2);
+  for (const theme of ['dark', 'light'] as const) {
+    await page.evaluate((t) => void (document.documentElement.dataset.theme = t), theme);
+    await dlg.getByText(/Your secrets for you in Pack/).last().scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${DIR}check-up-windows-${theme}.png` });
+  }
+});
+
+for (const size of [
+  { width: 1240, height: 800 },
+  { width: 800, height: 600 },
+]) {
+  test(`${size.width}x${size.height}: from the community's files to your own, by keyboard`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await openSeeded(page);
+    await page.getByRole('button', { name: /^Pack$/ }).click();
+    await page.getByRole('menuitem', { name: 'Connection' }).click();
+    const dlg = page.getByRole('dialog', { name: 'Connection' });
+    await expect(dlg.getByText('Files this community stores here')).toBeVisible();
+    // Nothing here clears them: that would be for everyone.
+    await expect(dlg.getByRole('button', { name: /clear|delete/i })).toHaveCount(0);
+    await dlg.getByRole('button', { name: 'Manage downloaded files' }).focus();
+    await page.keyboard.press('Enter');
+    const settings = page.getByRole('dialog', { name: 'Settings' });
+    const heading = settings.locator('legend', { hasText: 'Downloaded files' });
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport({ ratio: 1 });
+    // The next stop is that part's own first control.
+    await page.keyboard.press('Tab');
+    await expect(settings.getByLabel('Keep at most')).toBeFocused();
+    // Opened the usual way, it starts at the top.
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await expect(settings.getByRole('radio', { name: 'Dark' })).toBeFocused();
+  });
+}
+
+for (const size of [
+  { width: 1240, height: 800 },
+  { width: 800, height: 600 },
+]) {
+  test(`${size.width}x${size.height}: offline here, then no answer, then connected`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await openClub(page);
+    const set = (status: object) =>
+      page.evaluate((s) => window.__poochMock!.connectionIs('Book club', s as { state: 'online' }), status);
+    await set({ state: 'offline', no_network: true });
+    const bar = page.getByRole('button', { name: 'This computer is offline' });
+    await expect(bar).toBeInViewport({ ratio: 1 });
+    await expect(page.getByText('This computer is offline. Messages are saved here and sent later.')).toBeVisible();
+
+    await set({ state: 'offline', no_network: false });
+    const none = page.getByRole('button', { name: "Can't reach Book club" });
+    await expect(none).toBeInViewport({ ratio: 1 });
+    // It takes nothing away from its neighbours.
+    const name = (await page.getByRole('heading', { name: 'general', exact: true }).boundingBox())!;
+    const conn = (await none.boundingBox())!;
+    expect(name.width).toBeGreaterThan(40);
+    expect(name.x + name.width).toBeLessThanOrEqual(conn.x);
+    await expect(page.getByRole('button', { name: /^Search messages/ })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByText(`${NO_ANSWER} Messages are saved here and sent later.`)).toBeVisible();
+    // The bar leads to the panel, by keyboard too.
+    await none.press('Enter');
+    const dlg = page.getByRole('dialog', { name: 'Connection' });
+    await expect(dlg.getByText(NO_ANSWER)).toBeVisible();
+    await expect(dlg.getByText(/^Last connected at /)).toBeVisible();
+    await set({ state: 'online' });
+    await expect(dlg.getByText('Connected', { exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(none).toHaveCount(0);
+  });
+
+  test(`${size.width}x${size.height}: hosting says that it is starting`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await openSeeded(page);
+    const dlg = await openPanel(page, 'Pack');
+    await dlg.getByRole('button', { name: 'Stop hosting' }).press('Enter');
+    await expect(dlg.getByText('Hosting is off on this computer.')).toBeVisible();
+    await page.evaluate(() => void (window.__poochMock!.holdHosting = true));
+    await dlg.getByRole('button', { name: 'Start hosting' }).press('Enter');
+    await expect(dlg.getByRole('button', { name: 'Starting…' })).toBeDisabled();
+    await expect(dlg.getByText('Your community is starting on this computer.')).toBeVisible();
+    await page.evaluate(() => void (window.__poochMock!.holdHosting = false));
+    await expect(dlg.getByText('Connected', { exact: true })).toBeVisible();
+    await expect(dlg.getByRole('button', { name: 'Stop hosting' })).toBeEnabled();
+  });
+}
+
+for (const theme of ['dark', 'light'] as const) {
+  test(`screens, ${theme}`, async ({ page }) => {
+    await page.clock.setSystemTime(new Date(2026, 11, 21, 20, 12));
+    await openClub(page, theme);
+    const shot = async (name: string) => {
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: `${DIR}${name}-${theme}.png` });
+    };
+    await page.evaluate(() => window.__poochMock!.connectionIs('Book club', { state: 'offline', no_network: true }));
+    await expect(page.getByRole('button', { name: 'This computer is offline' })).toBeVisible();
+    await shot('offline-here');
+    await page.evaluate(() => window.__poochMock!.connectionIs('Book club', { state: 'offline', no_network: false }));
+    const none = page.getByRole('button', { name: "Can't reach Book club" });
+    await expect(none).toBeVisible();
+    await shot('offline-no-answer');
+    await none.click();
+    const dlg = page.getByRole('dialog', { name: 'Connection' });
+    await expect(dlg.getByText(/^Last connected at /)).toBeVisible();
+    await expect(dlg.getByRole('button', { name: 'Check again' })).toBeVisible();
+    await shot('offline-panel');
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.keyboard.press('Escape');
+    await expect(dlg).toHaveCount(0);
+    await shot('offline-no-answer-small');
+
+    await page.setViewportSize({ width: 1240, height: 800 });
+    await page.getByRole('button', { name: /^Pack/ }).first().click();
+    await expect(messages(page, '#general')).toBeVisible();
+    const own = await openPanel(page, 'Pack');
+    await own.getByRole('button', { name: 'Stop hosting' }).click();
+    await page.evaluate(() => void (window.__poochMock!.holdHosting = true));
+    await own.getByRole('button', { name: 'Start hosting' }).click();
+    await expect(own.getByRole('button', { name: 'Starting…' })).toBeVisible();
+    await expect(own.getByRole('button', { name: 'Check again' })).toBeVisible();
+    await shot('hosting-starting');
+    await page.evaluate(() => void (window.__poochMock!.holdHosting = false));
+  });
+}

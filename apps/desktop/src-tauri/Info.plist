@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Tauri merges this into the app's own Info.plist. -->
+<plist version="1.0">
+<dict>
+	<!-- macOS marks every file Pooch writes as coming from the internet, so
+	     opening one that somebody sent brings up the usual warning. -->
+	<key>LSFileQuarantineEnabled</key>
+	<true/>
+	<!-- What macOS shows when it asks whether Pooch may use the local
+	     network. Without that, joining at home can't work. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Pooch connects to communities hosted on your home network, and lets others on it join yours.</string>
+</dict>
+</plist>

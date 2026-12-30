@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-for-you"
+description = "Enables the for_you command without any pre-configured scope."
+commands.allow = ["for_you"]
+
+[[permission]]
+identifier = "deny-for-you"
+description = "Denies the for_you command without any pre-configured scope."
+commands.deny = ["for_you"]

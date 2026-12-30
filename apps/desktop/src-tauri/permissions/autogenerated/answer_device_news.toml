@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-answer-device-news"
+description = "Enables the answer_device_news command without any pre-configured scope."
+commands.allow = ["answer_device_news"]
+
+[[permission]]
+identifier = "deny-answer-device-news"
+description = "Denies the answer_device_news command without any pre-configured scope."
+commands.deny = ["answer_device_news"]

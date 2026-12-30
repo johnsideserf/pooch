@@ -1,0 +1,29 @@
+; Files (spike 9): the manifest that names a file's pieces, and the
+; messages on the file channel. Encoding rules as in entry.cddl (canonical
+; CBOR, definite lengths, shortest integers).
+;
+; chunk    = up to 28,672 bytes of the file, sealed with ChaCha20-Poly1305
+;            under the file's key. Nonce: 4 zero bytes, then the chunk's
+;            index (big endian, 64 bits). Associated data:
+;            ["pooch file chunk v1", index, chunk-count, file-size]
+; page     = up to 896 chunk hashes (BLAKE3-256 of the sealed chunk),
+;            concatenated
+; file id  = BLAKE3-256 of the encoded manifest
+
+hash = bstr .size 32
+
+manifest = [v: 1, size: uint, pages: [1*896 hash]]   ; BLAKE3-256 of each page
+
+part = [0, 0] / [1, page: uint] / [2, chunk: uint]   ; [0, 0]: the manifest
+range = [first: uint, count: uint]                   ; ascending, with gaps
+
+file-msg = begin / state / put / got / get / data / refused / drop / limits
+begin   = [0, id: hash, manifest: bstr]              ; member -> server
+state   = [1, id: hash, pages: [* range], chunks: [*512 range]] ; missing pieces
+put     = [2, id: hash, part: part, bytes: bstr]     ; member -> server
+got     = [3, id: hash, part: part]                  ; checked and stored
+get     = [4, id: hash, part: part]                  ; member -> server
+data    = [5, id: hash, part: part, bytes: bstr]
+refused = [6, id: hash, code: tstr, message: tstr]
+drop    = [7, id: hash]                              ; member -> server
+limits  = [8, max-file: uint]                        ; server -> member

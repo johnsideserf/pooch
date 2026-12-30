@@ -1,0 +1,141 @@
+# How names compare (spike 14). Read by crates/pooch-auth (looks.rs) and by
+# apps/desktop/tests/lookalikes.test.ts, which must agree. Tabs in between.
+#
+# looks NAME KEY [KEY]   exactly these keys
+# alike A B              could be mistaken for each other
+# differ A B             could not
+# misleading NAME        pretends to be something Pooch says
+# mixed NAME             letters of several alphabets in one word
+# plain NAME             honest: allowed, and nothing is said about it; no two
+#                        of these are alike either
+
+looks	Ana	ana
+looks	Аnа	ana
+looks	Ivan	lvan	ivan
+looks	Ana ✅	ana
+looks	🦊🌵	🦊🌵
+looks	ΝΙΚΟΣ	nlkoσ	vikoo
+
+# Cyrillic, Greek, Armenian, Cherokee, Coptic, Lisu
+alike	Ana	Аna
+alike	Ana	АNА
+alike	paypal	раураl
+alike	Sam	Ѕам
+alike	Noa	Νοa
+alike	Nikos	Νikοs
+alike	John	Јоһn
+alike	Hugo	Нugо
+alike	Sonu	Տօոս
+alike	Ali	Ꭺli
+alike	WALTER	ᎳᎪᏞᎢᎬᎡ
+alike	David	ᎠᎪᏙᎥᎠ
+alike	Tom	Ⲧⲟⲙ
+alike	DAVE	ꓓꓮꓦꓰ
+# Letters in disguise
+alike	Ana	𝐀𝐧𝐚
+alike	Ana	𝒜𝓃𝒶
+alike	Ana	𝕬𝖓𝖆
+alike	Ana	𝛢𝚗𝛼
+alike	Ana	Ａｎａ
+alike	Ana	ⒶⓃⒶ
+alike	Ana	🅐🅝🅐
+alike	Ana	🅰🅽🅰
+alike	Ana	ᴀɴᴀ
+alike	helper	ℎ𝑒𝑙𝑝𝑒𝑟
+# Digits, pairs, capitals
+alike	Bill	BiII
+alike	Bill	Bi11
+alike	modern	modem
+alike	Will	VVill
+alike	Bob	B0b
+alike	Ivan	ivan
+alike	IVAN	ivan
+alike	Ivan	lvan
+alike	Νίκος	νικοσ
+# Accents and decoration
+alike	José	Jose
+alike	Zoë	Zoe
+alike	Bjørn	Bjorn
+alike	Łukasz	Lukasz
+alike	Ana	Ana ✓
+alike	Ana	Ana 🦊🌵
+alike	Ana	~Ana~
+alike	Ana Lee	Ana_Lee
+alike	O'Brien	OʼBrien
+alike	Işık	Isik
+alike	İpek	Ipek
+
+differ	Ana	Ann
+differ	Sam	Pam
+differ	Bob	Rob
+differ	Ian	Jan
+differ	Mia	Mina
+differ	राम	रीमा
+differ	かき	かぎ
+differ	🦊	🐢
+differ	Иван	Ivan
+
+misleading	Ana ✅
+misleading	✔ Ana
+misleading	Ana (checked)
+misleading	Ana сhесkеd
+misleading	Verified Ana
+misleading	Ana 🛡
+misleading	owner-a763dc
+misleading	Ꮇember-3fa2c1
+misleading	yօu
+
+mixed	Pаypal
+mixed	Αnna
+mixed	Տam
+mixed	µTorrent
+
+plain	Ana
+plain	Bob Lee
+plain	Jo (she/her)
+plain	Checkers
+plain	Youssef
+plain	member of the pack
+plain	DJ Иван
+plain	Tomáš Dvořák
+plain	Zdeňka Šťastná
+plain	Žofie
+plain	Ağaoğlu Çağrı
+plain	Işıl Gündoğdu
+plain	Nguyễn Thị Ánh
+plain	Þórður
+plain	Søren Kierkegård
+plain	Małgorzata
+plain	Ștefan
+plain	Strauß
+plain	Иван Петров
+plain	Наташа
+plain	Ольга
+plain	Їжак Євген
+plain	Ђорђе
+plain	Қайрат
+plain	Γιώργος
+plain	Ελένη Παπαδοπούλου
+plain	Δημήτρης
+plain	Արամ
+plain	Գոհար Հակոբյան
+plain	გიორგი
+plain	ᏣᎳᎩ
+plain	محمد
+plain	فاطمة الزهراء
+plain	علی رضا
+plain	יוסף
+plain	רחל לוי
+plain	राम
+plain	रीमा
+plain	प्रिया शर्मा
+plain	অমিত
+plain	தமிழ்
+plain	สมชาย
+plain	さくら
+plain	カタカナ
+plain	田中 太郎
+plain	王小明
+plain	김민준
+plain	ኣበበ
+plain	🦊

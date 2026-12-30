@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-unsent"
+description = "Enables the set_unsent command without any pre-configured scope."
+commands.allow = ["set_unsent"]
+
+[[permission]]
+identifier = "deny-set-unsent"
+description = "Denies the set_unsent command without any pre-configured scope."
+commands.deny = ["set_unsent"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-appears-offline"
+description = "Enables the appears_offline command without any pre-configured scope."
+commands.allow = ["appears_offline"]
+
+[[permission]]
+identifier = "deny-appears-offline"
+description = "Denies the appears_offline command without any pre-configured scope."
+commands.deny = ["appears_offline"]

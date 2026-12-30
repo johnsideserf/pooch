@@ -1,0 +1,20 @@
+[package]
+name = "pooch-store"
+description = "POC-grade persistence for Pooch: append-only entry logs, key and config files, data directory"
+version.workspace = true
+edition.workspace = true
+# std::fs::File::try_lock is stable since Rust 1.89.
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-crypto.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

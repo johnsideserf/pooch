@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-restricted"
+description = "Enables the set_restricted command without any pre-configured scope."
+commands.allow = ["set_restricted"]
+
+[[permission]]
+identifier = "deny-set-restricted"
+description = "Denies the set_restricted command without any pre-configured scope."
+commands.deny = ["set_restricted"]

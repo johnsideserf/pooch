@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-kept-limit"
+description = "Enables the set_kept_limit command without any pre-configured scope."
+commands.allow = ["set_kept_limit"]
+
+[[permission]]
+identifier = "deny-set-kept-limit"
+description = "Denies the set_kept_limit command without any pre-configured scope."
+commands.deny = ["set_kept_limit"]

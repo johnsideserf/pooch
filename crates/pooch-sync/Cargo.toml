@@ -1,0 +1,21 @@
+[package]
+name = "pooch-sync"
+description = "Pooch sync protocol: heads exchange, fetch by hash in frame-sized batches, fork detection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pooch-crypto.workspace = true
+pooch-wire.workspace = true
+pooch-log.workspace = true
+pooch-transport.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

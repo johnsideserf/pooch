@@ -1,0 +1,1029 @@
+//! Running cores over real Iroh, with Tokio.
+//!
+//! - [`drive`] runs any [`Core`] on an [`IrohTransport`] until a condition
+//!   holds, ticking every [`TICK`].
+//! - [`Session`] is a signed-in member or agent profile, connected.
+//! - [`join`] goes from an invite link to a connected [`Session`].
+//! - [`start_host`] runs the community server and its relay in a task.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use pooch_crypto::SigningKey;
+use pooch_invite::{Invite, InviteError, IrohDial, TransportDial, default_policy};
+use pooch_store::paths;
+use pooch_transport::{PeerId, Transport};
+use pooch_transport_iroh::{
+    CommunityRelay, IrohConfig, IrohError, IrohTransport, RelayRules, endpoint_id,
+};
+use pooch_wire::{EntryId, IdentityId};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::error::CoreError;
+use crate::files::FileLimits;
+use crate::host::{HostCore, HostEvent};
+use crate::joining::{Keep, link_scope};
+use crate::member::{AuthState, Enroll, EnrollMode, MemberCore, Welcomed};
+use crate::profile::{AgentConfig, NewKeys, Profile, parse_hash};
+use crate::reach::{LadderInput, ReachReport, decide, lan_ipv4, probe_mapping};
+use crate::recovery::{Contact, Recovery};
+use crate::relaying::RelayMembers;
+use crate::setup::{
+    create_member_profile, dial_info, local_reach, server_info_from, statement_key,
+};
+use crate::{Core, apply};
+
+/// One logical tick.
+pub const TICK: Duration = Duration::from_millis(50);
+/// How long to wait for the relay before trying direct paths anyway.
+const ONLINE_WAIT: Duration = Duration::from_secs(5);
+/// How long a server tries to get its port. Its last run lets go of it in
+/// the background; under load that was seen to take more than three
+/// seconds.
+const PORT_WAIT: Duration = Duration::from_secs(12);
+
+/// [`apply`], and a line on standard error about what couldn't be sent. The
+/// connection goes on: the rest still works.
+fn send(outs: Vec<crate::Out>, net: &mut IrohTransport) {
+    if let Err(e) = apply(outs, net) {
+        eprintln!("pooch: {e}");
+    }
+}
+
+/// Runs `core` on `net` until `done` holds, or fails after `limit`.
+/// Stops consuming events the moment `done` holds, so the rest stay
+/// queued for whoever drives the transport next.
+pub async fn drive<C: Core>(
+    core: &mut C,
+    net: &mut IrohTransport,
+    limit: Duration,
+    what: &'static str,
+    mut done: impl FnMut(&C) -> bool,
+) -> Result<(), CoreError> {
+    let start = Instant::now();
+    let mut next_tick = tokio::time::Instant::now();
+    loop {
+        core.room(&|p| net.room(p));
+        let outs = core.drain()?;
+        send(outs, net);
+        if done(core) {
+            return Ok(());
+        }
+        if start.elapsed() > limit {
+            return Err(CoreError::Timeout(what));
+        }
+        tokio::select! {
+            ev = net.next_event() => match ev {
+                Some(ev) => core.handle(ev),
+                None => return Err(CoreError::Network("the network connection closed".into())),
+            },
+            _ = tokio::time::sleep_until(next_tick) => {
+                core.on_tick();
+                next_tick += TICK;
+            }
+        }
+        while !done(core) {
+            match net.poll_event() {
+                Some(ev) => core.handle(ev),
+                None => break,
+            }
+        }
+    }
+}
+
+/// Binds a member's endpoint with the community relay as its only relay.
+pub async fn bind_member(
+    secret: [u8; 32],
+    relay: Option<String>,
+) -> Result<IrohTransport, CoreError> {
+    let net = IrohTransport::bind(IrohConfig::new(secret, relay))
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
+    let _ = tokio::time::timeout(ONLINE_WAIT, net.online()).await;
+    Ok(net)
+}
+
+/// A connected, signed-in member or agent.
+pub struct Session {
+    /// The protocol state.
+    pub core: MemberCore,
+    net: IrohTransport,
+    next_tick: tokio::time::Instant,
+    offline: bool,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("identity", &self.core.identity())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// Opens a profile, connects to the server and signs in.
+    pub async fn open(dir: &Path, limit: Duration) -> Result<Session, CoreError> {
+        let mut s = Session::start(dir).await?;
+        let _ = tokio::time::timeout(ONLINE_WAIT, s.net.online()).await;
+        s.wait(limit, "the community to let you in", |c| {
+            matches!(c.auth(), AuthState::Ready | AuthState::Refused { .. })
+        })
+        .await?;
+        if let AuthState::Refused { code, message } = s.core.auth().clone() {
+            return Err(CoreError::Refused { code, message });
+        }
+        Ok(s)
+    }
+
+    /// Opens a profile and starts connecting, without waiting: everything
+    /// saved is readable at once, posts queue in the outbox, and the
+    /// connection comes up (and comes back) by itself as [`Session::turn`]
+    /// runs. What an app uses; commands use [`Session::open`].
+    pub async fn start(dir: &Path) -> Result<Session, CoreError> {
+        let (profile, store) = Profile::open(dir)?;
+        let server = dial_info(&profile.config.server)?;
+        let key = statement_key(&profile.config.server)?;
+        // No wait for the relay here (unlike `bind_member`): an app opens
+        // at once and works from saved data; the dial uses the relay as
+        // soon as it's up.
+        let net = IrohTransport::bind(IrohConfig::new(
+            profile.transport_secret,
+            profile.config.server.relays.first().cloned(),
+        ))
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))?;
+        let local = net.local_peer();
+        let core = MemberCore::new(profile, store, local, server, key, false)?;
+        Ok(Session::from_parts(core, net))
+    }
+
+    /// Opens a profile without connecting, for as long as it is open:
+    /// only what is saved, and nobody is contacted (spike 11).
+    pub async fn start_offline(dir: &Path) -> Result<Session, CoreError> {
+        let (profile, store) = Profile::open(dir)?;
+        let server = dial_info(&profile.config.server)?;
+        let key = statement_key(&profile.config.server)?;
+        // Not even the relay: without one the endpoint has nobody to ask.
+        let net = IrohTransport::bind(IrohConfig::new(profile.transport_secret, None))
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let core = MemberCore::new(profile, store, net.local_peer(), server, key, false)?;
+        let mut s = Session::from_parts(core, net);
+        s.offline = true;
+        Ok(s)
+    }
+
+    fn from_parts(core: MemberCore, net: IrohTransport) -> Session {
+        Session {
+            core,
+            net,
+            next_tick: tokio::time::Instant::now(),
+            offline: false,
+        }
+    }
+
+    /// Why coming back ([`MemberCore::rejoin`]) got no answer in time.
+    pub fn not_let_in(&self) -> CoreError {
+        if *self.core.auth() != AuthState::Offline {
+            return CoreError::Timeout("the community to let you in");
+        }
+        CoreError::Unreachable {
+            scope: link_scope(&self.core.profile().config.server),
+            detail: "the server didn't answer".into(),
+        }
+    }
+
+    /// Works offline (`true`): drops the connection to the server and
+    /// stops reconnecting, as if the network were gone; posts wait in the
+    /// outbox. `false` reconnects. (The app's "work offline" switch, and
+    /// how tests take a member offline.)
+    pub fn set_offline(&mut self, offline: bool) {
+        if offline == self.offline {
+            return;
+        }
+        self.offline = offline;
+        if offline {
+            let server = self.core.server_peer();
+            self.net.disconnect(&server);
+            while self.net.poll_event().is_some() {}
+            self.core.handle(pooch_transport::TransportEvent::PeerGone {
+                peer: server,
+                reason: pooch_transport::GoneReason::Closed,
+            });
+        }
+    }
+
+    /// True while working offline.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Dials now if not connected, giving up a dial that is under way: it
+    /// began when the server wasn't up yet, and may take its 10 s to fail.
+    /// For when the server has just come up on this computer, or the
+    /// network has come back.
+    pub fn redial(&mut self) {
+        if self.offline || *self.core.auth() != AuthState::Offline {
+            return;
+        }
+        self.net.disconnect(&self.core.server_peer());
+        self.core.dial_soon();
+    }
+
+    /// Whether the system knows a way to the server or out of this
+    /// computer at all (see [`crate::reach::has_route`]).
+    pub fn has_route(&self) -> bool {
+        crate::reach::has_route(&crate::setup::server_addrs(
+            &self.core.profile().config.server,
+        ))
+    }
+
+    /// Waits for the next network event or tick, handles it and sends
+    /// what results. Cancel-safe: an app runs it in a `select!` loop with
+    /// its own commands.
+    pub async fn turn(&mut self) -> Result<(), CoreError> {
+        if self.offline {
+            tokio::time::sleep_until(self.next_tick).await;
+            while self.net.poll_event().is_some() {}
+            self.core.on_tick();
+            self.next_tick += TICK;
+            // Everything stays local: no frames, no dialling.
+            let _ = self.core.drain()?;
+            return Ok(());
+        }
+        tokio::select! {
+            ev = self.net.next_event() => match ev {
+                Some(ev) => self.core.handle(ev),
+                None => return Err(CoreError::Network("the network connection closed".into())),
+            },
+            _ = tokio::time::sleep_until(self.next_tick) => {
+                self.core.on_tick();
+                self.next_tick += TICK;
+            }
+        }
+        while let Some(ev) = self.net.poll_event() {
+            self.core.handle(ev);
+        }
+        self.flush()
+    }
+
+    /// Sends what the core has to send now (after a command changed it).
+    pub fn flush(&mut self) -> Result<(), CoreError> {
+        self.core.room(&|p| self.net.room(p));
+        let outs = self.core.drain()?;
+        if !self.offline {
+            send(outs, &mut self.net);
+        }
+        Ok(())
+    }
+
+    /// Drives until `done` holds.
+    pub async fn wait(
+        &mut self,
+        limit: Duration,
+        what: &'static str,
+        done: impl FnMut(&MemberCore) -> bool,
+    ) -> Result<(), CoreError> {
+        drive(&mut self.core, &mut self.net, limit, what, done).await
+    }
+
+    /// Waits until we have everything the server announced.
+    pub async fn wait_synced(&mut self, limit: Duration) -> Result<(), CoreError> {
+        self.wait(limit, "the community to catch you up", |c| {
+            c.synced() || matches!(c.auth(), AuthState::Refused { .. })
+        })
+        .await?;
+        if let AuthState::Refused { code, message } = self.core.auth().clone() {
+            return Err(CoreError::Refused { code, message });
+        }
+        Ok(())
+    }
+
+    /// Waits until we can post to `log`: our keys for its group are
+    /// current (spike 4). Posts through the outbox don't need this (they
+    /// wait there); the immediate `say`/`open_task` paths do.
+    pub async fn wait_can_post(
+        &mut self,
+        log: pooch_wire::LogId,
+        limit: Duration,
+    ) -> Result<(), CoreError> {
+        match self
+            .wait(limit, "your encryption keys", move |c| {
+                c.can_post(&log).is_ok()
+            })
+            .await
+        {
+            Err(CoreError::Timeout(_)) => self.core.can_post(&log),
+            other => other,
+        }
+    }
+
+    /// Waits until the server acknowledged `id`.
+    pub async fn wait_acked(&mut self, id: EntryId, limit: Duration) -> Result<(), CoreError> {
+        self.wait(limit, "the community to confirm", move |c| c.acked(&id))
+            .await
+    }
+
+    /// Runs for a while (keeps the connection serviced).
+    pub async fn run_for(&mut self, d: Duration) -> Result<(), CoreError> {
+        let until = Instant::now() + d;
+        match self
+            .wait(d + Duration::from_secs(1), "nothing", |_| {
+                Instant::now() >= until
+            })
+            .await
+        {
+            Ok(()) | Err(CoreError::Timeout(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Services the connection without blocking: handles waiting events,
+    /// ticks if a tick is due, sends output.
+    pub fn pump(&mut self) -> Result<(), CoreError> {
+        while let Some(ev) = self.net.poll_event() {
+            self.core.handle(ev);
+        }
+        let now = tokio::time::Instant::now();
+        while self.next_tick <= now {
+            self.core.on_tick();
+            self.next_tick += TICK;
+        }
+        self.core.room(&|p| self.net.room(p));
+        let outs = self.core.drain()?;
+        send(outs, &mut self.net);
+        Ok(())
+    }
+
+    /// Asks the server for an invite link.
+    pub async fn create_invite(
+        &mut self,
+        lifetime_secs: u64,
+        max_uses: Option<u32>,
+        limit: Duration,
+    ) -> Result<String, CoreError> {
+        self.core.request_invite(lifetime_secs, max_uses);
+        self.wait(limit, "the community to make an invite", |c| {
+            c.invite_result().is_some()
+        })
+        .await?;
+        match self.core.invite_result() {
+            Some(Ok(link)) => Ok(link.clone()),
+            Some(Err(CoreError::Refused { code, message })) => Err(CoreError::Refused {
+                code: code.clone(),
+                message: message.clone(),
+            }),
+            _ => Err(CoreError::Timeout("the community to make an invite")),
+        }
+    }
+
+    /// Simulates going offline: drops the connection without telling the
+    /// server, as a crash or a lost network would.
+    pub async fn close(self) {
+        self.net.shutdown().await;
+    }
+}
+
+/// Who is joining.
+#[derive(Clone, Debug)]
+pub enum JoinAs {
+    /// A person, as this machine's member profile.
+    Person {
+        /// A name for this device.
+        device_name: String,
+    },
+    /// An agent run by `owner` (the person's identity in the community).
+    Agent {
+        /// The agent's name.
+        name: String,
+        /// The owner's identity.
+        owner: IdentityId,
+    },
+}
+
+/// Runs an [`Enroll`] until the server has answered, for up to `limit`.
+/// It dials again whenever a try fails; only a refusal ends it sooner.
+async fn first_contact(
+    mut enroll: Enroll,
+    net: &mut IrohTransport,
+    limit: Duration,
+) -> Result<Welcomed, CoreError> {
+    let done = |e: &Enroll| e.result().is_some();
+    match drive(&mut enroll, net, limit, "the community to answer", done).await {
+        // It knows how far it got.
+        Ok(()) | Err(CoreError::Timeout(_)) => enroll.into_result(),
+        Err(e) => Err(e),
+    }
+}
+
+/// From an invite link to a connected session. Fails in plain language
+/// for expired, used, forged or damaged links.
+///
+/// Until `limit` is over it keeps trying to reach the server. After a
+/// failure there is no profile, and the same link still works, also one
+/// that works once (see [`crate::joining`]).
+pub async fn join(
+    data: &Path,
+    link: &str,
+    who: JoinAs,
+    limit: Duration,
+) -> Result<Session, CoreError> {
+    let invite = Invite::from_link(link)?;
+    let dial: IrohDial = invite
+        .iroh()
+        .cloned()
+        .ok_or(InviteError::NoUsableTransport)?;
+    let hex = invite.community.to_hex();
+    let (dir, agent_of, agent_cfg, device_name) = match &who {
+        JoinAs::Person { device_name } => {
+            (paths::me_dir(data, &hex), None, None, device_name.clone())
+        }
+        JoinAs::Agent { name, owner } => (
+            paths::agent_dir(data, &hex, name),
+            Some(*owner),
+            Some(AgentConfig {
+                name: name.clone(),
+                owner: owner.to_hex(),
+            }),
+            format!("agent {name}"),
+        ),
+    };
+    let mut keys = NewKeys::generate()?;
+    let agent = agent_cfg.as_ref().map(|a| a.name.as_str());
+    let (keep, before) = Keep::open(data, &invite, &dial.endpoint, agent, keys.device)?;
+    if dir.join("profile.json").exists() {
+        keep.forget();
+        return come_back(dir, link, limit).await;
+    }
+    keys.device = keep.device();
+    let start = Instant::now();
+    let mut net = bind_member(keys.transport, dial.relays.first().cloned()).await?;
+    let local = net.local_peer();
+    let mut provisional = server_info_from(&dial, &pooch_crypto::PublicKey([0; 32]));
+    let server = dial_info(&provisional)?;
+    let enroll = Enroll::new(
+        EnrollMode::Join { invite, agent_of },
+        SigningKey::from_seed(keys.device),
+        local,
+        server.clone(),
+    )
+    .within(link_scope(&provisional))
+    .keeping(keep.clone(), before);
+    let left = limit.saturating_sub(start.elapsed());
+    let welcomed = match first_contact(enroll, &mut net, left).await {
+        Ok(w) => w,
+        Err(e) => {
+            keep.failed(&e);
+            net.shutdown().await;
+            return Err(e);
+        }
+    };
+    provisional.statement_key = pooch_crypto::to_hex(&welcomed.statement_key.0);
+    let (profile, store) =
+        create_member_profile(&dir, &welcomed, provisional, keys, &device_name, agent_cfg)?;
+    keep.forget();
+    let core = MemberCore::new(profile, store, local, server, welcomed.statement_key, true)?;
+    Ok(Session::from_parts(core, net))
+}
+
+/// The community an invite link is for.
+pub fn community_of_link(link: &str) -> Result<pooch_wire::CommunityId, CoreError> {
+    Ok(Invite::from_link(link)?.community)
+}
+
+/// How long [`come_back`] waits to hear whether we're still in.
+const STILL_IN_WAIT: Duration = Duration::from_secs(10);
+
+/// An invite for a community this machine is in already: only of use to
+/// someone who was removed from it, who comes back as the same person
+/// (spike 10).
+async fn come_back(dir: PathBuf, link: &str, limit: Duration) -> Result<Session, CoreError> {
+    let mut s = match Session::start(&dir).await {
+        // Open in another program: that one is in, or says it isn't.
+        Err(CoreError::Store(pooch_store::StoreError::Locked(_))) => {
+            return Err(CoreError::AlreadyExists(dir));
+        }
+        other => other?,
+    };
+    if s.core.ended().is_none() {
+        // Perhaps it happened while we were away.
+        let _ = s
+            .wait(STILL_IN_WAIT.min(limit), "the community to answer", |c| {
+                matches!(c.auth(), AuthState::Ready | AuthState::Refused { .. })
+            })
+            .await;
+        if s.core.ended().is_none() {
+            return Err(CoreError::AlreadyExists(dir));
+        }
+    }
+    s.core.rejoin(link)?;
+    match s
+        .wait(limit, "the community to let you in", |c| {
+            c.rejoin_result().is_some()
+        })
+        .await
+    {
+        Err(CoreError::Timeout(_)) => return Err(s.not_let_in()),
+        other => other?,
+    }
+    match s.core.rejoin_result() {
+        Some(Err(CoreError::Refused { code, message })) => Err(CoreError::Refused {
+            code: code.clone(),
+            message: message.clone(),
+        }),
+        _ => Ok(s),
+    }
+}
+
+/// Signs in a device that was just added to an identity (by the old
+/// device's `device_add`) and creates its profile.
+pub async fn enroll_device(
+    dir: &Path,
+    server: crate::profile::ServerInfo,
+    identity: IdentityId,
+    community: pooch_wire::CommunityId,
+    keys: NewKeys,
+    device_name: &str,
+    limit: Duration,
+) -> Result<Session, CoreError> {
+    let mut net = bind_member(keys.transport, server.relays.first().cloned()).await?;
+    let local = net.local_peer();
+    let dial = dial_info(&server)?;
+    let enroll = Enroll::new(
+        EnrollMode::Device {
+            identity,
+            community,
+        },
+        SigningKey::from_seed(keys.device),
+        local,
+        dial.clone(),
+    )
+    .within(link_scope(&server));
+    let welcomed = first_contact(enroll, &mut net, limit).await?;
+    let (profile, store) = create_member_profile(dir, &welcomed, server, keys, device_name, None)?;
+    let core = MemberCore::new(profile, store, local, dial, welcomed.statement_key, true)?;
+    Ok(Session::from_parts(core, net))
+}
+
+/// What [`recover_begin`] found.
+#[derive(Debug)]
+pub enum Begun {
+    /// The code is good: look at [`Recovery::outlook`], then
+    /// [`recover_finish`].
+    Ready(Box<Recovery>),
+    /// An earlier try on this device had worked, but the answer got lost.
+    Done(Box<Session>),
+}
+
+/// Proves a recovery code to the community at `server` and gets what is
+/// needed to see what using it would change (spike 17). Changes nothing,
+/// unless a recovery went out from here before and nobody here knows what
+/// became of it: then that one is brought to its end instead. `text` is
+/// what `server` was read from: if it is an invite link, it lets somebody
+/// who was removed back in.
+pub async fn recover_begin(
+    data: &Path,
+    server: crate::profile::ServerInfo,
+    text: &str,
+    code: &pooch_auth::RecoveryCode,
+    limit: Duration,
+) -> Result<Begun, CoreError> {
+    let mut r = Recovery::new(data, server.clone(), code)?.invited(text);
+    if let Some(dir) = r.unfinished() {
+        if let Some(c) = r.again()? {
+            let c = call(&r, c, limit).await?;
+            let s = open_recovered(&r.finish(c)?, limit).await?;
+            return Ok(Begun::Done(Box::new(s)));
+        }
+        // It was another code. This device's log says what became of that,
+        // if it still gets it. Opening it needs the lock.
+        drop(r);
+        match open_recovered(&dir, limit).await {
+            Ok(s) => s.close().await,
+            Err(CoreError::Refused { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        r = Recovery::new(data, server, code)?.invited(text);
+    }
+    let c = call(&r, r.ask()?, limit).await?;
+    r.answered(c)?;
+    Ok(Begun::Ready(Box::new(r)))
+}
+
+/// Uses the code: signs the recovery, hands it in and signs in as an
+/// ordinary device.
+pub async fn recover_finish(
+    mut r: Recovery,
+    device_name: &str,
+    limit: Duration,
+) -> Result<Session, CoreError> {
+    let c = r.hand_in(device_name)?;
+    let c = call(&r, c, limit).await?;
+    open_recovered(&r.finish(c)?, limit).await
+}
+
+/// Signs in as the new device and catches up: the next code can be shown
+/// once this device's log has the recovery.
+async fn open_recovered(dir: &Path, limit: Duration) -> Result<Session, CoreError> {
+    let mut s = Session::open(dir, limit).await?;
+    // It worked, whether or not the rest comes in now.
+    let _ = s.wait_synced(limit).await;
+    s.core.recovery_open()?;
+    Ok(s)
+}
+
+/// One step of a recovery, until it has an answer or gives up. It dials
+/// again when it has to, and the clock starts again whenever the answer got
+/// further than before.
+async fn call(r: &Recovery, mut c: Contact, limit: Duration) -> Result<Contact, CoreError> {
+    let mut net = bind_member(r.transport(), r.server().relays.first().cloned()).await?;
+    let what = "the community to answer";
+    let ended = loop {
+        let so_far = c.progress();
+        let further = |c: &Contact| c.is_done() || c.progress() > so_far;
+        match drive(&mut c, &mut net, limit, what, further).await {
+            Ok(()) if c.is_done() => break Ok(()),
+            Ok(()) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    net.shutdown().await;
+    match ended {
+        Ok(()) | Err(CoreError::Timeout(_)) => Ok(c),
+        Err(e) => Err(e),
+    }
+}
+
+/// How to start a host.
+#[derive(Clone, Debug, Default)]
+pub struct HostStart {
+    /// Overrides the stored port-mapping choice (`Some(false)` in tests).
+    pub port_mapping: Option<bool>,
+    /// `--tunnel` was asked for.
+    pub tunnel_requested: bool,
+    /// How long to wait for the router.
+    pub mapping_wait: Option<Duration>,
+}
+
+/// A request to a running host.
+#[derive(Debug)]
+pub enum HostCmd {
+    /// Make an invite link.
+    CreateInvite {
+        /// Lifetime.
+        lifetime_secs: u64,
+        /// Uses.
+        max_uses: Option<u32>,
+        /// Where to answer.
+        reply: oneshot::Sender<Result<String, CoreError>>,
+    },
+    /// Withdraw every open invite.
+    RevokeInvites {
+        /// Where to answer.
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
+    /// Entry count and connected identities.
+    Status {
+        /// Where to answer.
+        reply: oneshot::Sender<HostStatus>,
+    },
+    /// Change the limits on files (spike 9).
+    SetFileLimits {
+        /// The new limits.
+        limits: FileLimits,
+        /// Where to answer.
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+}
+
+/// A running host's state.
+#[derive(Clone, Debug)]
+pub struct HostStatus {
+    /// Entries stored.
+    pub entries: usize,
+    /// Connected identities.
+    pub connected: Vec<IdentityId>,
+    /// Open invites.
+    pub open_invites: usize,
+    /// The limits on files (spike 9).
+    pub file_limits: FileLimits,
+    /// Bytes set aside for files.
+    pub files_used: u64,
+}
+
+/// A host running in the background.
+#[derive(Debug)]
+pub struct RunningHost {
+    /// The first invite link, made at start. Empty if there is none yet
+    /// because the owner hasn't saved their recovery code
+    /// ([`RunningHost::needs_code`]).
+    pub link: String,
+    /// There are no invite links before the owner has saved their recovery
+    /// code (spike 17). [`HostEvent::OwnerCodeSaved`] says when.
+    pub needs_code: bool,
+    /// What the ladder found.
+    pub reach: ReachReport,
+    /// The relay URL the host itself uses.
+    pub relay_url: String,
+    /// The host profile directory.
+    pub dir: PathBuf,
+    /// Requests.
+    pub cmd: mpsc::Sender<HostCmd>,
+    /// Console events.
+    pub events: mpsc::UnboundedReceiver<HostEvent>,
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Result<(), CoreError>>,
+}
+
+impl RunningHost {
+    /// Makes an invite link.
+    pub async fn create_invite(
+        &self,
+        lifetime_secs: u64,
+        max_uses: Option<u32>,
+    ) -> Result<String, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(HostCmd::CreateInvite {
+                lifetime_secs,
+                max_uses,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?
+    }
+
+    /// Asks for the host's state.
+    pub async fn status(&self) -> Result<HostStatus, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(HostCmd::Status { reply: tx })
+            .await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Network("the host stopped".into()))
+    }
+
+    /// Changes the limits on files (spike 9). Files already stored stay.
+    pub async fn set_file_limits(&self, limits: FileLimits) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(HostCmd::SetFileLimits { limits, reply: tx })
+            .await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?
+    }
+
+    /// Stops the host and waits for it to finish.
+    pub async fn stop(mut self) -> Result<(), CoreError> {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        self.task
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?
+    }
+
+    /// Waits until the host stops by itself (an error).
+    pub async fn wait(self) -> Result<(), CoreError> {
+        self.task
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?
+    }
+}
+
+/// Opens a host profile, runs the reachability ladder, starts the relay
+/// and the server, makes the first invite link, and keeps serving in a
+/// background task.
+pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, CoreError> {
+    let (mut profile, store) = Profile::open(dir)?;
+    let host = profile
+        .config
+        .host
+        .clone()
+        .ok_or_else(|| CoreError::corrupt("profile.json", "not a host profile"))?;
+    if host.settings.mode == "private" {
+        return Err(CoreError::NotYet(
+            "Private mode is coming later. For now, communities are Direct.",
+        ));
+    }
+    let bind_ip: IpAddr = host
+        .bind_ip
+        .parse()
+        .map_err(|_| CoreError::corrupt("profile.json", "bind_ip"))?;
+    let local_ip = local_reach(bind_ip);
+    let loopback_only = bind_ip.is_loopback();
+
+    // Ladder step 1: the router.
+    let want_mapping = opts.port_mapping.unwrap_or(host.port_mapping) && !loopback_only;
+    let (mapping, portmap_clients) = if want_mapping {
+        let (m, c) = probe_mapping(
+            host.relay_port,
+            host.quic_port,
+            opts.mapping_wait.unwrap_or(Duration::from_secs(5)),
+        )
+        .await;
+        (Some(m), c)
+    } else {
+        (None, Vec::new())
+    };
+    let reach = decide(
+        &LadderInput {
+            lan_ip: if loopback_only { None } else { lan_ipv4() },
+            loopback_only,
+            mapping,
+            backup_relay: host.backup_relay.clone(),
+            tunnel_requested: opts.tunnel_requested,
+        },
+        host.relay_port,
+        host.quic_port,
+    );
+
+    // The relay, reachable at every URL that goes in an invite plus the
+    // local one the server itself uses.
+    let own_url = format!("http://{}", SocketAddr::new(local_ip, host.relay_port));
+    let mut relay_urls = vec![own_url.clone()];
+    for u in &reach.invite_relays {
+        if !relay_urls.contains(u) && !reach.case_is_backup(u) {
+            relay_urls.push(u.clone());
+        }
+    }
+    let rules = RelayRules::Community {
+        server: PeerId(endpoint_id(&profile.transport_secret)),
+    };
+    let relay_at = SocketAddr::new(bind_ip, host.relay_port);
+    let relay = CommunityRelay::spawn_with_urls(relay_at, rules, |_| relay_urls)
+        .await
+        .map_err(|e| CoreError::Network(format!("the relay could not start: {e}")))?;
+    // With a backup relay the server makes that its home relay, so
+    // members who can only reach the backup still reach the server.
+    let home_relay = match &reach.case {
+        crate::reach::Case::BackupRelay(url) => url.clone(),
+        _ => own_url.clone(),
+    };
+    // Somebody who stops hosting and starts again at once finds the port
+    // still taken by the server that just stopped: closing it takes a
+    // moment longer than `stop` waits. It has to be this port, because
+    // members know it, so it is tried for a while.
+    let start = Instant::now();
+    let mut net = loop {
+        let mut cfg = IrohConfig::new(profile.transport_secret, Some(home_relay.clone()));
+        cfg.bind = vec![SocketAddr::new(bind_ip, host.quic_port)];
+        match IrohTransport::bind(cfg).await {
+            Ok(net) => break net,
+            Err(IrohError::PortInUse(_)) if start.elapsed() < PORT_WAIT => {
+                tokio::time::sleep(TICK).await;
+            }
+            Err(e) => {
+                return Err(CoreError::Network(format!(
+                    "the server could not start: {e}"
+                )));
+            }
+        }
+    };
+    let _ = tokio::time::timeout(ONLINE_WAIT, net.online()).await;
+    let local: PeerId = net.local_peer();
+
+    let mut invite_relays = reach.invite_relays.clone();
+    let mut invite_direct = reach.invite_direct.clone();
+    if invite_relays.is_empty() {
+        invite_relays.push(own_url.clone());
+    }
+    if invite_direct.is_empty() {
+        invite_direct.push(SocketAddr::new(local_ip, host.quic_port));
+    }
+    invite_relays.truncate(4);
+    invite_direct.truncate(8);
+    let dial = IrohDial {
+        endpoint: local.0,
+        relays: invite_relays,
+        direct: invite_direct,
+    };
+    if let Some(h) = profile.config.host.as_mut() {
+        h.reachable_at = Some(server_info_from(&dial, &pooch_crypto::PublicKey([0; 32])));
+        profile.save_config()?;
+    }
+    let mut core = HostCore::new(profile, store, local, vec![TransportDial::Iroh(dial)])?;
+    let (lifetime, uses) = default_policy(pooch_invite::CommunityMode::Direct);
+    let needs_code = core.owner_code_missing();
+    let link = if needs_code {
+        String::new()
+    } else {
+        core.create_invite(lifetime, uses)?
+    };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<HostCmd>(16);
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _keep_mappings = portmap_clients;
+        let mut relay_members = RelayMembers::default();
+        let mut next_tick = tokio::time::Instant::now();
+        let start = Instant::now();
+        // In ticks: what the seconds on a server that is too busy to tick
+        // on time are measured by.
+        let passed = move || (start.elapsed().as_millis() / TICK.as_millis()) as u64;
+        let result: Result<(), CoreError> = loop {
+            core.time_is(passed());
+            let outs = match core.drain() {
+                Ok(o) => o,
+                Err(e) => break Err(e),
+            };
+            send(outs, &mut net);
+            while let Some(e) = core.next_event() {
+                let _ = ev_tx.send(e);
+            }
+            tokio::select! {
+                _ = &mut stop_rx => break Ok(()),
+                ev = net.next_event() => match ev {
+                    Some(ev) => core.handle(ev),
+                    None => break Err(CoreError::Network("the server's network closed".into())),
+                },
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(HostCmd::CreateInvite { lifetime_secs, max_uses, reply }) => {
+                        let _ = reply.send(core.create_invite(lifetime_secs, max_uses));
+                    }
+                    Some(HostCmd::RevokeInvites { reply }) => {
+                        let _ = reply.send(core.revoke_invites());
+                    }
+                    Some(HostCmd::Status { reply }) => {
+                        let _ = reply.send(HostStatus {
+                            entries: core.store().len(),
+                            connected: core.connected(),
+                            open_invites: core.open_invites(),
+                            file_limits: core.file_limits(),
+                            files_used: core.files_used(),
+                        });
+                    }
+                    Some(HostCmd::SetFileLimits { limits, reply }) => {
+                        let _ = reply.send(core.set_file_limits(limits));
+                    }
+                    None => {}
+                },
+                _ = tokio::time::sleep_until(next_tick) => {
+                    core.on_tick();
+                    next_tick += TICK;
+                    if let Some(members) = relay_members.changed(&core) {
+                        relay.set_members(members);
+                    }
+                }
+            }
+            while let Some(ev) = net.poll_event() {
+                core.time_is(passed());
+                core.handle(ev);
+            }
+        };
+        // Persist anything left before shutting down.
+        let flushed = core.drain().map(|_| ());
+        net.shutdown().await;
+        relay.shutdown().await;
+        result.and(flushed)
+    });
+    Ok(RunningHost {
+        link,
+        needs_code,
+        reach,
+        relay_url: own_url,
+        dir: dir.to_path_buf(),
+        cmd: cmd_tx,
+        events: ev_rx,
+        stop: Some(stop_tx),
+        task,
+    })
+}
+
+/// Runs a member-run backup relay (ladder step 2) until `stop` resolves.
+pub async fn run_backup_relay(
+    bind: SocketAddr,
+    public_url: Option<String>,
+    stop: impl std::future::Future<Output = ()>,
+    announce: impl FnOnce(&str),
+) -> Result<(), CoreError> {
+    let relay = CommunityRelay::spawn_with_urls(bind, RelayRules::Open, |addr| {
+        let mut urls = Vec::new();
+        if let Some(u) = public_url {
+            urls.push(u);
+        }
+        urls.push(format!(
+            "http://{}",
+            SocketAddr::new(local_reach(addr.ip()), addr.port())
+        ));
+        urls
+    })
+    .await
+    .map_err(|e| CoreError::Network(e.to_string()))?;
+    announce(relay.url());
+    stop.await;
+    relay.shutdown().await;
+    Ok(())
+}
+
+/// The owner identity of a member profile directory (for `agent add`).
+pub fn identity_of(dir: &Path) -> Result<IdentityId, CoreError> {
+    let cfg = crate::profile::read_config(dir)?;
+    parse_hash(&cfg.identity).ok_or_else(|| CoreError::corrupt("profile.json", "identity"))
+}

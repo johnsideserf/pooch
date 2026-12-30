@@ -1,0 +1,402 @@
+//! Reading the key log, and choosing each group's Commit chain.
+//!
+//! **Ordering in plain words.** Anyone in a group may *propose* a Commit
+//! (an `mls_commit` entry naming the epoch it starts from and the Commit
+//! before it). A Commit only counts once a **sequencer** has *ordered* it
+//! with a signed `mls_order` entry. A sequencer orders at most one Commit
+//! per slot (group, epoch, previous Commit). Members walk the chain from
+//! the group's first Commit: at each slot they take the ordered Commit
+//! whose best order comes from the highest-priority sequencer, ties to the
+//! lower Commit entry ID, skipping Commits they found invalid. That gives
+//! every member the same chain once they hold the same entries, whatever
+//! order the entries arrived in.
+//!
+//! The pieces here are pure: [`KeyLog::read`] collects accepted key-log
+//! entries, [`KeyLog::ranked`] ranks a slot's ordered Commits, and
+//! [`chain`] walks the chain given which Commits are invalid. The engine
+//! runs the same walk while applying Commits, because only a member at
+//! the right epoch can tell whether a Commit is valid.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use pooch_crypto::PublicKey;
+use pooch_log::CommunityStore;
+use pooch_wire::body::{Body, GroupRef};
+use pooch_wire::{EntryId, Hash, IdentityId};
+
+use crate::blob::resolve;
+
+/// A published key package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KpRec {
+    /// The `key_package` entry.
+    pub entry: EntryId,
+    /// Its author.
+    pub identity: IdentityId,
+    /// Its signing device (= the leaf it is for).
+    pub device: PublicKey,
+    /// The MLS KeyPackage (TLS encoding).
+    pub bytes: Vec<u8>,
+}
+
+/// A proposed Commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRec {
+    /// The `mls_commit` entry.
+    pub id: EntryId,
+    /// Author identity.
+    pub author: IdentityId,
+    /// Author device.
+    pub device: PublicKey,
+    /// The group.
+    pub group: GroupRef,
+    /// The epoch it starts from.
+    pub epoch: u64,
+    /// The chain Commit before it (`None` for a group's first).
+    pub prev: Option<EntryId>,
+    /// The MLS Commit message.
+    pub commit: Vec<u8>,
+    /// The MLS Welcome for added leaves.
+    pub welcome: Option<Vec<u8>>,
+    /// Membership heads the author cited: membership checks use the state
+    /// there, so a Commit's validity never changes later.
+    pub auth_heads: Vec<EntryId>,
+}
+
+/// A sequencer's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderRec {
+    /// The `mls_order` entry.
+    pub id: EntryId,
+    /// The sequencer identity.
+    pub author: IdentityId,
+    /// The group.
+    pub group: GroupRef,
+    /// The epoch.
+    pub epoch: u64,
+    /// The Commit ordered.
+    pub commit: EntryId,
+}
+
+/// A history grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantRec {
+    /// The `history_grant` entry.
+    pub id: EntryId,
+    /// Who granted.
+    pub author: IdentityId,
+    /// The group.
+    pub group: GroupRef,
+    /// The device it is for.
+    pub device: PublicKey,
+    /// The key package whose init key it is sealed to.
+    pub key_package: EntryId,
+    /// HPKE KEM output.
+    pub kem_output: Vec<u8>,
+    /// HPKE ciphertext.
+    pub ciphertext: Vec<u8>,
+}
+
+/// A slot: group, epoch, previous chain Commit.
+pub type Slot = (GroupRef, u64, Option<EntryId>);
+
+/// The accepted entries of a key log.
+#[derive(Clone, Debug, Default)]
+pub struct KeyLog {
+    /// Key packages per device, in display order.
+    pub kps: BTreeMap<PublicKey, Vec<KpRec>>,
+    /// Commits by entry ID.
+    pub commits: BTreeMap<EntryId, CommitRec>,
+    /// Commit IDs per slot, sorted.
+    pub slots: BTreeMap<Slot, Vec<EntryId>>,
+    /// Orders.
+    pub orders: Vec<OrderRec>,
+    /// Grants.
+    pub grants: Vec<GrantRec>,
+}
+
+impl KeyLog {
+    /// Collects the store's accepted key-log entries.
+    pub fn read(store: &CommunityStore) -> KeyLog {
+        let mut k = KeyLog::default();
+        let mut bodies = Vec::new();
+        let mut pieces: HashMap<Hash, Vec<u8>> = HashMap::new();
+        for e in store.key_entries() {
+            if !store.status(&e.id()).is_some_and(|s| s.is_accepted()) {
+                continue;
+            }
+            let f = e.entry();
+            let Ok(body) = Body::decode(f.kind, &f.body) else {
+                continue;
+            };
+            if let Body::KeyBlob(b) = body {
+                pieces.insert(b.address(), b.data);
+            } else {
+                bodies.push((e, body));
+            }
+        }
+        for (e, body) in bodies {
+            let f = e.entry();
+            match body {
+                Body::KeyPackage(b) => k.kps.entry(f.device).or_default().push(KpRec {
+                    entry: e.id(),
+                    identity: e.author_identity(),
+                    device: f.device,
+                    bytes: b.key_package,
+                }),
+                Body::MlsCommit(b) => {
+                    // Not a candidate until every piece has arrived.
+                    let Some(commit) = resolve(&b.commit, &pieces) else {
+                        continue;
+                    };
+                    let welcome = match &b.welcome {
+                        None => None,
+                        Some(w) => match resolve(w, &pieces) {
+                            Some(w) => Some(w),
+                            None => continue,
+                        },
+                    };
+                    let id = e.id();
+                    k.slots
+                        .entry((b.group, b.epoch, b.prev))
+                        .or_default()
+                        .push(id);
+                    k.commits.insert(
+                        id,
+                        CommitRec {
+                            id,
+                            author: e.author_identity(),
+                            device: f.device,
+                            group: b.group,
+                            epoch: b.epoch,
+                            prev: b.prev,
+                            commit,
+                            welcome,
+                            auth_heads: f.auth_heads.clone(),
+                        },
+                    );
+                }
+                Body::MlsOrder(b) => k.orders.push(OrderRec {
+                    id: e.id(),
+                    author: e.author_identity(),
+                    group: b.group,
+                    epoch: b.epoch,
+                    commit: b.commit,
+                }),
+                Body::HistoryGrant(b) => k.grants.push(GrantRec {
+                    id: e.id(),
+                    author: e.author_identity(),
+                    group: b.group,
+                    device: b.device,
+                    key_package: b.key_package,
+                    kem_output: b.kem_output,
+                    ciphertext: b.ciphertext,
+                }),
+                _ => {}
+            }
+        }
+        for ids in k.slots.values_mut() {
+            ids.sort();
+        }
+        k
+    }
+
+    /// The device's most recent key package.
+    pub fn latest_kp(&self, device: &PublicKey) -> Option<&KpRec> {
+        self.kps.get(device).and_then(|v| v.last())
+    }
+
+    /// Every Commit proposed at a slot, sorted by entry ID.
+    pub fn candidates(&self, slot: &Slot) -> &[EntryId] {
+        self.slots.get(slot).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The ordered Commits at a slot, best first, with the priority of
+    /// their best order (index into `sequencers`). Only orders from
+    /// sequencers count. A sequencer that is a group member orders one
+    /// Commit per slot; one that can't check Commits (not a member) may
+    /// order one per committer, and members then take the lowest valid
+    /// one. Either way the ranking is the same everywhere.
+    pub fn ranked(&self, slot: &Slot, sequencers: &[IdentityId]) -> Vec<(usize, EntryId)> {
+        let mut best: BTreeMap<EntryId, usize> = BTreeMap::new();
+        for o in &self.orders {
+            let Some(c) = self.commits.get(&o.commit) else {
+                continue;
+            };
+            if (c.group, c.epoch, c.prev) != *slot || o.group != c.group || o.epoch != c.epoch {
+                continue;
+            }
+            let Some(p) = sequencers.iter().position(|s| *s == o.author) else {
+                continue;
+            };
+            let e = best.entry(o.commit).or_insert(p);
+            if p < *e {
+                *e = p;
+            }
+        }
+        let mut out: Vec<(usize, EntryId)> = best.into_iter().map(|(c, p)| (p, c)).collect();
+        out.sort();
+        out
+    }
+
+    /// True if any sequencer ordered something at this slot.
+    pub fn slot_ordered(&self, slot: &Slot, sequencers: &[IdentityId]) -> bool {
+        !self.ranked(slot, sequencers).is_empty()
+    }
+}
+
+/// Walks a group's chain: at each slot the best-ranked ordered Commit not
+/// in `invalid`. Returns the chain's Commit IDs (index = starting epoch).
+pub fn chain(
+    log: &KeyLog,
+    group: &GroupRef,
+    sequencers: &[IdentityId],
+    invalid: &BTreeSet<EntryId>,
+) -> Vec<EntryId> {
+    let mut out: Vec<EntryId> = Vec::new();
+    loop {
+        let slot = (*group, out.len() as u64, out.last().copied());
+        let next = log
+            .ranked(&slot, sequencers)
+            .into_iter()
+            .map(|(_, c)| c)
+            .find(|c| !invalid.contains(c));
+        match next {
+            Some(c) if !out.contains(&c) => out.push(c),
+            _ => return out,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pooch_wire::Hash;
+
+    fn commit(id: u8, epoch: u64, prev: Option<u8>) -> CommitRec {
+        CommitRec {
+            id: Hash([id; 32]),
+            author: Hash([100; 32]),
+            device: PublicKey([1; 32]),
+            group: Hash([50; 32]),
+            epoch,
+            prev: prev.map(|p| Hash([p; 32])),
+            commit: vec![id],
+            welcome: None,
+            auth_heads: Vec::new(),
+        }
+    }
+
+    fn order(id: u8, by: u8, c: &CommitRec) -> OrderRec {
+        OrderRec {
+            id: Hash([id; 32]),
+            author: Hash([by; 32]),
+            group: c.group,
+            epoch: c.epoch,
+            commit: c.id,
+        }
+    }
+
+    fn log(commits: &[CommitRec], orders: &[OrderRec]) -> KeyLog {
+        let mut k = KeyLog::default();
+        for c in commits {
+            k.slots
+                .entry((c.group, c.epoch, c.prev))
+                .or_default()
+                .push(c.id);
+            k.commits.insert(c.id, c.clone());
+        }
+        for ids in k.slots.values_mut() {
+            ids.sort();
+        }
+        k.orders = orders.to_vec();
+        k
+    }
+
+    const PRIMARY: u8 = 200;
+    const BACKUP: u8 = 201;
+    const ADMIN: u8 = 202;
+
+    fn seqs() -> Vec<IdentityId> {
+        vec![Hash([PRIMARY; 32]), Hash([BACKUP; 32]), Hash([ADMIN; 32])]
+    }
+
+    #[test]
+    fn unordered_commits_never_count() {
+        let a = commit(1, 0, None);
+        let k = log(std::slice::from_ref(&a), &[]);
+        assert!(chain(&k, &a.group, &seqs(), &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn orders_from_non_sequencers_are_ignored() {
+        let a = commit(1, 0, None);
+        let k = log(std::slice::from_ref(&a), &[order(10, 99, &a)]);
+        assert!(chain(&k, &a.group, &seqs(), &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn higher_priority_sequencer_wins_split_brain() {
+        let a = commit(1, 0, None);
+        let b0 = commit(2, 1, Some(1));
+        let b1 = commit(3, 2, Some(2));
+        let c0 = commit(4, 1, Some(1));
+        let k = log(
+            &[a.clone(), b0.clone(), b1.clone(), c0.clone()],
+            &[
+                order(10, PRIMARY, &a),
+                order(11, ADMIN, &b0),
+                order(12, ADMIN, &b1),
+                order(13, BACKUP, &c0),
+            ],
+        );
+        assert_eq!(
+            chain(&k, &a.group, &seqs(), &BTreeSet::new()),
+            vec![a.id, c0.id]
+        );
+    }
+
+    #[test]
+    fn ties_go_to_the_lower_commit_and_invalid_ones_are_skipped() {
+        let a = commit(1, 0, None);
+        let x = commit(7, 1, Some(1));
+        let y = commit(5, 1, Some(1));
+        let k = log(
+            &[a.clone(), x.clone(), y.clone()],
+            &[
+                order(10, PRIMARY, &a),
+                order(11, ADMIN, &x),
+                order(12, ADMIN, &y),
+            ],
+        );
+        // Two Commits ordered at one slot with equal priority: the lower.
+        assert_eq!(
+            chain(&k, &a.group, &seqs(), &BTreeSet::new()),
+            vec![a.id, y.id]
+        );
+        // With y invalid, x takes the slot.
+        let mut invalid = BTreeSet::new();
+        invalid.insert(y.id);
+        assert_eq!(chain(&k, &a.group, &seqs(), &invalid), vec![a.id, x.id]);
+    }
+
+    #[test]
+    fn stale_epoch_commits_are_not_in_the_chain() {
+        let a = commit(1, 0, None);
+        let b = commit(2, 1, Some(1));
+        // A Commit claiming epoch 0 again after a: a different slot.
+        let stale = commit(3, 0, Some(1));
+        let k = log(
+            &[a.clone(), b.clone(), stale.clone()],
+            &[
+                order(10, PRIMARY, &a),
+                order(11, PRIMARY, &b),
+                order(12, PRIMARY, &stale),
+            ],
+        );
+        assert_eq!(
+            chain(&k, &a.group, &seqs(), &BTreeSet::new()),
+            vec![a.id, b.id]
+        );
+    }
+}

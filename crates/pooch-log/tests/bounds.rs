@@ -1,0 +1,274 @@
+//! What one person can make every device work out or keep (the review of the
+//! limits against junk). The time limits are generous: before the fixes,
+//! each of these took many times as long.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use pooch_auth::MembershipView;
+use pooch_log::CommunityStore;
+use pooch_wire::body::*;
+use pooch_wire::statement::{HeadsStatement, LogHeads};
+use pooch_wire::{Hash, LogId, SignedEntry};
+
+/// An ID that is nobody's.
+fn made_up(kind: u8, n: u32) -> Hash {
+    let mut b = [kind; 32];
+    b[1..5].copy_from_slice(&n.to_be_bytes());
+    Hash(b)
+}
+
+fn next(
+    by: &Person,
+    c: Hash,
+    prev: Option<&HeadsStatement>,
+    logs: Vec<LogHeads>,
+) -> HeadsStatement {
+    let seq = prev.map_or(1, |p| p.seq + 1);
+    HeadsStatement::sign(&by.key, c, by.id, seq, prev.map(HeadsStatement::id), logs)
+}
+
+/// `logs` logs that don't exist, then `many` statements that each name
+/// another head for the membership log that nobody has.
+fn junk_statements(by: &Person, c: Hash, real: Hash, logs: u32, many: u32) -> Vec<HeadsStatement> {
+    let list = |head: Hash| {
+        let one = |n| LogHeads {
+            log: made_up(0, n),
+            heads: Vec::new(),
+        };
+        let mut all: Vec<LogHeads> = (0..logs).map(one).collect();
+        all.push(LogHeads {
+            log: c,
+            heads: vec![head],
+        });
+        all
+    };
+    let mut out = vec![next(by, c, None, list(real))];
+    for n in 0..many {
+        let s = next(by, c, out.last(), list(made_up(1, n)));
+        out.push(s);
+    }
+    out
+}
+
+fn listed(s: &CommunityStore) -> usize {
+    s.statements().map(|s| s.logs.len()).sum()
+}
+
+/// An admin's app lists logs that don't exist, and heads that never come.
+/// Every message then made every device look all of it up again.
+#[test]
+fn an_admins_statements_cost_little() {
+    let (mut w, _owner, alice, _bob, carol, ch) = community();
+    let c = w.community;
+    for s in junk_statements(&alice, c, ch, 20_000, 200) {
+        w.store.add_statement(s);
+    }
+    let on = w.store.heads(&c);
+    let start = Instant::now();
+    let mut last = Vec::new();
+    for n in 0..40 {
+        last = vec![w.say(&carol, ch, &format!("m{n}"), &last, &on)];
+    }
+    let took = start.elapsed();
+    println!("40 messages: {took:?}, {} logs listed", listed(&w.store));
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(listed(&w.store) < 100_000, "{}", listed(&w.store));
+}
+
+/// The same with lists that are just short enough to be taken: what is kept
+/// of them is limited by how long they are together, and one chain of an
+/// admin's pushes nothing out of another's.
+#[test]
+fn many_short_statements_stay_within_bounds() {
+    let (mut w, owner, alice, _bob, carol, ch) = community();
+    let c = w.community;
+    let servers = vec![owner.id];
+    let on = w.mem(&owner, Body::ServerList(ServerList { servers }), &[ch]);
+    let msg = w.say(&carol, ch, "hi", &[], &[on]);
+    // The server's own: one that waits for an entry nobody has yet.
+    let body = Body::Message(Message {
+        text: "later".into(),
+        ..Message::default()
+    });
+    let later = w.sign(&carol.key, carol.id, ch, &body, &[msg], &[on], None, None);
+    let row = |log, heads| LogHeads { log, heads };
+    let first = next(&owner, c, None, vec![row(c, vec![on]), row(ch, vec![msg])]);
+    let second = next(
+        &owner,
+        c,
+        Some(&first),
+        vec![row(c, vec![on]), row(ch, vec![later.id()])],
+    );
+    // And one that has dropped what the first listed: a fork.
+    let bad = next(&owner, c, Some(&second), vec![row(c, vec![on])]);
+    w.store.add_statement(first.clone());
+    w.store.add_statement(second.clone());
+    let start = Instant::now();
+    for s in junk_statements(&alice, c, on, 1_000, 3_000) {
+        w.store.add_statement(s);
+    }
+    println!("3,000 short ones: {:?}", start.elapsed());
+    assert!(listed(&w.store) < 2_000_000, "{}", listed(&w.store));
+    assert!(listed(&w.store) > 100_000, "honest ones have room");
+    let start = Instant::now();
+    let mut last = vec![msg];
+    for n in 0..40 {
+        last = vec![w.say(&carol, ch, &format!("m{n}"), &last, &[on])];
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // The server's checks are still there.
+    assert!(w.store.has_statement(&first.id()));
+    w.store.insert(later.bytes()).unwrap();
+    assert!(w.store.statement_forks().is_empty());
+    w.store.add_statement(bad.clone());
+    assert_eq!(w.store.statement_forks().len(), 1);
+    // Nothing more is taken of that chain.
+    let more = next(&owner, c, Some(&bad), vec![row(c, vec![on])]);
+    let before = w.store.statement_ids();
+    w.store.add_statement(more.clone());
+    assert!(!w.store.has_statement(&more.id()));
+    assert_eq!(w.store.statement_ids(), before);
+}
+
+/// Somebody who just joined has none of the community's logs, and hears of
+/// 3,000 threads at once. From an admin they take that once they have most
+/// of them.
+#[test]
+fn whoever_is_new_takes_the_servers_long_list() {
+    let (mut w, owner, alice, ..) = community();
+    let c = w.community;
+    let on = w.store.heads(&c);
+    let servers = vec![owner.id];
+    let on = w.mem(&owner, Body::ServerList(ServerList { servers }), &on);
+    let list = |many: u32| {
+        let one = |n| LogHeads {
+            log: made_up(0, n),
+            heads: vec![made_up(1, n)],
+        };
+        let mut all: Vec<LogHeads> = (0..many).map(one).collect();
+        all.push(LogHeads {
+            log: c,
+            heads: vec![on],
+        });
+        all
+    };
+    for (who, many, taken) in [
+        (&owner, 3_000, true),
+        (&owner, 20_000, false),
+        (&alice, 900, true),
+        (&alice, 3_000, false),
+    ] {
+        let mut store = w.store.clone();
+        let s = next(who, c, None, list(many));
+        store.add_statement(s.clone());
+        assert_eq!(store.has_statement(&s.id()), taken, "{many}");
+        // What was kept from before has the same limits.
+        let mut store = w.store.clone();
+        store.restore_statements(vec![pooch_wire::statement::StatementDelta::new(&s, None)]);
+        assert_eq!(store.has_statement(&s.id()), taken, "{many} from disk");
+    }
+}
+
+/// A line of changes to the membership log.
+fn line(n: u32) -> (World, Vec<SignedEntry>) {
+    let (mut w, owner) = World::new();
+    let log = w.community;
+    let mut on = w.genesis();
+    let mut all = vec![w.entries[0].clone()];
+    for i in 0..n {
+        let body = Body::ProfileSet(ProfileSet {
+            name: format!("Ana {i}"),
+            avatar: None,
+        });
+        let e = w.sign(&owner.key, owner.id, log, &body, &[on], &[], None, None);
+        on = e.id();
+        all.push(e);
+    }
+    (w, all)
+}
+
+/// Starting the app, or joining: who may do what is worked out once, not
+/// again for every entry.
+#[test]
+fn a_long_history_is_worked_out_once() {
+    let (_, all) = line(1000);
+    let start = Instant::now();
+    MembershipView::build(all.clone()).unwrap();
+    let once = start.elapsed();
+    let start = Instant::now();
+    let mut s = CommunityStore::new(all[0].bytes()).unwrap();
+    for e in &all[1..] {
+        s.insert(e.bytes()).unwrap();
+    }
+    assert_eq!(s.membership().state().profiles.len(), 1);
+    let took = start.elapsed();
+    println!("1,000 entries: once {once:?}, a start {took:?}");
+    assert!(took < 10 * once + Duration::from_secs(1), "{took:?}");
+}
+
+#[test]
+#[ignore = "measures how long it takes; run it in a release build"]
+fn how_long_a_start_takes() {
+    for n in [500, 1000, 3000] {
+        let (_, all) = line(n);
+        let start = Instant::now();
+        MembershipView::build(all.clone()).unwrap();
+        let once = start.elapsed();
+        let start = Instant::now();
+        let mut s = CommunityStore::new(all[0].bytes()).unwrap();
+        for e in &all[1..] {
+            s.insert(e.bytes()).unwrap();
+        }
+        s.membership();
+        println!(
+            "{n} entries in a line: once {once:?}, a start {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+/// Carl's tablet, added by a phone that was removed at that moment. It never
+/// counts for whoever knows both, and was his by what it cites itself. So
+/// the server has to work out an old state of the community to judge what
+/// it writes.
+fn tablet(history: u32) -> (World, Person, LogId, Hash) {
+    let (mut w, owner, _alice, _bob, carol, ch) = community();
+    let mut on = ch;
+    for i in 0..history {
+        let body = Body::ProfileSet(ProfileSet {
+            name: format!("Ana {i}"),
+            avatar: None,
+        });
+        on = w.mem(&owner, body, &[on]);
+    }
+    let (phone, tablet) = (carol.device(120), carol.device(121));
+    let on = w.add_device(&carol, &phone, &[on]);
+    let x = w.add_device(&phone, &tablet, &[on]);
+    w.remove_device(&carol, &phone, &[on]);
+    (w, tablet, ch, x)
+}
+
+/// 200 messages that need the same old state need it once.
+#[test]
+fn an_old_state_is_worked_out_once() {
+    let (mut w, tablet, ch, x) = tablet(300);
+    let ask = |w: &mut World, n: u32| {
+        let body = Body::Message(Message {
+            text: format!("m{n}"),
+            ..Message::default()
+        });
+        let e = w.sign(&tablet.key, tablet.id, ch, &body, &[], &[x], None, None);
+        let start = Instant::now();
+        assert_eq!(w.store.never_allowed(&e), None, "it was allowed then");
+        start.elapsed()
+    };
+    let first = ask(&mut w, 0);
+    let rest: Duration = (1..200).map(|n| ask(&mut w, n)).sum();
+    println!("the first {first:?}, 199 more {rest:?}");
+    assert!(rest < 20 * first + Duration::from_millis(100), "{rest:?}");
+}

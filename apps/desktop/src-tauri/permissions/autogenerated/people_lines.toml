@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-people-lines"
+description = "Enables the people_lines command without any pre-configured scope."
+commands.allow = ["people_lines"]
+
+[[permission]]
+identifier = "deny-people-lines"
+description = "Denies the people_lines command without any pre-configured scope."
+commands.deny = ["people_lines"]

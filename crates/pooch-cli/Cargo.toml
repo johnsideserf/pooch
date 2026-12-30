@@ -1,0 +1,31 @@
+[package]
+name = "pooch-cli"
+description = "The `pooch` command: host, join, chat, tasks, device add, agents over MCP, doctor"
+version.workspace = true
+edition.workspace = true
+# pooch-core (via pooch-group, openmls 0.10.0-rc.3) needs Rust 1.94.
+rust-version = "1.94"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pooch"
+path = "src/main.rs"
+
+[dependencies]
+pooch-core.workspace = true
+pooch-client.workspace = true
+pooch-doctor.workspace = true
+pooch-files.workspace = true
+pooch-mcp.workspace = true
+pooch-store.workspace = true
+pooch-invite.workspace = true
+pooch-auth.workspace = true
+pooch-wire.workspace = true
+clap.workspace = true
+qrcode.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-code-sheet"
+description = "Enables the code_sheet command without any pre-configured scope."
+commands.allow = ["code_sheet"]
+
+[[permission]]
+identifier = "deny-code-sheet"
+description = "Denies the code_sheet command without any pre-configured scope."
+commands.deny = ["code_sheet"]

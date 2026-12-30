@@ -1,0 +1,1938 @@
+//! The group engine: one per device per community. Sans-IO: it reads the
+//! store, and returns key-log bodies for the caller to sign and insert.
+//!
+//! Each [`Engine::step`]:
+//!
+//! 1. publishes this device's key package if the key log lacks it;
+//! 2. opens history grants addressed to this device;
+//! 3. for every group, **follows** the chain (see [`crate::chain`]):
+//!    applies ordered Commits it can check, joins from a Welcome that names
+//!    its key package, rolls back to a snapshot if a better-ranked Commit
+//!    appears for a slot it already passed (a lost fork), and marks
+//!    Commits that fail checks as invalid;
+//! 4. as a **sequencer**, orders the best valid Commit proposed at a
+//!    group's head slot, after waiting `index × delay` so a
+//!    higher-priority sequencer that is online goes first;
+//! 5. as a **committer**, proposes a Commit when the group's MLS leaves
+//!    differ from what the membership log says (or the epoch is a week
+//!    old), after waiting `index × delay`;
+//! 6. as a server (a [`HistoryPolicy`] is set), grants period keys to
+//!    leaves that joined: the period current when they were added, to
+//!    everyone, and older ones under the history setting. Under "from
+//!    join", never a key to something the person was shut out of when it
+//!    was sent (a channel restricted without them, then opened again);
+//! 7. deletes losing-branch secrets and snapshots older than 72 hours.
+//!
+//! Outside `step`, [`Engine::reposts_due`] lists this device's entries
+//! sealed on a losing branch, for the caller to seal again.
+//!
+//! Checks on a Commit, against the membership state at the Commit
+//! entry's `auth_heads` (so the answer never changes later): it parses as
+//! a `PublicMessage` Commit for the group and epoch; openmls accepts it
+//! (signatures, tree, confirmation tag); the MLS sender is the entry's own
+//! identity and device; it contains only Add and Remove proposals; every
+//! added leaf is wanted in the group and every removed leaf is not; the
+//! committer's new leaf keeps its credential and key.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use openmls::prelude::{
+    LeafNodeIndex, MlsGroup, ProcessedMessageContent, Proposal, Sender, StagedCommit,
+};
+use openmls_libcrux_crypto::CryptoProvider;
+use pooch_auth::{CommunityState, MembershipView, Readers};
+use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey};
+use pooch_log::{CommunityStore, LogStatus, Opened};
+use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
+use pooch_wire::envelope::{SealHeader, file_refs};
+use pooch_wire::file::FileRefs;
+use pooch_wire::{CommunityId, Entry, EntryId, IdentityId, LogId, SignedEntry};
+
+use crate::chain::{CommitRec, KeyLog, Slot};
+use crate::history::{HistoryPolicy, decode_keys, encode_keys, grant_aad, grant_info};
+use crate::ids::{GroupKind, group_of};
+use crate::period::{WEEK_MS, key_id, open_body, period_key, seal_body, sealed_of, week_of};
+use crate::provider::Prov;
+use crate::roster::{GroupSpec, Leaf, committers, desired, sequencers};
+use crate::storage::{MlsStorage, StoreMap};
+use crate::{GroupError, blob, mls};
+
+/// How long losing-branch secrets and rollback snapshots are kept
+/// (protocol-outline §7.4: 72 hours).
+pub const FORK_WINDOW_MS: u64 = 72 * 3_600_000;
+
+/// Default wait per priority step before a sequencer or committer acts.
+pub const DEFAULT_DELAY_MS: u64 = 5_000;
+
+/// Engine settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Wait per priority step (sequencers and committers).
+    pub delay_ms: u64,
+    /// Set on a server: grant history to joiners under this policy.
+    pub history: Option<HistoryPolicy>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            delay_ms: DEFAULT_DELAY_MS,
+            history: None,
+        }
+    }
+}
+
+/// Why a message can't be sealed now. Callers queue it and retry after
+/// the next [`Engine::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// The log is not a known channel, thread or DM.
+    UnknownLog,
+    /// This device is not (yet) a leaf of the log's group.
+    NotInGroup,
+    /// The group has ordered Commits this device hasn't applied.
+    NotCurrent,
+    /// The group's current epoch still has a leaf the membership log says
+    /// is gone (§7.4: don't encrypt to it; wait for the removal Commit).
+    PendingRemoval,
+    /// The log says this device may not read the group any more.
+    NotAllowed,
+    /// The community is at a level that this build doesn't
+    /// understand. What isn't sent waits for the update.
+    NeedsUpdate,
+}
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Blocked::UnknownLog => "not a channel, thread or DM",
+            Blocked::NotInGroup => "not in this channel's encryption group yet",
+            Blocked::NotCurrent => "catching up on this channel's key changes",
+            Blocked::PendingRemoval => "waiting for a removal to take effect",
+            Blocked::NotAllowed => "no longer allowed to read this channel",
+            Blocked::NeedsUpdate => "this community needs a newer version of Pooch",
+        })
+    }
+}
+
+/// One of this device's entries to seal again on the winning branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repost {
+    /// The channel or thread log.
+    pub log: LogId,
+    /// The body, as first sealed.
+    pub body: Body,
+    /// The message's first entry: the stable ID readers dedupe on.
+    pub origin: EntryId,
+}
+
+/// One of this device's key packages.
+#[derive(Clone, Debug)]
+pub(crate) struct MyKp {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) private: Vec<u8>,
+    pub(crate) kp_ref: Vec<u8>,
+}
+
+/// A storage snapshot taken before applying a chain Commit.
+#[derive(Clone, Debug)]
+pub(crate) struct Snap {
+    pub(crate) map: StoreMap,
+    pub(crate) taken_at: u64,
+    /// Our pending Commit at that point (openmls keeps it in `map`): after
+    /// a rollback we can still merge it if another copy of the same Commit
+    /// is the one the chain picks.
+    pub(crate) pending: Option<Pending>,
+    /// Already on disk (snapshots never change once taken).
+    pub(crate) saved: bool,
+}
+
+/// This device's state in one group.
+pub(crate) struct Local {
+    pub(crate) kind: GroupKind,
+    pub(crate) storage: MlsStorage,
+    pub(crate) group: MlsGroup,
+    /// Chain Commits this state has passed (index = starting epoch).
+    pub(crate) applied: Vec<EntryId>,
+    /// The first index with a state of ours before it (joined or created).
+    pub(crate) joined_at: usize,
+    /// `index → state before applied[index]`.
+    pub(crate) snapshots: BTreeMap<usize, Snap>,
+    /// Our proposed Commit at the current epoch, not yet ordered (kept
+    /// whole, so it can be published again if its entries were lost).
+    pub(crate) pending: Option<Pending>,
+}
+
+/// A Commit this device proposed and holds as openmls's pending Commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pending {
+    pub(crate) epoch: u64,
+    pub(crate) prev: Option<EntryId>,
+    pub(crate) commit: Vec<u8>,
+    pub(crate) welcome: Option<Vec<u8>>,
+}
+
+impl Pending {
+    fn bodies(&self, g: GroupRef) -> Vec<Body> {
+        blob::commit_bodies(
+            g,
+            self.epoch,
+            self.prev,
+            &self.commit,
+            self.welcome.as_deref(),
+        )
+    }
+}
+
+impl Local {
+    fn pending_is(&self, commit: Option<&Vec<u8>>) -> bool {
+        self.pending.as_ref().map(|p| &p.commit) == commit
+    }
+}
+
+/// A period secret (one per group epoch per branch).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecretRec {
+    pub(crate) group: GroupRef,
+    pub(crate) epoch: u64,
+    /// The chain Commit that began this epoch.
+    pub(crate) branch: EntryId,
+    pub(crate) secret: [u8; 32],
+    pub(crate) created_at: u64,
+    /// Set when the branch lost a fork; deleted 72 h later.
+    pub(crate) orphaned_at: Option<u64>,
+}
+
+/// Shows who the engine is and its groups' epochs, never key material.
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("community", &self.community)
+            .field("me", &self.me)
+            .field("device", &self.device)
+            .field("groups", &self.groups.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The group engine for one device in one community.
+pub struct Engine {
+    pub(crate) community: CommunityId,
+    pub(crate) me: IdentityId,
+    pub(crate) device: PublicKey,
+    pub(crate) cfg: Config,
+    pub(crate) crypto: CryptoProvider,
+    pub(crate) kp_store: MlsStorage,
+    pub(crate) kps: Vec<MyKp>,
+    pub(crate) groups: BTreeMap<GroupRef, Local>,
+    pub(crate) secrets: Vec<SecretRec>,
+    pub(crate) history: BTreeMap<[u8; 16], [u8; 32]>,
+    pub(crate) invalid: BTreeSet<EntryId>,
+    pub(crate) done_grants: BTreeSet<EntryId>,
+    // Session state, not persisted.
+    pub(crate) heads: BTreeMap<GroupRef, Vec<EntryId>>,
+    pub(crate) first_seen: BTreeMap<Slot, u64>,
+    pub(crate) need_since: BTreeMap<GroupRef, u64>,
+    pub(crate) ordered: BTreeSet<(EntryId, Option<IdentityId>)>,
+    pub(crate) kp_emitted: bool,
+    /// Leaves already granted (or with nothing to grant) this session,
+    /// per add: the Commit that added the leaf, so a re-add gets a new
+    /// grant (spike 7).
+    pub(crate) no_grant: BTreeSet<(GroupRef, PublicKey, Option<EntryId>)>,
+    pub(crate) refused: BTreeSet<EntryId>,
+    /// Commits that let us into a group, each with the later one that took
+    /// us out again.
+    left: BTreeMap<EntryId, EntryId>,
+    /// What every group should look like at the heads a Commit cites. Never
+    /// goes stale (see [`Engine::spec_at`]).
+    pub(crate) specs_at: BTreeMap<Vec<EntryId>, BTreeMap<GroupKind, GroupSpec>>,
+    pub(crate) dirty: bool,
+    /// How often the keys this device can open messages with have changed
+    /// (spike 11). Not persisted.
+    keys_changed: u64,
+    /// What is on disk, for incremental saves (see `persist`).
+    pub(crate) disk: crate::persist::DiskState,
+}
+
+/// Where local state stands against the chain walked so far.
+#[derive(Debug)]
+enum Pos {
+    Absent,
+    At,
+    Ahead(EntryId),
+    Behind,
+}
+
+/// Outcome of checking a Commit.
+enum Check {
+    Valid(Box<StagedCommit>),
+    Own,
+    Invalid,
+}
+
+/// Whether key-log entry `later` has `earlier` among its causal ancestors
+/// (walking `parents` through the store).
+fn descends(store: &CommunityStore, later: EntryId, earlier: EntryId) -> bool {
+    let mut seen: BTreeSet<EntryId> = BTreeSet::new();
+    let mut todo = vec![later];
+    while let Some(id) = todo.pop() {
+        if id == earlier {
+            return true;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(e) = store.get(&id) {
+            todo.extend(e.entry().parents.iter().copied());
+        }
+    }
+    false
+}
+
+fn crypto() -> Result<CryptoProvider, GroupError> {
+    CryptoProvider::new().map_err(|_| GroupError::Crypto)
+}
+
+impl Engine {
+    /// A new engine for `key` (this device) as `me` in `community`.
+    pub fn new(
+        community: CommunityId,
+        me: IdentityId,
+        key: &SigningKey,
+        cfg: Config,
+    ) -> Result<Engine, GroupError> {
+        Engine::new_empty(community, me, key.public(), cfg)
+    }
+
+    pub(crate) fn new_empty(
+        community: CommunityId,
+        me: IdentityId,
+        device: PublicKey,
+        cfg: Config,
+    ) -> Result<Engine, GroupError> {
+        Ok(Engine {
+            community,
+            me,
+            device,
+            cfg,
+            crypto: crypto()?,
+            kp_store: MlsStorage::new(),
+            kps: Vec::new(),
+            groups: BTreeMap::new(),
+            secrets: Vec::new(),
+            history: BTreeMap::new(),
+            invalid: BTreeSet::new(),
+            done_grants: BTreeSet::new(),
+            heads: BTreeMap::new(),
+            first_seen: BTreeMap::new(),
+            need_since: BTreeMap::new(),
+            ordered: BTreeSet::new(),
+            kp_emitted: false,
+            no_grant: BTreeSet::new(),
+            refused: BTreeSet::new(),
+            left: BTreeMap::new(),
+            specs_at: BTreeMap::new(),
+            dirty: true,
+            keys_changed: 0,
+            disk: crate::persist::DiskState::default(),
+        })
+    }
+
+    /// The community.
+    pub fn community(&self) -> CommunityId {
+        self.community
+    }
+
+    /// This engine's identity.
+    pub fn identity(&self) -> IdentityId {
+        self.me
+    }
+
+    /// Changes the settings (e.g. a server's history policy).
+    pub fn set_config(&mut self, cfg: Config) {
+        self.cfg = cfg;
+    }
+
+    /// True if state changed since the last [`Engine::take_dirty`]: the
+    /// caller should persist it.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// This device's key package body, making one if there is none yet.
+    pub fn key_package(&mut self, key: &SigningKey) -> Result<Body, GroupError> {
+        if self.kps.is_empty() {
+            let (bytes, private) =
+                mls::new_key_package(&self.crypto, &self.kp_store, key, &self.community, &self.me)?;
+            let kp_ref = mls::kp_ref(&self.crypto, &bytes)
+                .ok_or_else(|| GroupError::Mls("own key package".into()))?;
+            self.kps.push(MyKp {
+                bytes,
+                private,
+                kp_ref,
+            });
+            self.dirty = true;
+        }
+        self.kp_emitted = true;
+        let bytes = self.kps.last().map(|k| k.bytes.clone()).unwrap_or_default();
+        Ok(Body::KeyPackage(KeyPackageBody { key_package: bytes }))
+    }
+
+    /// The newest proposed Welcome in the key log for the key package
+    /// `key_package` (TLS bytes), if any: what a server hands a joiner at
+    /// once, before sync.
+    pub fn welcome_for(&self, store: &CommunityStore, key_package: &[u8]) -> Option<Vec<u8>> {
+        let r = mls::kp_ref(&self.crypto, key_package)?;
+        let log = KeyLog::read(store);
+        store
+            .key_entries()
+            .iter()
+            .rev()
+            .filter_map(|e| log.commits.get(&e.id()))
+            .filter_map(|c| c.welcome.as_ref())
+            .find(|w| mls::welcome_targets(w).contains(&r))
+            .cloned()
+    }
+
+    /// Checks that `welcome` (from the server at join) carries secrets for
+    /// one of this device's key packages.
+    pub fn welcome_is_for_me(&self, welcome: &[u8]) -> bool {
+        let targets = mls::welcome_targets(welcome);
+        self.kps.iter().any(|k| targets.contains(&k.kp_ref))
+    }
+
+    /// Runs one round. Returns key-log bodies to sign (with
+    /// [`key_entry`]) and insert, in order. Call again after inserting
+    /// them, and whenever new entries arrive or time passes.
+    pub fn step(&mut self, store: &CommunityStore, key: &SigningKey, now: u64) -> Vec<Body> {
+        let mut out = Vec::new();
+        // What it signs has to cite every head of the membership log.
+        if store.too_scattered() || store.log_status() != LogStatus::Ok {
+            return out;
+        }
+        let view = store.membership();
+        // Nothing to do until this device is valid in the log we hold.
+        if !view
+            .identities()
+            .device_valid_at(view.graph(), &self.me, &self.device, &view.heads())
+        {
+            return out;
+        }
+        let state = view.state();
+        let log = KeyLog::read(store);
+        let specs = desired(view, &state);
+        let seqs = sequencers(view, &state);
+
+        let published = log.kps.get(&self.device).is_some_and(|v| {
+            v.iter()
+                .any(|r| self.kps.iter().any(|k| k.bytes == r.bytes))
+        });
+        if !published
+            && !self.kp_emitted
+            && let Ok(b) = self.key_package(key)
+        {
+            out.push(b);
+        }
+        self.open_grants(&log);
+
+        let mut kinds: BTreeSet<GroupKind> = specs.keys().copied().collect();
+        kinds.extend(self.groups.values().map(|l| l.kind));
+        for kind in kinds {
+            let g = kind.group_ref(&self.community);
+            let spec = specs.get(&kind).cloned().unwrap_or_default();
+            self.follow(view, &log, &seqs, kind, g, now);
+            if let Some(b) = self.sequence(view, &log, &seqs, kind, g, now) {
+                out.push(b);
+            }
+            if let Some(b) = self.maybe_commit(view, &state, &log, &spec, kind, g, key, now) {
+                out.extend(b);
+            }
+            out.extend(self.grants(store, view, &state, &log, &spec, kind, g, now));
+        }
+        self.expire(now);
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // Following the chain
+    // ------------------------------------------------------------------
+
+    fn position(&self, g: &GroupRef, chain: &[EntryId]) -> Pos {
+        let Some(l) = self.groups.get(g) else {
+            return Pos::Absent;
+        };
+        if l.applied.len() > chain.len() {
+            if l.applied[..chain.len()] == *chain {
+                return Pos::Ahead(l.applied[chain.len()]);
+            }
+            return Pos::Behind;
+        }
+        if l.applied == chain {
+            Pos::At
+        } else {
+            Pos::Behind
+        }
+    }
+
+    fn follow(
+        &mut self,
+        view: &MembershipView,
+        log: &KeyLog,
+        seqs: &[IdentityId],
+        kind: GroupKind,
+        g: GroupRef,
+        now: u64,
+    ) {
+        let mut chain: Vec<EntryId> = Vec::new();
+        loop {
+            let e = chain.len();
+            let slot = (g, e as u64, chain.last().copied());
+            let ranked: Vec<EntryId> = log
+                .ranked(&slot, seqs)
+                .into_iter()
+                .map(|(_, c)| c)
+                .filter(|c| !self.invalid.contains(c))
+                .collect();
+            // We applied a Commit here and this store shows nothing at the
+            // slot (sync still rebuilding it): wait rather than roll back
+            // on missing data. If another Commit is ranked there and ours
+            // isn't, roll back to it below; the snapshot keeps our pending
+            // Commit, so ours can still merge if it turns up ranked higher.
+            if ranked.is_empty() {
+                break;
+            }
+            let mut picked = None;
+            for c in ranked {
+                if let Pos::Ahead(next) = self.position(&g, &chain) {
+                    if next == c {
+                        picked = Some(c);
+                        break;
+                    }
+                    self.rollback(&g, e, now);
+                }
+                // A group's first Commit can only be checked by its
+                // creator (who holds it as pending); a competing creator
+                // whose Commit lost drops its group.
+                if e == 0
+                    && let Some(l) = self.groups.get(&g)
+                    && l.applied.is_empty()
+                    && !l.pending_is(log.commits.get(&c).map(|r| &r.commit))
+                {
+                    self.drop_group(&g, now);
+                }
+                match self.position(&g, &chain) {
+                    Pos::At => match self.apply(view, log, &g, c, now) {
+                        Ok(true) => {
+                            picked = Some(c);
+                            break;
+                        }
+                        Ok(false) => {
+                            self.invalid.insert(c);
+                            self.dirty = true;
+                        }
+                        Err(_) => {
+                            self.heads.insert(g, chain);
+                            return;
+                        }
+                    },
+                    Pos::Absent => {
+                        self.try_join(view, log, kind, &g, &chain, c, now);
+                        picked = Some(c);
+                        break;
+                    }
+                    Pos::Behind | Pos::Ahead(_) => {
+                        picked = Some(c);
+                        break;
+                    }
+                }
+            }
+            match picked {
+                Some(c) => chain.push(c),
+                None => break,
+            }
+        }
+        // Still ahead means our next applied Commit isn't visible here
+        // yet; `sendable` refuses until the chain catches up.
+        self.heads.insert(g, chain);
+    }
+
+    /// Rolls a group back to the state before `applied[to]`, or drops it if
+    /// there is no snapshot for that point.
+    fn rollback(&mut self, g: &GroupRef, to: usize, now: u64) {
+        let Some(l) = self.groups.get_mut(g) else {
+            return;
+        };
+        let orphan: Vec<EntryId> = l.applied[to.min(l.applied.len())..].to_vec();
+        let snap = if to >= l.joined_at {
+            l.snapshots.get(&to).cloned()
+        } else {
+            None
+        };
+        let restored = snap.and_then(|s| {
+            let storage = MlsStorage::restored(s.map);
+            let gid = openmls::prelude::GroupId::from_slice(&g.0);
+            MlsGroup::load(&storage, &gid)
+                .ok()
+                .flatten()
+                .map(|group| (storage, group, s.pending))
+        });
+        match restored {
+            Some((storage, mut group, pending)) => {
+                if pending.is_none() {
+                    let _ = group.clear_pending_commit(&storage);
+                }
+                l.storage = storage;
+                l.group = group;
+                l.applied.truncate(to);
+                l.pending = pending;
+                l.snapshots.retain(|i, _| *i < to);
+            }
+            None => {
+                self.groups.remove(g);
+            }
+        }
+        self.orphan(g, &orphan, now);
+        self.dirty = true;
+    }
+
+    fn drop_group(&mut self, g: &GroupRef, now: u64) {
+        if let Some(l) = self.groups.remove(g) {
+            let orphan = l.applied.clone();
+            self.orphan(g, &orphan, now);
+            self.dirty = true;
+        }
+    }
+
+    fn orphan(&mut self, g: &GroupRef, branches: &[EntryId], now: u64) {
+        for s in &mut self.secrets {
+            if s.group == *g && branches.contains(&s.branch) && s.orphaned_at.is_none() {
+                s.orphaned_at = Some(now);
+            }
+        }
+    }
+
+    fn record_secret(&mut self, g: &GroupRef, branch: EntryId, now: u64) {
+        let Some(l) = self.groups.get(g) else { return };
+        if !l.group.is_active() {
+            return;
+        }
+        let epoch = l.group.epoch().as_u64();
+        let Ok(secret) = mls::period_secret(&l.group, &self.crypto, g) else {
+            return;
+        };
+        if let Some(s) = self
+            .secrets
+            .iter_mut()
+            .find(|s| s.group == *g && s.epoch == epoch && s.branch == branch)
+        {
+            s.orphaned_at = None;
+        } else {
+            self.keys_changed += 1;
+            self.secrets.push(SecretRec {
+                group: *g,
+                epoch,
+                branch,
+                secret,
+                created_at: now,
+                orphaned_at: None,
+            });
+        }
+    }
+
+    /// What `kind` should look like to someone who holds only `heads` of the
+    /// membership log and what they build on: what a Commit citing them is
+    /// judged by.
+    ///
+    /// Devices check a Commit at different times and remember the answer,
+    /// so it must not depend on what else they hold. Up to spike 9 it did
+    /// (a ban that arrived later could void an entry among `heads`), and
+    /// two devices could follow different chains for good. A Commit that
+    /// was right when it was made and isn't any more is put right by the
+    /// next one; until then nobody seals to an unwanted leaf.
+    fn spec_at(&mut self, view: &MembershipView, heads: &[EntryId], kind: GroupKind) -> GroupSpec {
+        if let Some(s) = self.specs_at.get(heads) {
+            return s.get(&kind).cloned().unwrap_or_default();
+        }
+        let Ok(then) = view.as_of(heads) else {
+            return GroupSpec::default();
+        };
+        let specs = desired(&then, &then.state());
+        let spec = specs.get(&kind).cloned().unwrap_or_default();
+        // A handful at a time are asked about.
+        if self.specs_at.len() >= 32 {
+            self.specs_at.clear();
+        }
+        self.specs_at.insert(heads.to_vec(), specs);
+        spec
+    }
+
+    /// Checks `c` against the local state at its slot. Never changes the
+    /// state: it is restored from a snapshot afterwards.
+    fn check(&mut self, view: &MembershipView, rec: &CommitRec, g: &GroupRef) -> Check {
+        let community = self.community;
+        let Some(kind) = self.groups.get(g).map(|l| l.kind) else {
+            return Check::Invalid;
+        };
+        let spec = self.spec_at(view, &rec.auth_heads, kind);
+        let Some(l) = self.groups.get_mut(g) else {
+            return Check::Invalid;
+        };
+        if l.pending_is(Some(&rec.commit)) {
+            return Check::Own;
+        }
+        let epoch = l.group.epoch().as_u64();
+        if rec.epoch != epoch || rec.group != *g {
+            return Check::Invalid;
+        }
+        let Ok(pm) = mls::parse_commit(&rec.commit, g, epoch) else {
+            return Check::Invalid;
+        };
+        let prov = Prov {
+            crypto: &self.crypto,
+            storage: &l.storage,
+        };
+        let Ok(processed) = l.group.process_message(&prov, pm) else {
+            return Check::Invalid;
+        };
+        let Sender::Member(idx) = processed.sender().clone() else {
+            return Check::Invalid;
+        };
+        let sender = l
+            .group
+            .member_at(idx)
+            .and_then(|m| mls::leaf_of(&community, &m.credential, &m.signature_key));
+        let want = Leaf {
+            identity: rec.author,
+            device: rec.device,
+        };
+        if sender != Some(want) {
+            return Check::Invalid;
+        }
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return Check::Invalid;
+        };
+        // Only Add and Remove proposals.
+        let all = staged.queued_proposals().count();
+        let adds = staged.add_proposals().count();
+        let removes = staged.remove_proposals().count();
+        if all != adds + removes
+            || staged
+                .queued_proposals()
+                .any(|p| !matches!(p.proposal(), Proposal::Add(_) | Proposal::Remove(_)))
+        {
+            return Check::Invalid;
+        }
+        // Membership at the Commit's auth_heads.
+        for a in staged.add_proposals() {
+            let ln = a.add_proposal().key_package().leaf_node();
+            match mls::leaf_of(&community, ln.credential(), ln.signature_key().as_slice()) {
+                Some(leaf) if spec.leaves.contains(&leaf) => {}
+                _ => return Check::Invalid,
+            }
+        }
+        for r in staged.remove_proposals() {
+            let idx: LeafNodeIndex = r.remove_proposal().removed();
+            let leaf = l
+                .group
+                .member_at(idx)
+                .and_then(|m| mls::leaf_of(&community, &m.credential, &m.signature_key));
+            if leaf.is_some_and(|lf| spec.leaves.contains(&lf)) {
+                return Check::Invalid;
+            }
+        }
+        if let Some(ln) = staged.update_path_leaf_node()
+            && mls::leaf_of(&community, ln.credential(), ln.signature_key().as_slice())
+                != Some(want)
+        {
+            return Check::Invalid;
+        }
+        Check::Valid(staged)
+    }
+
+    /// Applies chain Commit `c` at the current epoch. `Ok(false)` if it is
+    /// invalid (state unchanged).
+    fn apply(
+        &mut self,
+        view: &MembershipView,
+        log: &KeyLog,
+        g: &GroupRef,
+        c: EntryId,
+        now: u64,
+    ) -> Result<bool, GroupError> {
+        let Some(rec) = log.commits.get(&c) else {
+            return Ok(false);
+        };
+        let (map, e, pending) = {
+            let Some(l) = self.groups.get(g) else {
+                return Ok(false);
+            };
+            (l.storage.snapshot(), l.applied.len(), l.pending.clone())
+        };
+        let checked = self.check(view, rec, g);
+        let Some(l) = self.groups.get_mut(g) else {
+            return Ok(false);
+        };
+        let prov = Prov {
+            crypto: &self.crypto,
+            storage: &l.storage,
+        };
+        let merged = match checked {
+            Check::Invalid => false,
+            Check::Own => l.group.merge_pending_commit(&prov).is_ok(),
+            Check::Valid(staged) => {
+                let _ = l.group.clear_pending_commit(&l.storage);
+                l.group.merge_staged_commit(&prov, *staged).is_ok()
+            }
+        };
+        if !merged {
+            // Undo whatever processing touched.
+            let storage = MlsStorage::restored(map);
+            let gid = openmls::prelude::GroupId::from_slice(&g.0);
+            if let Ok(Some(group)) = MlsGroup::load(&storage, &gid) {
+                l.storage = storage;
+                l.group = group;
+            }
+            return Ok(false);
+        }
+        if e >= l.joined_at {
+            l.snapshots.insert(
+                e,
+                Snap {
+                    map,
+                    taken_at: now,
+                    pending,
+                    saved: false,
+                },
+            );
+        }
+        l.applied.push(c);
+        l.pending = None;
+        let active = l.group.is_active();
+        self.dirty = true;
+        if active {
+            self.record_secret(g, c, now);
+        } else {
+            // Removed: keep earlier secrets (history), drop the group, and
+            // don't join it again while this Commit stands.
+            if let Some(l) = self.groups.remove(g)
+                && let Some(joined) = l.joined_at.checked_sub(1).and_then(|i| l.applied.get(i))
+            {
+                self.left.insert(*joined, c);
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_join(
+        &mut self,
+        view: &MembershipView,
+        log: &KeyLog,
+        kind: GroupKind,
+        g: &GroupRef,
+        chain: &[EntryId],
+        c: EntryId,
+        now: u64,
+    ) {
+        if self.refused.contains(&c) {
+            return;
+        }
+        // Someone put out would otherwise join and leave again at every
+        // step, for good (spike 10).
+        if let Some(out) = self.left.get(&c)
+            && self.heads.get(g).is_some_and(|chain| chain.contains(out))
+        {
+            return;
+        }
+        let Some(rec) = log.commits.get(&c) else {
+            return;
+        };
+        let Some(welcome) = &rec.welcome else { return };
+        if !self.welcome_is_for_me(welcome) {
+            return;
+        }
+        let storage = MlsStorage::restored(self.kp_store.snapshot());
+        let prov = Prov {
+            crypto: &self.crypto,
+            storage: &storage,
+        };
+        let Ok(group) = mls::join(&prov, welcome) else {
+            self.refused.insert(c);
+            return;
+        };
+        // Every leaf must be one the log wants (at the Commit's heads).
+        let spec = self.spec_at(view, &rec.auth_heads, kind);
+        let ok = group.epoch().as_u64() == chain.len() as u64 + 1
+            && mls::members(&self.community, &group)
+                .iter()
+                .all(|(_, l)| l.is_some_and(|l| spec.leaves.contains(&l)));
+        if !ok {
+            self.refused.insert(c);
+            return;
+        }
+        let mut applied = chain.to_vec();
+        applied.push(c);
+        let joined_at = applied.len();
+        self.groups.insert(
+            *g,
+            Local {
+                kind,
+                storage,
+                group,
+                applied,
+                joined_at,
+                snapshots: BTreeMap::new(),
+                pending: None,
+            },
+        );
+        self.record_secret(g, c, now);
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Sequencing
+    // ------------------------------------------------------------------
+
+    fn sequence(
+        &mut self,
+        view: &MembershipView,
+        log: &KeyLog,
+        seqs: &[IdentityId],
+        kind: GroupKind,
+        g: GroupRef,
+        now: u64,
+    ) -> Option<Body> {
+        let i = seqs.iter().position(|s| *s == self.me)?;
+        let chain = self.heads.get(&g).cloned().unwrap_or_default();
+        let slot = (g, chain.len() as u64, chain.last().copied());
+        let cands: Vec<EntryId> = log
+            .candidates(&slot)
+            .iter()
+            .filter(|c| !self.invalid.contains(*c))
+            .copied()
+            .collect();
+        if cands.is_empty() {
+            self.first_seen.remove(&slot);
+            return None;
+        }
+        let first = *self.first_seen.entry(slot).or_insert(now);
+        if now < first.saturating_add(self.cfg.delay_ms.saturating_mul(i as u64)) {
+            return None;
+        }
+        let member = match self.position(&g, &chain) {
+            Pos::At => !chain.is_empty(),
+            Pos::Absent => false,
+            // Mid-rollback or catching up: order nothing until settled.
+            Pos::Ahead(_) | Pos::Behind => return None,
+        };
+        if member {
+            // One Commit per slot: the lowest valid one. Our own earlier
+            // order in the log counts too (it survives a restart).
+            if self.ordered.iter().any(|(c, _)| cands.contains(c))
+                || log
+                    .orders
+                    .iter()
+                    .any(|o| o.author == self.me && log.candidates(&slot).contains(&o.commit))
+            {
+                return None;
+            }
+            for c in cands {
+                let rec = log.commits.get(&c)?;
+                match self.check(view, rec, &g) {
+                    Check::Invalid => {
+                        self.invalid.insert(c);
+                        self.dirty = true;
+                        // Undo anything processing touched.
+                        self.reload(&g);
+                    }
+                    _ => {
+                        self.reload(&g);
+                        self.ordered.insert((c, None));
+                        return Some(order(rec));
+                    }
+                }
+            }
+            None
+        } else {
+            // Can't check MLS validity: one per committer, after
+            // structural checks.
+            for c in cands {
+                let rec = log.commits.get(&c)?;
+                if self.ordered.contains(&(c, Some(rec.author)))
+                    || self
+                        .ordered
+                        .iter()
+                        .any(|(o, a)| *a == Some(rec.author) && log.candidates(&slot).contains(o))
+                {
+                    continue;
+                }
+                let spec = self.spec_at(view, &rec.auth_heads, kind);
+                let leaf = Leaf {
+                    identity: rec.author,
+                    device: rec.device,
+                };
+                if !spec.leaves.contains(&leaf)
+                    || mls::parse_commit(&rec.commit, &g, rec.epoch).is_err()
+                {
+                    continue;
+                }
+                self.ordered.insert((c, Some(rec.author)));
+                return Some(order(rec));
+            }
+            None
+        }
+    }
+
+    /// Reloads a group from its storage (after a check that may have
+    /// touched in-memory state).
+    fn reload(&mut self, g: &GroupRef) {
+        let Some(l) = self.groups.get_mut(g) else {
+            return;
+        };
+        let gid = openmls::prelude::GroupId::from_slice(&g.0);
+        if let Ok(Some(group)) = MlsGroup::load(&l.storage, &gid) {
+            l.group = group;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Committing
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_commit(
+        &mut self,
+        view: &MembershipView,
+        state: &CommunityState,
+        log: &KeyLog,
+        spec: &GroupSpec,
+        kind: GroupKind,
+        g: GroupRef,
+        key: &SigningKey,
+        now: u64,
+    ) -> Option<Vec<Body>> {
+        let me = Leaf {
+            identity: self.me,
+            device: self.device,
+        };
+        if !spec.leaves.contains(&me) {
+            self.need_since.remove(&g);
+            return None;
+        }
+        let chain = self.heads.get(&g).cloned().unwrap_or_default();
+        let creating = match self.position(&g, &chain) {
+            Pos::At => self.groups.get(&g).is_some_and(|l| l.applied.is_empty()),
+            Pos::Absent if chain.is_empty() => true,
+            _ => return None,
+        };
+        let slot = (g, chain.len() as u64, chain.last().copied());
+        if let Some(l) = self.groups.get_mut(&g)
+            && let Some(p) = &l.pending
+        {
+            if (p.epoch, p.prev) == (slot.1, slot.2) {
+                // Our Commit waits to be ordered. If its entry is gone
+                // (the store was lost before it synced out), publish it
+                // again: the same Commit, so whichever copy is ordered
+                // merges.
+                let published = log.candidates(&slot).iter().any(|c| {
+                    log.commits
+                        .get(c)
+                        .is_some_and(|r| r.author == self.me && r.commit == p.commit)
+                });
+                return (!published).then(|| p.bodies(g));
+            }
+            // Made for a slot the chain has left: it can't be ordered now.
+            let _ = l.group.clear_pending_commit(&l.storage);
+            l.pending = None;
+            self.dirty = true;
+        }
+        // Current leaves.
+        let current: Vec<(LeafNodeIndex, Option<Leaf>)> = match self.groups.get(&g) {
+            Some(l) => mls::members(&self.community, &l.group),
+            None => vec![(LeafNodeIndex::new(0), Some(me))],
+        };
+        let have: BTreeSet<Leaf> = current.iter().filter_map(|(_, l)| *l).collect();
+        let mut adds = Vec::new();
+        for leaf in spec.leaves.iter().filter(|l| !have.contains(l)) {
+            let Some(kp) = log.latest_kp(&leaf.device) else {
+                continue;
+            };
+            if kp.identity != leaf.identity {
+                continue;
+            }
+            let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes) else {
+                continue;
+            };
+            let ln = parsed.leaf_node();
+            if mls::leaf_of(
+                &self.community,
+                ln.credential(),
+                ln.signature_key().as_slice(),
+            ) == Some(*leaf)
+            {
+                adds.push(parsed);
+            }
+        }
+        let removes: Vec<LeafNodeIndex> = current
+            .iter()
+            .filter(|(_, l)| !l.is_some_and(|l| spec.leaves.contains(&l)))
+            .map(|(i, _)| *i)
+            .collect();
+        let stale = !creating
+            && self
+                .secrets
+                .iter()
+                .filter(|s| s.group == g && Some(s.branch) == chain.last().copied())
+                .all(|s| now.saturating_sub(s.created_at) >= WEEK_MS);
+        if adds.is_empty() && removes.is_empty() && !stale {
+            self.need_since.remove(&g);
+            return None;
+        }
+        if creating && adds.is_empty() {
+            return None;
+        }
+        // Someone else's Commit for this slot may still be ordered.
+        let others = log.candidates(&slot).iter().any(|c| {
+            !self.invalid.contains(c) && log.commits.get(c).is_some_and(|r| r.author != self.me)
+        });
+        if others {
+            return None;
+        }
+        let order = committers(view, state, spec);
+        let j = order.iter().position(|id| *id == self.me)?;
+        let since = *self.need_since.entry(g).or_insert(now);
+        if now < since.saturating_add(self.cfg.delay_ms.saturating_mul(j as u64)) {
+            return None;
+        }
+        if creating && !self.groups.contains_key(&g) {
+            let storage = MlsStorage::new();
+            let prov = Prov {
+                crypto: &self.crypto,
+                storage: &storage,
+            };
+            let group = mls::create_group(&prov, key, &self.community, &self.me, &g).ok()?;
+            self.groups.insert(
+                g,
+                Local {
+                    kind,
+                    storage,
+                    group,
+                    applied: Vec::new(),
+                    joined_at: 1,
+                    snapshots: BTreeMap::new(),
+                    pending: None,
+                },
+            );
+        }
+        let l = self.groups.get_mut(&g)?;
+        let prov = Prov {
+            crypto: &self.crypto,
+            storage: &l.storage,
+        };
+        let (commit, welcome) = mls::commit(&mut l.group, &prov, key, adds, removes).ok()?;
+        let p = Pending {
+            epoch: slot.1,
+            prev: slot.2,
+            commit,
+            welcome,
+        };
+        let bodies = p.bodies(g);
+        l.pending = Some(p);
+        self.dirty = true;
+        Some(bodies)
+    }
+
+    // ------------------------------------------------------------------
+    // History grants
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn grants(
+        &mut self,
+        store: &CommunityStore,
+        view: &MembershipView,
+        state: &CommunityState,
+        log: &KeyLog,
+        spec: &GroupSpec,
+        kind: GroupKind,
+        g: GroupRef,
+        now: u64,
+    ) -> Vec<Body> {
+        let Some(policy) = self.cfg.history else {
+            return Vec::new();
+        };
+        if matches!(kind, GroupKind::Dm(_)) {
+            return Vec::new();
+        }
+        let chain = self.heads.get(&g).cloned().unwrap_or_default();
+        if !matches!(self.position(&g, &chain), Pos::At) || chain.is_empty() {
+            return Vec::new();
+        }
+        let Some(l) = self.groups.get(&g) else {
+            return Vec::new();
+        };
+        let leaves: Vec<Leaf> = mls::members(&self.community, &l.group)
+            .into_iter()
+            .filter_map(|(_, l)| l)
+            .filter(|l| l.device != self.device)
+            .collect();
+        let mut out = Vec::new();
+        for leaf in leaves {
+            let added = self.added_by(log, &g, &leaf).map(|r| r.id);
+            if self.no_grant.contains(&(g, leaf.device, added)) {
+                continue;
+            }
+            // Granted already by a server, after the Commit on this chain
+            // that added the leaf? (A grant made on a losing branch of a
+            // split brain doesn't count: it holds that branch's keys.)
+            if log.grants.iter().any(|gr| {
+                gr.group == g
+                    && gr.device == leaf.device
+                    && state.servers.contains(&gr.author)
+                    && added.is_none_or(|c| descends(store, gr.id, c))
+            }) {
+                continue;
+            }
+            let Some(kp) = log.latest_kp(&leaf.device) else {
+                continue;
+            };
+            // Every joiner gets the period that was current when it was
+            // added; older periods only under the history setting.
+            let mut keys = self.current_period_keys(log, kind, &g, &leaf, now);
+            if spec.history.contains(&leaf.identity) {
+                for k in self.history_keys(store, view, state, kind, &leaf, policy, now) {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+            if policy == HistoryPolicy::FromJoin {
+                let hidden = self.shut_out_keys(store, view, state, kind, &leaf.identity);
+                keys.retain(|k| !hidden.contains(k));
+            }
+            if keys.is_empty() {
+                self.no_grant.insert((g, leaf.device, added));
+                continue;
+            }
+            let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes) else {
+                continue;
+            };
+            let info = grant_info(&self.community, &g, &leaf.device);
+            let Ok((kem_output, ciphertext)) = mls::hpke_seal(
+                &self.crypto,
+                &parsed,
+                &info,
+                &grant_aad(&kp.entry),
+                &encode_keys(&keys),
+            ) else {
+                continue;
+            };
+            self.no_grant.insert((g, leaf.device, added));
+            out.push(Body::HistoryGrant(HistoryGrant {
+                group: g,
+                device: leaf.device,
+                key_package: kp.entry,
+                kem_output,
+                ciphertext,
+            }));
+        }
+        out
+    }
+
+    /// The **current-period** grant (decided 21 Dec 2026): the
+    /// channel's key for this week in the epoch just before the Commit
+    /// that added `leaf`. Adds don't hold senders back, so a member who
+    /// hasn't synced that Commit yet still seals to the epoch before it;
+    /// with this key the new leaf reads those messages too. It also opens
+    /// whatever was sent in that epoch earlier this week: that is the
+    /// whole of what "current period" gives a joiner without history.
+    fn current_period_keys(
+        &self,
+        log: &KeyLog,
+        kind: GroupKind,
+        g: &GroupRef,
+        leaf: &Leaf,
+        now: u64,
+    ) -> Vec<[u8; 32]> {
+        let GroupKind::Channel(channel) = kind else {
+            return Vec::new();
+        };
+        let Some(rec) = self.added_by(log, g, leaf) else {
+            return Vec::new();
+        };
+        let Some(branch) = rec.prev else {
+            // Added when the group was made: there was no epoch before.
+            return Vec::new();
+        };
+        self.secrets
+            .iter()
+            .filter(|s| s.group == *g && s.epoch == rec.epoch && s.branch == branch)
+            .map(|s| period_key(&s.secret, &channel, week_of(now)))
+            .collect()
+    }
+
+    /// The Commit on this device's chain for `g` whose Welcome added
+    /// `leaf` (names one of its key packages).
+    fn added_by<'a>(&self, log: &'a KeyLog, g: &GroupRef, leaf: &Leaf) -> Option<&'a CommitRec> {
+        let refs: Vec<Vec<u8>> = log
+            .kps
+            .get(&leaf.device)
+            .map(|v| {
+                v.iter()
+                    .filter_map(|r| mls::kp_ref(&self.crypto, &r.bytes))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let chain = self.heads.get(g)?;
+        // The latest such Commit: a leaf removed (a channel restricted)
+        // and added again (opened again, spike 7) reuses its last-resort
+        // key package, and the grant it needs is for the latest add.
+        chain
+            .iter()
+            .rev()
+            .filter_map(|c| log.commits.get(c))
+            .find(|rec| {
+                rec.welcome
+                    .as_ref()
+                    .is_some_and(|w| mls::welcome_targets(w).iter().any(|t| refs.contains(t)))
+            })
+    }
+
+    /// The period keys of existing entries in the group's logs that
+    /// `leaf` may have under `policy`.
+    #[allow(clippy::too_many_arguments)]
+    fn history_keys(
+        &self,
+        store: &CommunityStore,
+        view: &MembershipView,
+        state: &CommunityState,
+        kind: GroupKind,
+        leaf: &Leaf,
+        policy: HistoryPolicy,
+        now: u64,
+    ) -> Vec<[u8; 32]> {
+        let joined = joined_node(view, &leaf.identity);
+        let cutoff = match policy {
+            HistoryPolicy::LastDays(n) => {
+                Some(week_of(now.saturating_sub(u64::from(n) * 86_400_000)))
+            }
+            _ => None,
+        };
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        for l in store.content_logs() {
+            let log = l.id(store.community());
+            if group_of(store, state, &log) != Some(kind) {
+                continue;
+            }
+            for id in store.display_order(&log).unwrap_or_default() {
+                let Some(e) = store.get(&id) else { continue };
+                if !store.status(&id).is_some_and(|s| s.is_accepted()) {
+                    continue;
+                }
+                let f = e.entry();
+                let allowed = match policy {
+                    HistoryPolicy::Everything => true,
+                    HistoryPolicy::FromJoin => match joined {
+                        None => true,
+                        Some(n) => view.closure(&f.auth_heads).contains(n),
+                    },
+                    HistoryPolicy::LastDays(_) => cutoff.is_some_and(|c| week_of(f.ts) >= c),
+                };
+                if !allowed {
+                    continue;
+                }
+                if let Some(k) = self.key_for(store, e)
+                    && !keys.contains(&k)
+                {
+                    keys.push(k);
+                }
+            }
+        }
+        keys
+    }
+
+    /// Under "from join", the period keys that would open something
+    /// `identity` was shut out of when it was sent: an entry in this
+    /// channel written while the channel was restricted without them,
+    /// though they were a member. (A channel restricted, then opened
+    /// again: they come back like someone joining it now, keeping only
+    /// what they already had.) The same goes for what was written while
+    /// they were removed from the community, if they came back (spike 10).
+    /// A key opens its whole period, so one such entry withholds the key,
+    /// the current-period key included.
+    fn shut_out_keys(
+        &self,
+        store: &CommunityStore,
+        view: &MembershipView,
+        state: &CommunityState,
+        kind: GroupKind,
+        identity: &IdentityId,
+    ) -> Vec<[u8; 32]> {
+        let GroupKind::Channel(channel) = kind else {
+            return Vec::new();
+        };
+        let mut at: BTreeMap<Vec<EntryId>, bool> = BTreeMap::new();
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        let adds = adds_of(view, identity);
+        for l in store.content_logs() {
+            let log = l.id(store.community());
+            if group_of(store, state, &log) != Some(kind) {
+                continue;
+            }
+            for id in store.display_order(&log).unwrap_or_default() {
+                let Some(e) = store.get(&id) else { continue };
+                let heads = &e.entry().auth_heads;
+                let out = *at.entry(heads.clone()).or_insert_with(|| {
+                    let then = view.state_at(heads);
+                    if !then.is_member(identity) {
+                        // Not in yet (a newcomer), or put out?
+                        let past = view.closure(heads);
+                        return adds.iter().any(|a| past.contains(*a));
+                    }
+                    matches!(
+                        then.readers(&channel),
+                        Some(Readers::Restricted(list)) if !list.contains(identity)
+                    )
+                });
+                if out
+                    && let Some(k) = self.key_for(store, e)
+                    && !keys.contains(&k)
+                {
+                    keys.push(k);
+                }
+            }
+        }
+        keys
+    }
+
+    fn open_grants(&mut self, log: &KeyLog) {
+        let mine: Vec<_> = log
+            .grants
+            .iter()
+            .filter(|g| g.device == self.device && !self.done_grants.contains(&g.id))
+            .cloned()
+            .collect();
+        for gr in mine {
+            self.done_grants.insert(gr.id);
+            self.dirty = true;
+            let Some(kp) = log
+                .kps
+                .get(&self.device)
+                .and_then(|v| v.iter().find(|r| r.entry == gr.key_package))
+            else {
+                continue;
+            };
+            let Some(my) = self.kps.iter().find(|k| k.bytes == kp.bytes) else {
+                continue;
+            };
+            let info = grant_info(&self.community, &gr.group, &self.device);
+            let Ok(plain) = mls::hpke_open(
+                &self.crypto,
+                &my.private,
+                &info,
+                &grant_aad(&gr.key_package),
+                &gr.kem_output,
+                &gr.ciphertext,
+            ) else {
+                continue;
+            };
+            if let Ok(keys) = decode_keys(&plain) {
+                self.keys_changed += 1;
+                for k in keys {
+                    self.history.insert(key_id(&k), k);
+                }
+            }
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        let before = self.secrets.len();
+        self.secrets.retain(|s| {
+            s.orphaned_at
+                .is_none_or(|t| now < t.saturating_add(FORK_WINDOW_MS))
+        });
+        let mut changed = before != self.secrets.len();
+        self.keys_changed += u64::from(changed);
+        for l in self.groups.values_mut() {
+            let n = l.snapshots.len();
+            l.snapshots
+                .retain(|_, s| now < s.taken_at.saturating_add(FORK_WINDOW_MS));
+            changed |= n != l.snapshots.len();
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sealing and opening
+    // ------------------------------------------------------------------
+
+    /// Whether this device may seal a message to `log` now (§7.4: never to
+    /// an epoch that still holds a removed leaf).
+    pub fn sendable(
+        &self,
+        store: &CommunityStore,
+        log: &LogId,
+    ) -> Result<(GroupRef, u64), Blocked> {
+        let view = store.membership();
+        let state = view.state();
+        let kind = group_of(store, &state, log).ok_or(Blocked::UnknownLog)?;
+        let g = kind.group_ref(&self.community);
+        let spec = desired(view, &state).remove(&kind).unwrap_or_default();
+        let me = Leaf {
+            identity: self.me,
+            device: self.device,
+        };
+        if !spec.leaves.contains(&me) {
+            return Err(Blocked::NotAllowed);
+        }
+        if store.log_status() != LogStatus::Ok {
+            return Err(Blocked::NeedsUpdate);
+        }
+        let l = self.groups.get(&g).ok_or(Blocked::NotInGroup)?;
+        let chain = self.heads.get(&g).ok_or(Blocked::NotCurrent)?;
+        if l.applied != *chain || l.applied.is_empty() || store.too_scattered() {
+            return Err(Blocked::NotCurrent);
+        }
+        let clean = mls::members(&self.community, &l.group)
+            .iter()
+            .all(|(_, lf)| lf.is_some_and(|lf| spec.leaves.contains(&lf)));
+        if !clean {
+            return Err(Blocked::PendingRemoval);
+        }
+        Ok((g, l.group.epoch().as_u64()))
+    }
+
+    /// A sealed content entry in `log`, or why not now.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_entry(
+        &self,
+        store: &CommunityStore,
+        key: &SigningKey,
+        author: IdentityId,
+        seq: u64,
+        log: LogId,
+        body: &Body,
+        ts: u64,
+    ) -> Result<SignedEntry, Blocked> {
+        self.seal(store, key, author, seq, log, body, None, ts)
+    }
+
+    /// A re-post (see [`Engine::reposts_due`]) sealed on the current
+    /// branch, or why not now.
+    pub fn seal_repost(
+        &self,
+        store: &CommunityStore,
+        key: &SigningKey,
+        seq: u64,
+        r: &Repost,
+        ts: u64,
+    ) -> Result<SignedEntry, Blocked> {
+        self.seal(store, key, self.me, seq, r.log, &r.body, Some(r.origin), ts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seal(
+        &self,
+        store: &CommunityStore,
+        key: &SigningKey,
+        author: IdentityId,
+        seq: u64,
+        log: LogId,
+        body: &Body,
+        origin: Option<EntryId>,
+        ts: u64,
+    ) -> Result<SignedEntry, Blocked> {
+        let (g, epoch) = self.sendable(store, &log)?;
+        let branch = self
+            .heads
+            .get(&g)
+            .and_then(|c| c.last())
+            .copied()
+            .ok_or(Blocked::NotCurrent)?;
+        let secret = self
+            .secrets
+            .iter()
+            .find(|s| s.group == g && s.epoch == epoch && s.branch == branch)
+            .ok_or(Blocked::NotCurrent)?;
+        let channel = store.channel_of(&log).ok_or(Blocked::UnknownLog)?;
+        let k = period_key(&secret.secret, &channel, week_of(ts));
+        let c = store.community();
+        let h = SealHeader {
+            community: c,
+            log,
+            kind: body.kind(),
+            author,
+            device: key.public(),
+            seq,
+            epoch,
+        };
+        // Spike 9: a deletion of a message with files names that message in
+        // the clear, so the server can delete the files.
+        let deletes = match body {
+            Body::Delete(d) => store
+                .get(&d.target)
+                .and_then(|t| match file_refs(t.entry()) {
+                    Some(FileRefs::Uses { first, .. }) => Some(first.unwrap_or(d.target)),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        let sealed = seal_body(&k, &h, body, origin, deletes).map_err(|_| Blocked::NotCurrent)?;
+        Ok(Entry {
+            community: c,
+            log,
+            kind: body.kind(),
+            author,
+            seq,
+            parents: store.cite(&log, &key.public(), target_of(body)),
+            auth_heads: store.heads(&c),
+            ts,
+            alg: AlgIds {
+                aead: AeadAlg::XChaCha20Poly1305,
+                ..AlgIds::default()
+            },
+            epoch: Some(epoch),
+            body: sealed,
+            ..Entry::default()
+        }
+        .sign(key))
+    }
+
+    /// The period key for a sealed entry, if this device has it.
+    pub fn key_for(&self, store: &CommunityStore, e: &SignedEntry) -> Option<[u8; 32]> {
+        self.key_source(store, e).map(|(k, _)| k)
+    }
+
+    /// The period key for a sealed entry and whether it is live (from a
+    /// grant or a secret on the current branch) rather than only from a
+    /// losing branch's secret.
+    fn key_source(&self, store: &CommunityStore, e: &SignedEntry) -> Option<([u8; 32], bool)> {
+        let (h, s) = sealed_of(e)?;
+        if let Some(k) = self.history.get(&s.key_id) {
+            return Some((*k, true));
+        }
+        let channel = store.channel_of(&h.log)?;
+        let week = week_of(e.entry().ts);
+        self.secrets
+            .iter()
+            .filter(|r| r.epoch == h.epoch)
+            .map(|r| {
+                (
+                    period_key(&r.secret, &channel, week),
+                    r.orphaned_at.is_none(),
+                )
+            })
+            .find(|(k, _)| key_id(k) == s.key_id)
+    }
+
+    /// Opens a sealed entry's body, if this device has the key.
+    pub fn open(&self, store: &CommunityStore, e: &SignedEntry) -> Option<Opened> {
+        let (h, s) = sealed_of(e)?;
+        let k = self.key_for(store, e)?;
+        open_body(&k, &h, &s)
+    }
+
+    /// This device's entries that were sealed on the losing side of a
+    /// split brain and not yet sealed again on the current branch, in
+    /// display order (decided 21 Dec 2026). The caller seals each
+    /// with [`Engine::seal_repost`] once the log is sendable; a re-post
+    /// carries the message's first entry as its `origin`, so readers show
+    /// it once (`pooch_log::views`). Only this device re-posts its own
+    /// entries, while it still holds the losing branch's secret (72 h).
+    pub fn reposts_due(&self, store: &CommunityStore) -> Vec<Repost> {
+        let lost: BTreeSet<GroupRef> = self
+            .secrets
+            .iter()
+            .filter(|s| s.orphaned_at.is_some())
+            .map(|s| s.group)
+            .collect();
+        if lost.is_empty() {
+            return Vec::new();
+        }
+        let state = store.membership().state();
+        let c = store.community();
+        let mut due: Vec<Repost> = Vec::new();
+        let mut covered: BTreeSet<EntryId> = BTreeSet::new();
+        for l in store.content_logs() {
+            let log = l.id(c);
+            if !group_of(store, &state, &log).is_some_and(|k| lost.contains(&k.group_ref(&c))) {
+                continue;
+            }
+            for id in store.display_order(&log).unwrap_or_default() {
+                let Some(e) = store.get(&id) else { continue };
+                let f = e.entry();
+                if f.author != self.me
+                    || f.device != self.device
+                    || !store.status(&id).is_some_and(|s| s.is_accepted())
+                {
+                    continue;
+                }
+                let Some((h, s)) = sealed_of(e) else { continue };
+                let Some((k, live)) = self.key_source(store, e) else {
+                    continue;
+                };
+                let Some(o) = open_body(&k, &h, &s) else {
+                    continue;
+                };
+                let origin = o.origin.unwrap_or(id);
+                if live {
+                    covered.insert(origin);
+                } else if !due.iter().any(|r| r.origin == origin) {
+                    due.push(Repost {
+                        log,
+                        body: o.body,
+                        origin,
+                    });
+                }
+            }
+        }
+        due.retain(|r| !covered.contains(&r.origin));
+        due
+    }
+
+    /// Adversarial test hook: a Commit from this device removing `remove`
+    /// from the group, whatever the membership log says, claiming
+    /// `epoch` (default: the current one). The local group is left as it
+    /// was. A real client never does this; the scenario tests use it to
+    /// show honest members refuse such a Commit.
+    #[doc(hidden)]
+    pub fn adversarial_commit(
+        &mut self,
+        kind: GroupKind,
+        key: &SigningKey,
+        remove: &[Leaf],
+        epoch: Option<u64>,
+        prev: Option<Option<EntryId>>,
+    ) -> Option<Body> {
+        let g = kind.group_ref(&self.community);
+        let chain = self.heads.get(&g).cloned().unwrap_or_default();
+        let l = self.groups.get_mut(&g)?;
+        let idx: Vec<LeafNodeIndex> = mls::members(&self.community, &l.group)
+            .into_iter()
+            .filter(|(_, lf)| lf.is_some_and(|lf| remove.contains(&lf)))
+            .map(|(i, _)| i)
+            .collect();
+        let prov = Prov {
+            crypto: &self.crypto,
+            storage: &l.storage,
+        };
+        let (commit, _) = mls::commit(&mut l.group, &prov, key, Vec::new(), idx).ok()?;
+        let _ = l.group.clear_pending_commit(&l.storage);
+        let current = l.group.epoch().as_u64();
+        Some(Body::MlsCommit(MlsCommit {
+            group: g,
+            epoch: epoch.unwrap_or(current),
+            prev: prev.unwrap_or(chain.last().copied()),
+            commit: Blob::Inline(commit),
+            welcome: None,
+        }))
+    }
+
+    /// A one-line account of a group's head slot, for failure messages
+    /// and `pooch doctor`.
+    pub fn describe(&self, store: &CommunityStore, kind: GroupKind) -> String {
+        let g = kind.group_ref(&self.community);
+        let log = KeyLog::read(store);
+        let chain = self.heads.get(&g).cloned().unwrap_or_default();
+        let slot = (g, chain.len() as u64, chain.last().copied());
+        let view = store.membership();
+        let seqs = sequencers(view, &view.state());
+        let ranked = log.ranked(&slot, &seqs);
+        let cands: Vec<String> = log
+            .candidates(&slot)
+            .iter()
+            .map(|c| {
+                let by = log
+                    .commits
+                    .get(c)
+                    .map(|r| r.author.to_hex()[..6].to_string())
+                    .unwrap_or_default();
+                format!(
+                    "{}by{}{}{}",
+                    &c.to_hex()[..6],
+                    by,
+                    if self.invalid.contains(c) {
+                        ":invalid"
+                    } else {
+                        ""
+                    },
+                    ranked
+                        .iter()
+                        .find(|(_, x)| x == c)
+                        .map(|(p, _)| format!(":ordered@{p}"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        let pending = self
+            .groups
+            .get(&g)
+            .and_then(|l| l.pending.as_ref())
+            .map(|p| (p.epoch, p.prev.map(|x| x.to_hex()[..6].to_string())));
+        let applied = self.groups.get(&g).map(|l| l.applied.len());
+        let mine: Vec<String> = log
+            .commits
+            .values()
+            .filter(|r| r.author == self.me && r.group == g)
+            .map(|r| format!("{}@{}", &r.id.to_hex()[..6], r.epoch))
+            .collect();
+        let head = chain.last().map(|x| x.to_hex()[..6].to_string());
+        format!(
+            "me={} pos={:?} head={head:?} applied={applied:?} pending={pending:?} mine={mine:?} slot_cands={cands:?}",
+            &self.me.to_hex()[..6],
+            self.position(&g, &chain)
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Inspection (tests, doctor)
+    // ------------------------------------------------------------------
+
+    /// The group's epoch here, if this device is in it.
+    pub fn epoch(&self, kind: GroupKind) -> Option<u64> {
+        let g = kind.group_ref(&self.community);
+        self.groups.get(&g).map(|l| l.group.epoch().as_u64())
+    }
+
+    /// The group's chain as last followed.
+    pub fn chain(&self, kind: GroupKind) -> Vec<EntryId> {
+        let g = kind.group_ref(&self.community);
+        self.heads.get(&g).cloned().unwrap_or_default()
+    }
+
+    /// The group's current MLS leaves here.
+    pub fn leaves(&self, kind: GroupKind) -> Vec<Leaf> {
+        let g = kind.group_ref(&self.community);
+        self.groups
+            .get(&g)
+            .map(|l| {
+                mls::members(&self.community, &l.group)
+                    .into_iter()
+                    .filter_map(|(_, l)| l)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Number of period secrets held (live and orphaned).
+    pub fn secret_count(&self) -> (usize, usize) {
+        let orphaned = self
+            .secrets
+            .iter()
+            .filter(|s| s.orphaned_at.is_some())
+            .count();
+        (self.secrets.len() - orphaned, orphaned)
+    }
+
+    /// Changes whenever this device can open other messages than before
+    /// (spike 11). Compare for equality only.
+    pub fn keys_changed(&self) -> u64 {
+        self.keys_changed
+    }
+
+    /// Number of history keys received.
+    pub fn history_key_count(&self) -> usize {
+        self.history.len()
+    }
+}
+
+fn order(rec: &CommitRec) -> Body {
+    Body::MlsOrder(MlsOrder {
+        group: rec.group,
+        epoch: rec.epoch,
+        commit: rec.id,
+    })
+}
+
+/// The membership-log node where `identity` was last (effectively) added;
+/// `None` for the owner. Last, not first: someone who was removed and came
+/// back (spike 10) joined when they came back.
+fn joined_node(view: &MembershipView, identity: &IdentityId) -> Option<usize> {
+    adds_of(view, identity).last().copied()
+}
+
+/// Every effective add of `identity`, in topological order. Empty for the
+/// owner.
+fn adds_of(view: &MembershipView, identity: &IdentityId) -> Vec<usize> {
+    if *identity == view.owner() {
+        return Vec::new();
+    }
+    let g = view.graph();
+    let mut order = g.topo_order_by(|i| g.id(i));
+    order.retain(|&n| {
+        let e = &view.entries()[n];
+        view.is_effective(&e.id())
+            && matches!(
+                Body::decode(e.entry().kind, &e.entry().body),
+                Ok(Body::MemberAdd(ref b)) if b.identity == *identity
+            )
+    });
+    order
+}
+
+/// The entry in the same log that `body` is about, if any: it counts only
+/// with that one in its past.
+fn target_of(body: &Body) -> Option<&EntryId> {
+    match body {
+        Body::Edit(b) => Some(&b.target),
+        Body::Delete(b) => Some(&b.target),
+        Body::React(b) => Some(&b.target),
+        Body::ThreadOpen(b) => Some(&b.root),
+        Body::ApprovalResponse(b) => Some(&b.request),
+        Body::Message(b) => b.reply_to.as_ref(),
+        _ => None,
+    }
+}
+
+/// A key-log entry by `key` on top of the store's key-log heads, citing
+/// the current membership heads.
+pub fn key_entry(
+    store: &CommunityStore,
+    key: &SigningKey,
+    author: IdentityId,
+    seq: u64,
+    body: &Body,
+    ts: u64,
+) -> SignedEntry {
+    let c = store.community();
+    key_entry_raw(
+        c,
+        key,
+        author,
+        seq,
+        store.cite(&store.key_log(), &key.public(), None),
+        store.heads(&c),
+        body,
+        ts,
+    )
+}
+
+/// A key-log entry with explicit parents and `auth_heads` (a joiner's key
+/// package cites only its own identity genesis).
+#[allow(clippy::too_many_arguments)]
+pub fn key_entry_raw(
+    community: CommunityId,
+    key: &SigningKey,
+    author: IdentityId,
+    seq: u64,
+    parents: Vec<EntryId>,
+    auth_heads: Vec<EntryId>,
+    body: &Body,
+    ts: u64,
+) -> SignedEntry {
+    Entry {
+        community,
+        log: pooch_wire::envelope::key_log_id(&community),
+        kind: body.kind(),
+        author,
+        seq,
+        parents,
+        auth_heads,
+        ts,
+        body: body.encode(),
+        ..Entry::default()
+    }
+    .sign(key)
+}

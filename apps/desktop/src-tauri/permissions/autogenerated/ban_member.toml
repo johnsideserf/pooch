@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ban-member"
+description = "Enables the ban_member command without any pre-configured scope."
+commands.allow = ["ban_member"]
+
+[[permission]]
+identifier = "deny-ban-member"
+description = "Denies the ban_member command without any pre-configured scope."
+commands.deny = ["ban_member"]

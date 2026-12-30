@@ -1,0 +1,16 @@
+# For gitleaks, which people run on public code. Everything here is made up:
+# member names in tests, a label in the docs, and names of crates.
+title = "Pooch"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Made-up member names, a key derivation label, crate names in Cargo.lock"
+regexTarget = "match"
+regexes = [
+  '''key_name: ["'](owner|member|agent)-[0-9a-f]{6}''',
+  '''^key v1", period_secret''',
+  '''^libcrux-secrets 0\.0\.\d+"''',
+  '''^winapi-i686-pc-windows-gnu"''',
+]

@@ -1,0 +1,12 @@
+/target
+
+# Desktop app (apps/desktop)
+/apps/desktop/node_modules
+/apps/desktop/dist
+/apps/desktop/dist-mock
+/apps/desktop/test-results
+/apps/desktop/playwright-report
+/apps/desktop/src-tauri/gen
+
+# Screenshots that the Playwright tests write, to look at.
+/docs/ui/screens

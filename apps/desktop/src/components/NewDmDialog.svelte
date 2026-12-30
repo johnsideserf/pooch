@@ -1,0 +1,107 @@
+<script lang="ts">
+  // Start a direct message with one or more people.
+  import { app } from '../lib/state.svelte';
+  import Avatar from './Avatar.svelte';
+  import Modal from './Modal.svelte';
+  import NameMarks from './NameMarks.svelte';
+  import PickedWarning from './PickedWarning.svelte';
+
+  let { cid }: { cid: string } = $props();
+
+  const c = $derived(app.communities[cid]);
+  let filter = $state('');
+  let chosen: string[] = $state([]);
+  let busy = $state(false);
+
+  const people = $derived(
+    (c?.members ?? [])
+      .filter((m) => m.role !== 'removed' && !m.is_you)
+      .filter((m) => {
+        const q = filter.trim().toLowerCase();
+        return !q || app.who(cid, m.person).name.toLowerCase().includes(q) || m.handle.includes(q);
+      }),
+  );
+
+  async function start(e: SubmitEvent) {
+    e.preventDefault();
+    if (!chosen.length || busy) return;
+    busy = true;
+    if (await app.openDm(cid, chosen)) app.modal = null;
+    busy = false;
+  }
+</script>
+
+<Modal title="Message someone" onclose={() => app.show(null)}>
+  <form onsubmit={start}>
+    <label class="field">
+      <span>Find people</span>
+      <input class="input" bind:value={filter} placeholder="Type a name" data-autofocus />
+    </label>
+    <ul class="people" aria-label="People">
+      {#each people as m (m.person.id)}
+        {const w = $derived(app.who(cid, m.person))}
+        {const id = $derived(w.agent && w.id !== w.name ? w.id : w.tag)}
+        <li>
+          <label>
+            <input
+              type="checkbox"
+              checked={chosen.includes(m.person.id)}
+              onchange={(e) =>
+                (chosen = e.currentTarget.checked ? [...chosen, m.person.id] : chosen.filter((x) => x !== m.person.id))}
+            />
+            <Avatar {cid} person={m.person} size={24} />
+            <span>{w.name}</span>
+            <NameMarks {w} />
+            {#if id}<span class="tag">{id}</span>{/if}
+          </label>
+        </li>
+      {:else}
+        <li class="hint">Nobody to message yet. Invite some friends first.</li>
+      {/each}
+    </ul>
+    <PickedWarning {cid} picked={chosen} />
+    <div class="row">
+      <button type="submit" class="btn primary" disabled={!chosen.length || busy}>
+        {chosen.length > 1 ? 'Start group message' : 'Start message'}
+      </button>
+    </div>
+  </form>
+</Modal>
+
+<style>
+  .people {
+    list-style: none;
+    margin: 0 0 16px;
+    padding: 0;
+    max-height: 280px;
+    overflow: auto;
+  }
+
+  label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 4px;
+    border-radius: 6px;
+  }
+
+  label:hover {
+    background: var(--bg-hover);
+  }
+
+  input[type='checkbox'] {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--accent);
+  }
+
+  .tag {
+    font-size: 12px;
+    color: var(--text-faint);
+  }
+
+  .row {
+    display: flex;
+    justify-content: flex-end;
+  }
+</style>

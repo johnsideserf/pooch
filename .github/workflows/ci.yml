@@ -1,0 +1,206 @@
+name: CI
+
+# Linux, Windows and macOS, for every pull request and on main. Changes to
+# documents alone need no run. By hand it can run on one system, or only one
+# of the two jobs:
+#   gh workflow run ci.yml --ref <branch> -f systems=windows -f jobs=desktop
+#
+# Pull requests from forks run here with a read-only token and no secrets.
+# Never change this to `pull_request_target`: it would run a stranger's code
+# with this repository's rights.
+on:
+  # No path filter here: a required check that never starts would hold up a
+  # pull request for good. The `changes` job looks instead.
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "README.md", "CONTRIBUTING.md", "SECURITY.md"]
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: Which systems to run on
+        type: choice
+        options: [windows, macos, windows+macos, ubuntu, all]
+        default: all
+      jobs:
+        description: Which jobs to run (check is everything but the desktop app)
+        type: choice
+        options: [both, check, desktop]
+        default: both
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run for the old one. On main a run
+# that has begun may finish, because it fills the cache for everybody.
+concurrency:
+  group: ci-${{ github.ref }}-${{ inputs.systems }}-${{ inputs.jobs }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Every run starts clean, so incremental data only takes up disk.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # A pull request is checked out merged into main, so the first parent
+      # is main.
+      - name: Is there more than documents?
+        id: look
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=true
+          if [ "$EVENT" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            if ! grep -qvE '^(docs/.*|README\.md|CONTRIBUTING\.md|SECURITY\.md)$' <<<"$changed"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+
+  check:
+    name: check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && inputs.jobs != 'desktop'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((inputs.systems || 'all') == 'all' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || inputs.systems == 'windows+macos' && '["windows-latest", "macos-latest"]' || format('["{0}-latest"]', inputs.systems)) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 29 Dec 2026
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      # Compiled dependencies. Only main saves them; pull requests read main's.
+      # (GitHub keeps a pull request's own cache away from main anyway, but it
+      # would push main's out of the 10 GB there are.)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # The desktop app needs WebKitGTK on Linux and its built frontend;
+      # the `desktop` job below covers it.
+      - name: Clippy
+        run: cargo clippy --workspace --exclude pooch-desktop --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --exclude pooch-desktop --locked --no-fail-fast
+
+  desktop:
+    name: desktop (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && inputs.jobs != 'check'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((inputs.systems || 'all') == 'all' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || inputs.systems == 'windows+macos' && '["windows-latest", "macos-latest"]' || format('["{0}-latest"]', inputs.systems)) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 29 Dec 2026
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3, see above
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          package_json_file: apps/desktop/package.json
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Svelte check
+        run: pnpm --dir apps/desktop check
+
+      - name: Unit and component tests
+        run: pnpm --dir apps/desktop test
+
+      # The Rust side embeds the built frontend (dist/).
+      - name: Build frontend
+        run: pnpm --dir apps/desktop build
+
+      - name: Playwright
+        if: runner.os == 'Linux'
+        run: |
+          pnpm --dir apps/desktop exec playwright install --with-deps chromium
+          pnpm --dir apps/desktop exec playwright test
+
+      - name: Build
+        run: cargo build -p pooch-desktop --locked
+
+      - name: Clippy
+        run: cargo clippy -p pooch-desktop --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test -p pooch-desktop --locked --no-fail-fast
+
+      - name: Self-test (no window)
+        run: target/debug/pooch-desktop --self-test
+
+  # The one check to require in the rules for main: it is there for every
+  # pull request, also when the jobs above had nothing to do.
+  passed:
+    name: CI passed
+    needs: [changes, check, desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Nothing failed or was cancelled
+        env:
+          LOOKED: ${{ needs.changes.result }}
+          CHECK: ${{ needs.check.result }}
+          DESKTOP: ${{ needs.desktop.result }}
+        run: |
+          [ "$LOOKED" = success ]
+          for r in "$CHECK" "$DESKTOP"; do
+            [ "$r" = success ] || [ "$r" = skipped ]
+          done

@@ -1,0 +1,346 @@
+/* Pooch's look: our own palette (warm, not copied from anyone), system
+   fonts only (nothing downloaded), dark by default with a light theme.
+   Colours are CSS variables; components use only these. */
+
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-rail: #121316;
+  --bg-sidebar: #1a1b1f;
+  --bg-main: #222327;
+  --bg-elev: #2b2c32;
+  --bg-input: #2e2f35;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --bg-popover: #18191c;
+  --bg-overlay: rgba(6, 6, 8, 0.66);
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #ebe8e4;
+  --text-muted: #aaa6a0;
+  /* At least 4.5:1 on everything it's used on (tests/contrast.test.ts). */
+  --text-faint: #9e9a94;
+  --heading: #f6f3ef;
+  --accent: #b65a1d;
+  --accent-hover: #a14d15;
+  --accent-text: #f0a56d;
+  --on-accent: #ffffff;
+  --mention-bg: rgba(240, 165, 109, 0.1);
+  --mention-bar: #f0a56d;
+  --pill-bg: rgba(240, 165, 109, 0.18);
+  /* Behind the words a search found. */
+  --found-bg: rgba(240, 165, 109, 0.32);
+  --danger: #ef6a62;
+  --danger-bg: #b83a32;
+  --ok: #45b883;
+  --warn: #e0b23c;
+  --focus: #7db8ff;
+  --code-bg: #17181b;
+  --quote-bar: #55565d;
+  --spoiler: #3a3b42;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg-rail: #e2ded8;
+  --bg-sidebar: #eeebe6;
+  --bg-main: #fbfaf8;
+  --bg-elev: #ffffff;
+  --bg-input: #ebe8e3;
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-active: rgba(0, 0, 0, 0.085);
+  --bg-popover: #ffffff;
+  --bg-overlay: rgba(30, 26, 22, 0.45);
+  --border: rgba(0, 0, 0, 0.1);
+  --text: #23201d;
+  --text-muted: #57524c;
+  --text-faint: #68625b;
+  --heading: #14120f;
+  --accent: #a8521a;
+  --accent-hover: #8f4413;
+  --accent-text: #974512;
+  --on-accent: #ffffff;
+  --mention-bg: rgba(168, 82, 26, 0.09);
+  --mention-bar: #a8521a;
+  --pill-bg: rgba(168, 82, 26, 0.14);
+  --found-bg: rgba(214, 132, 60, 0.38);
+  --danger: #b4302a;
+  --danger-bg: #b4302a;
+  --ok: #1f7f55;
+  --warn: #7f5c0e;
+  --focus: #1d5fbf;
+  --code-bg: #efece7;
+  --quote-bar: #c9c3bb;
+  --spoiler: #cfc9c1;
+  --shadow: 0 8px 24px rgba(40, 30, 20, 0.18);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg-main);
+  color: var(--text);
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    'Noto Sans',
+    Ubuntu,
+    Cantarell,
+    sans-serif,
+    'Apple Color Emoji',
+    'Segoe UI Emoji',
+    'Noto Color Emoji';
+  font-size: 15px;
+  line-height: 1.4;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+kbd {
+  font-family: ui-monospace, 'Cascadia Code', 'DejaVu Sans Mono', Menlo, Consolas, monospace;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+/* Visible focus for keyboard users, everywhere. */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -40px;
+  z-index: 100;
+  background: var(--accent);
+  color: var(--on-accent);
+  padding: 6px 10px;
+  border-radius: 4px;
+}
+
+.skip-link:focus {
+  top: 8px;
+}
+
+/* Buttons. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 6px;
+  padding: 8px 16px;
+  min-height: 36px;
+  background: var(--bg-active);
+  color: var(--text);
+  font-weight: 600;
+  transition: background 0.12s;
+}
+
+.btn:hover {
+  background: var(--bg-hover);
+}
+
+.btn.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn.primary:hover {
+  background: var(--accent-hover);
+}
+
+.btn.danger {
+  background: var(--danger-bg);
+  color: #fff;
+}
+
+.btn.outline {
+  background: none;
+  border: 1px solid var(--text-muted);
+  padding: 7px 15px;
+}
+
+.btn.outline:hover {
+  background: var(--bg-hover);
+}
+
+.btn.link {
+  background: none;
+  color: var(--accent-text);
+  padding: 0;
+  min-height: 0;
+  font-weight: 500;
+}
+
+.btn.link:hover {
+  text-decoration: underline;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-muted);
+}
+
+.icon-btn:hover,
+.icon-btn[aria-pressed='true'],
+.icon-btn[aria-expanded='true'] {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* Form fields. */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.field > span,
+.label {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.input {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--bg-input);
+  padding: 10px 12px;
+}
+
+.input:focus {
+  border-color: var(--focus);
+}
+
+.hint {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.error-text {
+  color: var(--danger);
+  font-size: 14px;
+  margin: 0;
+}
+
+/* How far a file is. */
+progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--bg-active);
+  overflow: hidden;
+}
+
+progress::-webkit-progress-bar {
+  background: var(--bg-active);
+}
+
+progress::-webkit-progress-value {
+  background: var(--accent-text);
+  border-radius: 3px;
+}
+
+/* Avatar colours, derived from IDs (colors.ts). White text on each
+   meets 4.5:1. */
+.hue-0 { background: #a8521a; }
+.hue-1 { background: #2a7553; }
+.hue-2 { background: #3363a3; }
+.hue-3 { background: #8346a8; }
+.hue-4 { background: #a83d66; }
+.hue-5 { background: #5f6d17; }
+.hue-6 { background: #1d6f7a; }
+.hue-7 { background: #8c5e0f; }
+.hue-8 { background: #5055bd; }
+.hue-9 { background: #6e5343; }
+
+/* Scrollbars, quietly. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--bg-active);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* People who ask for less motion get none. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}
