@@ -1539,6 +1539,24 @@ impl Sim {
         Ok(())
     }
 
+    /// The server that [`Sim::fork_server`] split is one again, with the
+    /// first group's view: honest, but it has contradicted itself.
+    pub fn unfork_server(&mut self) -> Result<(), SimError> {
+        let s = self.idx("server")?;
+        self.trace.push(format!("{} unfork_server", self.tick));
+        let node = &mut self.nodes[s];
+        node.views.truncate(1);
+        node.view_of.clear();
+        node.censor.clear();
+        node.connected.clear();
+        node.last_dial.clear();
+        // Everybody connects anew.
+        let peer = node.peer;
+        self.net.crash(peer);
+        self.net.restart(peer);
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Running
     // ------------------------------------------------------------------

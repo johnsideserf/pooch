@@ -13,7 +13,9 @@
 //!    Commits that fail checks as invalid;
 //! 4. as a **sequencer**, orders the best valid Commit proposed at a
 //!    group's head slot, after waiting `index × delay` so a
-//!    higher-priority sequencer that is online goes first;
+//!    higher-priority sequencer that is online goes first; a server also
+//!    orders what it follows and no server before it has ordered, so that
+//!    it stays (see [`Engine::confirm`]);
 //! 5. as a **committer**, proposes a Commit when the group's MLS leaves
 //!    differ from what the membership log says (or the epoch is a week
 //!    old), after waiting `index × delay`;
@@ -23,8 +25,8 @@
 //!    join", never a key to something the person was shut out of when it
 //!    was sent (a channel restricted without them, then opened again);
 //! 7. deletes losing-branch secrets and snapshots older than 72 hours,
-//!    except for one snapshot per group while no server has stated the
-//!    Commit after it (see [`Engine::expire`]).
+//!    except for one snapshot per group while the first server hasn't
+//!    ordered the Commit after it (see [`Engine::expire`]).
 //!
 //! Outside `step`, [`Engine::reposts_due`] lists this device's entries
 //! sealed on a losing branch, for the caller to seal again.
@@ -64,6 +66,10 @@ use crate::{GroupError, blob, mls};
 /// How long losing-branch secrets and rollback snapshots are kept
 /// (protocol-outline §7.4: 72 hours).
 pub const FORK_WINDOW_MS: u64 = 72 * 3_600_000;
+
+/// How long the secrets of a lost branch are kept at most while there are
+/// messages of this device's that it couldn't seal again yet.
+const REPOST_WINDOW_MS: u64 = 28 * 24 * 3_600_000;
 
 /// Default wait per priority step before a sequencer or committer acts.
 pub const DEFAULT_DELAY_MS: u64 = 5_000;
@@ -286,6 +292,44 @@ enum Check {
     Invalid,
 }
 
+/// Whether a Commit on `group` only adds devices that `spec` wants and only
+/// removes devices that it doesn't.
+fn fits(
+    community: &CommunityId,
+    group: &MlsGroup,
+    staged: &StagedCommit,
+    spec: &GroupSpec,
+) -> bool {
+    // Only Add and Remove proposals.
+    let all = staged.queued_proposals().count();
+    let adds = staged.add_proposals().count();
+    let removes = staged.remove_proposals().count();
+    if all != adds + removes
+        || staged
+            .queued_proposals()
+            .any(|p| !matches!(p.proposal(), Proposal::Add(_) | Proposal::Remove(_)))
+    {
+        return false;
+    }
+    for a in staged.add_proposals() {
+        let ln = a.add_proposal().key_package().leaf_node();
+        match mls::leaf_of(community, ln.credential(), ln.signature_key().as_slice()) {
+            Some(leaf) if spec.leaves.contains(&leaf) => {}
+            _ => return false,
+        }
+    }
+    for r in staged.remove_proposals() {
+        let idx: LeafNodeIndex = r.remove_proposal().removed();
+        let leaf = group
+            .member_at(idx)
+            .and_then(|m| mls::leaf_of(community, &m.credential, &m.signature_key));
+        if leaf.is_some_and(|lf| spec.leaves.contains(&lf)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether key-log entry `later` has `earlier` among its causal ancestors
 /// (walking `parents` through the store).
 fn descends(store: &CommunityStore, later: EntryId, earlier: EntryId) -> bool {
@@ -305,24 +349,14 @@ fn descends(store: &CommunityStore, later: EntryId, earlier: EntryId) -> bool {
     false
 }
 
-/// The copy to go back to if the servers' Commits win: the last one from
-/// before the first Commit of `l`'s chain that none of `servers` has
-/// stated. `None` if they have stated them all.
-///
-/// A statement only counts if every head in it is here. Then so is every
-/// Commit that its server had, and whoever still follows their own has
-/// won.
-fn way_back(store: &CommunityStore, servers: &[IdentityId], l: &Local) -> Option<usize> {
-    let heads: Vec<&EntryId> = store
-        .statements()
-        .filter(|s| servers.contains(&s.signer))
-        .map(|s| s.heads_of(&store.key_log()))
-        .filter(|heads| heads.iter().all(|h| store.get(h).is_some()))
-        .flatten()
-        .collect();
-    let stated = |c: &EntryId| heads.iter().any(|h| store.is_ancestor(c, h));
+/// The copy to go back to if another Commit wins: the last one from before
+/// the first Commit of `l`'s chain that the first server hasn't ordered.
+/// `None` if it has ordered them all: it orders one per slot, and nobody's
+/// order counts for more.
+fn way_back(by_server: &BTreeMap<EntryId, usize>, l: &Local) -> Option<usize> {
     let from = *l.snapshots.keys().next()?;
-    let first = (from..l.applied.len()).find(|i| !stated(&l.applied[*i]))?;
+    let open = |i: &usize| by_server.get(&l.applied[*i]) != Some(&0);
+    let first = (from..l.applied.len()).find(open)?;
     l.snapshots.range(..=first).next_back().map(|(i, _)| *i)
 }
 
@@ -465,7 +499,12 @@ impl Engine {
                     .statements()
                     .filter(|s| servers.contains(&s.signer))
                     .flat_map(|s| s.heads_of(&store.key_log()));
-                heads.into_iter().any(|h| store.is_ancestor(&r.entry, h))
+                // What it orders comes after what it has. (After a fork in
+                // its statements nobody takes those any more.)
+                let orders = log.orders.iter();
+                let orders = orders.filter(|o| servers.contains(&o.author));
+                let mut later = heads.chain(orders.map(|o| &o.id));
+                later.any(|h| store.is_ancestor(&r.entry, h))
             });
             if there {
                 newest.out = now;
@@ -605,12 +644,27 @@ impl Engine {
         }
         self.open_grants(&log);
 
+        // The Commits that servers have ordered, each with the place on the
+        // list of the first of them.
+        let servers = seqs.iter().take_while(|s| state.servers.contains(s));
+        let servers: Vec<IdentityId> = servers.copied().collect();
+        let mut by_server: BTreeMap<EntryId, usize> = BTreeMap::new();
+        for o in &log.orders {
+            if let Some(p) = servers.iter().position(|s| *s == o.author) {
+                let best = by_server.entry(o.commit).or_insert(p);
+                *best = p.min(*best);
+            }
+        }
+        let my_place = servers.iter().position(|s| *s == self.me);
         let mut kinds: BTreeSet<GroupKind> = specs.keys().copied().collect();
         kinds.extend(self.groups.values().map(|l| l.kind));
         for kind in kinds {
             let g = kind.group_ref(&self.community);
             let spec = specs.get(&kind).cloned().unwrap_or_default();
             self.follow(view, &log, &seqs, kind, g, now);
+            if let Some(place) = my_place {
+                out.extend(self.confirm(view, &log, &by_server, place, kind, g));
+            }
             if let Some(b) = self.sequence(view, &log, &seqs, kind, g, now) {
                 out.push(b);
             }
@@ -619,7 +673,7 @@ impl Engine {
             }
             out.extend(self.grants(store, view, &state, &log, &spec, kind, g, now));
         }
-        self.expire(store, &state.servers, now);
+        self.expire(store, &state, &by_server, now);
         out
     }
 
@@ -637,8 +691,11 @@ impl Engine {
             }
             return Pos::Behind;
         }
-        if l.applied == chain {
+        if l.applied == chain && l.group.is_active() {
             Pos::At
+        } else if !l.group.is_active() && chain.starts_with(&l.applied) {
+            // Put out, and what is here is only the way back.
+            Pos::Absent
         } else {
             Pos::Behind
         }
@@ -772,6 +829,7 @@ impl Engine {
                 l.storage = storage;
                 l.group = group;
                 l.applied.truncate(from);
+                l.joined_at = l.joined_at.min(from);
                 l.pending = pending;
                 l.snapshots.retain(|i, _| *i < from);
             }
@@ -900,34 +958,9 @@ impl Engine {
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
             return Check::Invalid;
         };
-        // Only Add and Remove proposals.
-        let all = staged.queued_proposals().count();
-        let adds = staged.add_proposals().count();
-        let removes = staged.remove_proposals().count();
-        if all != adds + removes
-            || staged
-                .queued_proposals()
-                .any(|p| !matches!(p.proposal(), Proposal::Add(_) | Proposal::Remove(_)))
-        {
-            return Check::Invalid;
-        }
         // Membership at the Commit's auth_heads.
-        for a in staged.add_proposals() {
-            let ln = a.add_proposal().key_package().leaf_node();
-            match mls::leaf_of(&community, ln.credential(), ln.signature_key().as_slice()) {
-                Some(leaf) if spec.leaves.contains(&leaf) => {}
-                _ => return Check::Invalid,
-            }
-        }
-        for r in staged.remove_proposals() {
-            let idx: LeafNodeIndex = r.remove_proposal().removed();
-            let leaf = l
-                .group
-                .member_at(idx)
-                .and_then(|m| mls::leaf_of(&community, &m.credential, &m.signature_key));
-            if leaf.is_some_and(|lf| spec.leaves.contains(&lf)) {
-                return Check::Invalid;
-            }
+        if !fits(&community, &l.group, &staged, &spec) {
+            return Check::Invalid;
         }
         if let Some(ln) = staged.update_path_leaf_node()
             && mls::leaf_of(&community, ln.credential(), ln.signature_key().as_slice())
@@ -1001,11 +1034,11 @@ impl Engine {
         if active {
             self.record_secret(g, c, now);
         } else {
-            // Removed: keep earlier secrets (history), drop the group, and
-            // don't join it again while this Commit stands.
-            if let Some(l) = self.groups.remove(g)
-                && let Some(joined) = l.joined_at.checked_sub(1).and_then(|i| l.applied.get(i))
-            {
+            // Removed: keep earlier secrets (history), and don't join it
+            // again while this Commit stands. The copies stay for the usual
+            // time: this Commit may lose, and where it does, nobody adds a
+            // device that never left.
+            if let Some(joined) = l.joined_at.checked_sub(1).and_then(|i| l.applied.get(i)) {
                 self.left.insert(*joined, c);
             }
         }
@@ -1063,6 +1096,8 @@ impl Engine {
         let mut applied = chain.to_vec();
         applied.push(c);
         let joined_at = applied.len();
+        // Let in again: the way back is still the one from before.
+        let before = self.groups.remove(g);
         self.groups.insert(
             *g,
             Local {
@@ -1071,7 +1106,7 @@ impl Engine {
                 group,
                 applied,
                 joined_at,
-                snapshots: BTreeMap::new(),
+                snapshots: before.map(|l| l.snapshots).unwrap_or_default(),
                 pending: None,
             },
         );
@@ -1112,6 +1147,17 @@ impl Engine {
         let member = match self.position(&g, &chain) {
             Pos::At => !chain.is_empty(),
             Pos::Absent => false,
+            // Applied, but its order counts no longer (by an admin who
+            // isn't one any more): order it again, or everybody who follows
+            // it is stuck here.
+            Pos::Ahead(next)
+                if cands.contains(&next)
+                    && log.ranked(&slot, seqs).is_empty()
+                    && !self.ordered.iter().any(|(c, _)| cands.contains(c)) =>
+            {
+                self.ordered.insert((next, None));
+                return log.commits.get(&next).map(order);
+            }
             // Mid-rollback or catching up: order nothing until settled.
             Pos::Ahead(_) | Pos::Behind => return None,
         };
@@ -1156,14 +1202,7 @@ impl Engine {
                 {
                     continue;
                 }
-                let spec = self.spec_at(view, &rec.auth_heads, kind);
-                let leaf = Leaf {
-                    identity: rec.author,
-                    device: rec.device,
-                };
-                if !spec.leaves.contains(&leaf)
-                    || mls::parse_commit(&rec.commit, &g, rec.epoch).is_err()
-                {
+                if !self.looks_right(view, rec, kind) {
                     continue;
                 }
                 self.ordered.insert((c, Some(rec.author)));
@@ -1171,6 +1210,68 @@ impl Engine {
             }
             None
         }
+    }
+
+    /// A server's orders for the Commits it follows that neither it nor a
+    /// server before it on the list has ordered: an admin's app did, while
+    /// that server wasn't there. What a server took first stands from then
+    /// on. An admin's order alone doesn't last: somebody of a higher rank
+    /// may come with another, or the same admin with one that has a lower
+    /// ID, when nobody has a copy to go back to any more, and it counts for
+    /// nothing once they aren't an admin.
+    ///
+    /// Worked out from the log each time, so that a crash loses nothing. The
+    /// Commit went through the same checks as one that a server orders at
+    /// the head. There is one order per slot: two of one sequencer would
+    /// leave the choice to the IDs.
+    fn confirm(
+        &mut self,
+        view: &MembershipView,
+        log: &KeyLog,
+        by_server: &BTreeMap<EntryId, usize>,
+        place: usize,
+        kind: GroupKind,
+        g: GroupRef,
+    ) -> Vec<Body> {
+        let chain = self.heads.get(&g).cloned().unwrap_or_default();
+        let member = match self.position(&g, &chain) {
+            Pos::At => true,
+            // A DM: a server isn't in it, and follows by the orders only.
+            Pos::Absent => false,
+            Pos::Ahead(_) | Pos::Behind => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for c in &chain {
+            if by_server.get(c).is_some_and(|p| *p <= place) {
+                continue;
+            }
+            let Some(rec) = log.commits.get(c) else {
+                continue;
+            };
+            let slot = log.candidates(&(rec.group, rec.epoch, rec.prev));
+            let mut mine = log.orders.iter().filter(|o| o.author == self.me);
+            if mine.any(|o| slot.contains(&o.commit))
+                || self.ordered.iter().any(|(o, _)| slot.contains(o))
+                || !(member || self.looks_right(view, rec, kind))
+            {
+                continue;
+            }
+            self.ordered.insert((*c, (!member).then_some(rec.author)));
+            out.push(order(rec));
+        }
+        out
+    }
+
+    /// What a sequencer outside the group can check of a Commit.
+    fn looks_right(&mut self, view: &MembershipView, rec: &CommitRec, kind: GroupKind) -> bool {
+        let leaf = Leaf {
+            identity: rec.author,
+            device: rec.device,
+        };
+        self.spec_at(view, &rec.auth_heads, kind)
+            .leaves
+            .contains(&leaf)
+            && mls::parse_commit(&rec.commit, &rec.group, rec.epoch).is_ok()
     }
 
     /// Reloads a group from its storage (after a check that may have
@@ -1630,18 +1731,40 @@ impl Engine {
     /// Deletes what was only kept for a fork, after 72 hours.
     ///
     /// One copy per group may stay longer: the one from before the first
-    /// Commit on this device's chain that no server has stated. Without a
-    /// connection the apps of the owner and of admins order Commits of
-    /// their own, week after week. If the server has others for the same
-    /// slots, they win, and the way back is that copy. (Joining anew isn't:
-    /// the Welcome is for a key package that may be gone long since, and
-    /// nobody adds a device whose leaf is still there.)
-    fn expire(&mut self, store: &CommunityStore, servers: &[IdentityId], now: u64) {
+    /// Commit on this device's chain that the first server hasn't ordered.
+    /// Another may still win there. Without a connection the apps of the
+    /// owner and of admins order Commits of their own, week after week. If
+    /// the server has others for the same slots, they win, and the way back
+    /// is that copy. (Joining anew isn't: the Welcome is for a key package
+    /// that may be gone long since, and nobody adds a device whose leaf is
+    /// still there.)
+    ///
+    /// And the secrets of a lost branch stay while there is something of
+    /// this device's to seal again with them, though not for ever.
+    fn expire(
+        &mut self,
+        store: &CommunityStore,
+        state: &CommunityState,
+        by_server: &BTreeMap<EntryId, usize>,
+        now: u64,
+    ) {
+        let over = |s: &SecretRec, ms: u64| {
+            let since = s.orphaned_at;
+            since.is_some_and(|t| now >= t.saturating_add(ms))
+        };
         let before = self.secrets.len();
-        self.secrets.retain(|s| {
-            s.orphaned_at
-                .is_none_or(|t| now < t.saturating_add(FORK_WINDOW_MS))
-        });
+        if self.secrets.iter().any(|s| over(s, FORK_WINDOW_MS)) {
+            let due: BTreeSet<GroupRef> = self
+                .reposts_due(store)
+                .iter()
+                .filter_map(|r| group_of(store, state, &r.log))
+                .map(|k| k.group_ref(&self.community))
+                .collect();
+            self.secrets.retain(|s| {
+                let keep = due.contains(&s.group) && !over(s, REPOST_WINDOW_MS);
+                keep || !over(s, FORK_WINDOW_MS)
+            });
+        }
         let mut changed = before != self.secrets.len();
         self.keys_changed += u64::from(changed);
         let old = |s: &Snap| now >= s.taken_at.saturating_add(FORK_WINDOW_MS);
@@ -1649,13 +1772,17 @@ impl Engine {
             if !l.snapshots.values().any(old) {
                 continue;
             }
-            let stay = way_back(store, servers, l);
+            let stay = way_back(by_server, l);
             let n = l.snapshots.len();
             l.snapshots.retain(|i, s| !old(s) || Some(*i) == stay);
             changed |= n != l.snapshots.len();
         }
+        // Somebody who was put out needs no more than the way back.
+        self.groups
+            .retain(|_, l| l.group.is_active() || !l.snapshots.is_empty());
         if changed {
             self.dirty = true;
+            self.forgot_key = true;
         }
     }
 
@@ -1685,7 +1812,7 @@ impl Engine {
         if store.log_status() != LogStatus::Ok {
             return Err(Blocked::NeedsUpdate);
         }
-        let l = self.groups.get(&g).ok_or(Blocked::NotInGroup)?;
+        let l = self.member_of(&g).ok_or(Blocked::NotInGroup)?;
         let chain = self.heads.get(&g).ok_or(Blocked::NotCurrent)?;
         if l.applied != *chain || l.applied.is_empty() || store.too_scattered() {
             return Err(Blocked::NotCurrent);
@@ -1988,7 +2115,13 @@ impl Engine {
     /// The group's epoch here, if this device is in it.
     pub fn epoch(&self, kind: GroupKind) -> Option<u64> {
         let g = kind.group_ref(&self.community);
-        self.groups.get(&g).map(|l| l.group.epoch().as_u64())
+        self.member_of(&g).map(|l| l.group.epoch().as_u64())
+    }
+
+    /// The group's state here, if this device is in it (and not just kept
+    /// from before it was put out).
+    fn member_of(&self, g: &GroupRef) -> Option<&Local> {
+        self.groups.get(g).filter(|l| l.group.is_active())
     }
 
     /// The group's chain as last followed.
@@ -2000,8 +2133,7 @@ impl Engine {
     /// The group's current MLS leaves here.
     pub fn leaves(&self, kind: GroupKind) -> Vec<Leaf> {
         let g = kind.group_ref(&self.community);
-        self.groups
-            .get(&g)
+        self.member_of(&g)
             .map(|l| {
                 mls::members(&self.community, &l.group)
                     .into_iter()

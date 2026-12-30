@@ -6,11 +6,13 @@
 
 #![allow(clippy::unwrap_used)]
 
+use pooch_group::chain::KeyLog;
 use pooch_group::{FORK_WINDOW_MS, GroupKind};
 use pooch_sim::{SeedGuard, Sim, SimBuilder, SimError, T0};
 use pooch_sync::Limits;
 use pooch_transport_mem::SimRng;
-use pooch_wire::body::{Body, ChannelCreate, Role};
+use pooch_wire::EntryId;
+use pooch_wire::body::{Body, ChannelCreate, MlsOrder, Role};
 use pooch_wire::codec::Dec;
 
 const DAY: u64 = 24 * 3_600_000;
@@ -375,7 +377,7 @@ fn copies(sim: &Sim, who: &str, now: u64) -> Vec<(u64, Vec<u8>)> {
 
 /// While it is alone, an app keeps one copy that is older than the 72
 /// hours, never more, and it holds no private key of a key package. Once a
-/// server has stated what the app has, the 72 hours apply again. Whoever
+/// server has ordered what the app has, the 72 hours apply again. Whoever
 /// has a connection keeps none at all.
 #[test]
 fn only_one_old_copy_is_kept_and_only_while_alone() {
@@ -416,6 +418,525 @@ fn only_one_old_copy_is_kept_and_only_while_alone() {
         assert!(age < FORK_WINDOW_MS);
     }
     all_talk(&mut sim);
+}
+
+/// Bob's and the owner's app, with two members to ban and a DM of the two,
+/// `joined` days after they joined.
+fn two_who_order(seed: u64, joined: u64) -> Sim {
+    let mut sim = SimBuilder::new(seed)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .member("carl", Role::Member)
+        .member("dora", Role::Member)
+        .member("eve", Role::Member)
+        .build();
+    settle(&mut sim);
+    sim.open_dm("bob", &["owner"]).unwrap();
+    settle(&mut sim);
+    for _ in 0..joined / 10 {
+        sim.skip_clock(10 * DAY);
+        settle(&mut sim);
+    }
+    sim
+}
+
+/// The groups that the server's order counts in: how many of its Commits
+/// each has, and how many orders by the server for them.
+fn servers_orders(sim: &Sim) -> Vec<(GroupKind, usize, usize)> {
+    let store = sim.store("server").unwrap();
+    let log = KeyLog::read(store);
+    let me = sim.identity("server").unwrap();
+    let view = store.membership();
+    let kinds = pooch_group::roster::desired(view, &view.state()).into_keys();
+    let by_me = |c: &EntryId| {
+        let mine = log.orders.iter().filter(|o| o.author == me);
+        mine.filter(|o| o.commit == *c).count()
+    };
+    kinds
+        .map(|kind| {
+            let chain = sim.engine("server").unwrap().chain(kind);
+            (kind, chain.len(), chain.iter().map(by_me).sum())
+        })
+        .collect()
+}
+
+/// While the server is down, the owner's and Bob's app each ban somebody.
+/// Bob's is back first and the server goes on from his Commit; the owner's
+/// comes when nobody has a copy from before that any more. It has the higher
+/// rank, but what the server has gone on from stands.
+#[test]
+fn the_owner_comes_back_long_after_an_admin() {
+    for (seed, joined, alone) in [(9220, 30, 2), (9221, 200, 2), (9223, 200, 9)] {
+        let mut sim = two_who_order(seed, joined);
+        sim.crash("server", true).unwrap();
+        sim.partition(&[&["server"], &["alice"], &["carl"], &["owner"], &["bob"]])
+            .unwrap();
+        sim.run(20);
+        sim.ban("bob", "dora").unwrap();
+        sim.ban("owner", "eve").unwrap();
+        // (After more than a week there is a renewal of the DM as well.)
+        days(&mut sim, alone);
+        post(&mut sim, "bob", "from bob, alone");
+        post(&mut sim, "owner", "from the owner, alone");
+        sim.restart("server").unwrap();
+        sim.partition(&[&["server", "bob", "alice", "carl"], &["owner"]])
+            .unwrap();
+        days(&mut sim, 5);
+        sim.heal();
+        settle(&mut sim);
+        let texts = ["from bob, alone", "from the owner, alone"].map(String::from);
+        each_read_once(&sim, &texts);
+        // One order by the server for each Commit, not more, and no new
+        // ones for old Commits, whether it starts again or not.
+        let before = servers_orders(&sim);
+        assert!(before.len() >= 2);
+        for (kind, commits, orders) in &before {
+            assert_eq!(commits, orders, "{kind:?}");
+        }
+        sim.crash("server", true).unwrap();
+        sim.run(5);
+        sim.restart("server").unwrap();
+        settle(&mut sim);
+        sim.run(100);
+        assert_eq!(servers_orders(&sim), before);
+        all_talk(&mut sim);
+    }
+}
+
+/// The server goes down in the moment in which it has Bob's Commits.
+#[test]
+fn a_server_that_starts_again_still_orders_what_it_follows() {
+    let mut sim = two_who_order(9222, 200);
+    sim.crash("server", true).unwrap();
+    sim.partition(&[&["server", "alice", "carl"], &["owner"], &["bob"]])
+        .unwrap();
+    sim.run(20);
+    sim.ban("bob", "dora").unwrap();
+    sim.ban("owner", "eve").unwrap();
+    days(&mut sim, 2);
+    let bobs = *sim
+        .engine("bob")
+        .unwrap()
+        .chain(general(&sim))
+        .last()
+        .unwrap();
+    sim.partition(&[&["server", "alice", "carl", "bob"], &["owner"]])
+        .unwrap();
+    sim.restart("server").unwrap();
+    while !sim
+        .engine("server")
+        .unwrap()
+        .chain(general(&sim))
+        .contains(&bobs)
+    {
+        sim.step();
+    }
+    // What it signed in that moment is lost with it.
+    sim.crash("server", false).unwrap();
+    sim.run(5);
+    sim.restart("server").unwrap();
+    days(&mut sim, 5);
+    sim.heal();
+    settle(&mut sim);
+    assert!(
+        sim.engine("owner")
+            .unwrap()
+            .chain(general(&sim))
+            .contains(&bobs)
+    );
+    all_talk(&mut sim);
+}
+
+/// Two Commits by Bob reach the server at once. It orders both, not only
+/// the last: each is a slot that somebody could still take.
+#[test]
+fn a_server_orders_every_commit_it_follows() {
+    let mut sim = two_who_order(9232, 30);
+    let g = general(&sim);
+    sim.crash("server", true).unwrap();
+    sim.partition(&[&["server"], &["owner"], &["bob"]]).unwrap();
+    let before = sim.engine("bob").unwrap().chain(g).len();
+    for who in ["dora", "eve"] {
+        sim.ban("bob", who).unwrap();
+        sim.run(100);
+    }
+    assert_eq!(sim.engine("bob").unwrap().chain(g).len(), before + 2);
+    sim.heal();
+    sim.restart("server").unwrap();
+    settle(&mut sim);
+    let store = sim.store("server").unwrap();
+    let me = sim.identity("server").unwrap();
+    let orders = KeyLog::read(store).orders;
+    for c in sim.engine("server").unwrap().chain(g) {
+        assert!(orders.iter().any(|o| o.author == me && o.commit == c));
+    }
+}
+
+/// Bob shuts Carl out of the channel and lets him in again, without the
+/// server. Its Commits win: there Carl never left, so nobody adds him. His
+/// way back is the copy from before he was put out, twice in a row.
+#[test]
+fn somebody_put_out_on_a_branch_that_loses_is_in_again() {
+    let (mut sim, _) = old_community(9233);
+    let g = general(&sim);
+    for round in ["once", "again"] {
+        sim.partition(&[&["server", "owner", "alice"], &["bob", "carl"]])
+            .unwrap();
+        for who in [Some(&["owner", "bob", "alice"][..]), None] {
+            sim.restrict("bob", "general", who).unwrap();
+            sim.run(100);
+            let inside = sim.engine("carl").unwrap().epoch(g).is_some();
+            assert_eq!(inside, who.is_none());
+        }
+        days(&mut sim, 9);
+        sim.heal();
+        settle(&mut sim);
+        these_talk(&mut sim, &ALL, round);
+    }
+}
+
+/// Each of `who` writes, and each of them reads all of it once.
+fn these_talk(sim: &mut Sim, who: &[&str], about: &str) {
+    let texts: Vec<String> = who.iter().map(|w| format!("{w}, {about}")).collect();
+    for (w, text) in who.iter().zip(&texts) {
+        post(sim, w, text);
+    }
+    settle(sim);
+    let log = sim.channel("general").unwrap();
+    for w in who {
+        let there = sim.texts(w, &log).unwrap();
+        for text in &texts {
+            assert_eq!(
+                there.iter().filter(|t| *t == text).count(),
+                1,
+                "{w}: {text}"
+            );
+        }
+    }
+}
+
+/// Bob, an admin with a changed app, orders a Commit, and the server goes
+/// on from it. When nobody has a copy from before any more, he orders
+/// another for the same slot, with a lower ID.
+#[test]
+fn an_admin_cannot_replace_a_commit_the_server_followed() {
+    let (mut sim, _) = old_community(9224);
+    let g = general(&sim);
+    let saved = sim.saved_engine("bob").unwrap();
+    let (epoch, prev) = {
+        let chain = sim.engine("bob").unwrap().chain(g);
+        (chain.len() as u64, chain.last().copied())
+    };
+    // From the state before it, as often as he likes.
+    let ordered = |sim: &mut Sim, below: Option<EntryId>| loop {
+        let mut old = sim.load_engine(&saved).unwrap();
+        let key = sim.author("bob").unwrap().key();
+        let body = old.adversarial_commit(g, key, &[], Some(epoch), Some(prev));
+        let commit = sim.key_entry("bob", &body.unwrap()).unwrap();
+        if below.is_none_or(|b| commit < b) {
+            let order = Body::MlsOrder(MlsOrder {
+                group: g.group_ref(&sim.community()),
+                epoch,
+                commit,
+            });
+            sim.key_entry("bob", &order).unwrap();
+            return commit;
+        }
+    };
+    let first = ordered(&mut sim, None);
+    sim.run(100);
+    let servers = |sim: &Sim| sim.engine("server").unwrap().chain(g);
+    assert!(servers(&sim).contains(&first));
+    days(&mut sim, 4);
+    let second = ordered(&mut sim, Some(first));
+    sim.run(100);
+    assert!(sim.store("server").unwrap().get(&second).is_some());
+    assert!(servers(&sim).contains(&first));
+    // His own app is lost by what he did. The others put him out and go on.
+    sim.ban("owner", "bob").unwrap();
+    settle(&mut sim);
+    these_talk(&mut sim, &["server", "owner", "alice", "carl"], "after bob");
+}
+
+/// Bob's app takes Carl out while the server is down, and everything goes
+/// on from that Commit. Then Bob isn't an admin any more, or is banned.
+#[test]
+fn a_demoted_admins_commit_still_counts() {
+    for (seed, ban) in [(9225, false), (9226, true)] {
+        let (mut sim, _) = old_community(seed);
+        sim.crash("server", true).unwrap();
+        sim.partition(&[&["server"], &["owner"], &["alice"], &["bob"]])
+            .unwrap();
+        sim.ban("bob", "carl").unwrap();
+        sim.run(400);
+        let bobs = sim.engine("bob").unwrap().chain(general(&sim));
+        sim.partition(&[&["server", "bob"], &["owner"], &["alice"]])
+            .unwrap();
+        sim.restart("server").unwrap();
+        sim.run(400);
+        let servers = sim.engine("server").unwrap().chain(general(&sim));
+        assert!(servers.starts_with(&bobs));
+        sim.heal();
+        settle(&mut sim);
+        let mut left = vec!["server", "owner", "alice"];
+        if ban {
+            sim.ban("owner", "bob").unwrap();
+        } else {
+            sim.set_role("owner", "bob", Role::Member).unwrap();
+            left.push("bob");
+        }
+        settle(&mut sim);
+        these_talk(&mut sim, &left, "after that");
+        days(&mut sim, 9);
+        settle(&mut sim);
+        these_talk(&mut sim, &left, "a week later");
+    }
+}
+
+/// The same with no server there at all when Bob is demoted.
+#[test]
+fn a_demoted_admins_commit_counts_without_a_server_too() {
+    let (mut sim, _) = old_community(9227);
+    sim.crash("server", true).unwrap();
+    // (The owner isn't there either, or would order it as well.)
+    sim.partition(&[&["owner"], &["alice", "bob"]]).unwrap();
+    sim.ban("bob", "carl").unwrap();
+    sim.run(400);
+    sim.heal();
+    sim.run(100);
+    sim.set_role("owner", "bob", Role::Member).unwrap();
+    sim.run(400);
+    these_talk(&mut sim, &["owner", "alice", "bob"], "server down");
+    sim.restart("server").unwrap();
+    settle(&mut sim);
+    these_talk(&mut sim, &["server", "owner", "alice", "bob"], "server up");
+}
+
+/// The server is out of reach for an hour only, and the owner's app is the
+/// one that stays away.
+#[test]
+fn an_hour_without_the_server_is_enough() {
+    let mut sim = two_who_order(9228, 200);
+    sim.partition(&[&["server", "alice", "carl"], &["owner"], &["bob"]])
+        .unwrap();
+    sim.ban("bob", "dora").unwrap();
+    sim.ban("owner", "eve").unwrap();
+    sim.run(3600);
+    sim.partition(&[&["server", "alice", "carl", "bob"], &["owner"]])
+        .unwrap();
+    days(&mut sim, 5);
+    sim.heal();
+    settle(&mut sim);
+    all_talk(&mut sim);
+}
+
+/// Bob's Commit reaches the server first, so it stands. The owner's ban
+/// stands as well: it is in the membership log, and the next Commit
+/// carries it out.
+#[test]
+fn a_ban_by_the_owner_stands_when_an_admins_commit_was_first() {
+    let mut sim = two_who_order(9229, 30);
+    let g = general(&sim);
+    sim.partition(&[&["server", "alice", "carl"], &["owner"], &["bob"], &["eve"]])
+        .unwrap();
+    sim.ban("bob", "dora").unwrap();
+    sim.ban("owner", "eve").unwrap();
+    sim.run(100);
+    let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);
+    let bobs = *chain(&sim, "bob").last().unwrap();
+    let owners = *chain(&sim, "owner").last().unwrap();
+    assert_ne!(bobs, owners);
+    sim.partition(&[&["server", "alice", "carl", "bob"], &["owner"], &["eve"]])
+        .unwrap();
+    sim.run(100);
+    // Eve is still in: the server hasn't heard of the ban.
+    let has = |sim: &Sim, name: &str| {
+        let id = sim.identity(name).unwrap();
+        let leaves = sim.engine("server").unwrap().leaves(g);
+        leaves.iter().any(|l| l.identity == id)
+    };
+    assert!(has(&sim, "eve") && !has(&sim, "dora"));
+    let mut eve = sim.load_engine(&sim.saved_engine("eve").unwrap()).unwrap();
+    sim.heal();
+    settle(&mut sim);
+    let servers = chain(&sim, "server");
+    assert!(servers.contains(&bobs) && !servers.contains(&owners));
+    assert!(!has(&sim, "eve") && !has(&sim, "dora"));
+    all_talk(&mut sim);
+    // Eve gets all that was ever sent, and can't open it.
+    let store = sim.store("server").unwrap();
+    let key = sim.author("eve").unwrap().key();
+    for _ in 0..3 {
+        eve.step(store, key, T0 + sim.now() * 1000 + 30 * DAY);
+    }
+    let log = sim.channel("general").unwrap();
+    for e in sim.log_entries("server", &log).unwrap() {
+        assert!(eve.open(store, &e).is_none());
+    }
+}
+
+/// Two servers, and the first is cut off for nine days while the second
+/// orders and states Commits. What the first has ordered then wins.
+#[test]
+fn the_second_servers_word_is_not_the_last() {
+    let mut sim = SimBuilder::new(9230)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .member("carl", Role::Member)
+        .backup_server("backup")
+        .build();
+    settle(&mut sim);
+    for _ in 0..20 {
+        sim.skip_clock(10 * DAY);
+        settle(&mut sim);
+    }
+    let there = ["owner", "alice", "bob", "backup"];
+    // What the first has ordered the second leaves alone.
+    assert_eq!(sim.orders_by("server", "backup").unwrap(), 0);
+    sim.partition(&[&["server"], &["owner", "alice", "bob", "carl", "backup"]])
+        .unwrap();
+    days(&mut sim, 1);
+    sim.ban("owner", "carl").unwrap();
+    days(&mut sim, 8);
+    let g = general(&sim);
+    let chain = |who: &str| sim.engine(who).unwrap().chain(g);
+    assert_ne!(chain("server"), chain("backup"));
+    sim.heal();
+    settle(&mut sim);
+    these_talk(&mut sim, &there, "one chain again");
+}
+
+/// Bob wrote while he was alone. Back again, he can't seal that anew at
+/// once, and closes the app for four days in just that moment.
+#[test]
+fn what_was_written_alone_survives_four_days_closed() {
+    let limits = Limits {
+        want_batch: 4,
+        max_entries_per_request: 4,
+        max_inflight_per_peer: 1,
+        ..Limits::default()
+    };
+    let (mut sim, _) = old_community_with(9231, limits);
+    let g = general(&sim);
+    let log = sim.channel("general").unwrap();
+    sim.partition(&[&everybody_but(&["bob"]), &["bob"]])
+        .unwrap();
+    days(&mut sim, 15);
+    // He hears of this before he has the Commit for it, and until then he
+    // mustn't write.
+    sim.ban("owner", "carl").unwrap();
+    days(&mut sim, 5);
+    let text = "written alone";
+    post(&mut sim, "bob", text);
+    sim.run(20);
+    sim.heal();
+    let waits = |sim: &Sim| {
+        let e = sim.engine("bob").unwrap();
+        let sendable = e.sendable(sim.store("bob").unwrap(), &log).is_ok();
+        e.secret_count().1 > 0 && !sendable
+    };
+    for _ in 0..500 {
+        if waits(&sim) {
+            break;
+        }
+        sim.step();
+    }
+    assert!(waits(&sim), "he could do it at once: no test");
+    sim.crash("bob", true).unwrap();
+    sim.skip_clock(4 * DAY);
+    sim.run(40);
+    sim.restart("bob").unwrap();
+    settle(&mut sim);
+    assert!(sim.engine("bob").unwrap().epoch(g).is_some());
+    for who in ["server", "owner", "alice", "bob"] {
+        let there = sim.texts(who, &log).unwrap();
+        assert_eq!(there.iter().filter(|t| *t == text).count(), 1, "{who}");
+    }
+}
+
+/// Like [`random_absences_leave_nobody_outside`], but the server is away at
+/// times too, and the owner's and Bob's app change who is in a channel and
+/// ban people meanwhile.
+#[test]
+fn random_absences_of_the_server_leave_nobody_outside() {
+    let n = pooch_sim::cases(40).div_ceil(10).max(1);
+    let list = if std::env::var(pooch_sim::scenario::SEED_ENV).is_ok() {
+        pooch_sim::seeds(0, 1)
+    } else {
+        let mut rng = SimRng::new(0x5E44);
+        (0..n).map(|_| rng.next_u64()).collect()
+    };
+    for seed in list {
+        let _g = SeedGuard::new(
+            "alone::random_absences_of_the_server_leave_nobody_outside",
+            seed,
+        );
+        random_absences_of_the_server(seed);
+    }
+}
+
+fn random_absences_of_the_server(seed: u64) {
+    let mut rng = SimRng::new(seed);
+    let mut sim = SimBuilder::new(seed)
+        .mls()
+        .channel("side")
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .member("carl", Role::Member)
+        .member("dora", Role::Member)
+        .member("eve", Role::Member)
+        .build();
+    settle(&mut sim);
+    for _ in 0..if rng.chance(500) { 3 } else { 20 } {
+        sim.skip_clock(10 * DAY);
+        settle(&mut sim);
+    }
+    let mut victims = vec!["dora", "eve"];
+    for _ in 0..5 {
+        let mut split: Vec<Vec<&str>> = vec![Vec::new(); 4];
+        for who in ALL {
+            split[rng.index(4)].push(who);
+        }
+        let refs: Vec<&[&str]> = split.iter().map(Vec::as_slice).collect();
+        let down = rng.chance(500);
+        if down {
+            sim.crash("server", true).unwrap();
+        }
+        sim.partition(&refs).unwrap();
+        for _ in 0..1 + rng.below(12) {
+            let who = if rng.chance(500) { "owner" } else { "bob" };
+            match rng.below(10) {
+                0 if !victims.is_empty() => {
+                    let _ = sim.ban(who, victims.remove(0));
+                }
+                1 => {
+                    let one = ["alice", "carl"][rng.index(2)];
+                    let _ = sim.restrict(who, "side", Some(&["owner", "bob", one]));
+                }
+                2 => {
+                    let _ = sim.restrict(who, "side", None);
+                }
+                _ => {}
+            }
+            days(&mut sim, 1);
+        }
+        if down {
+            sim.restart("server").unwrap();
+        }
+    }
+    sim.heal();
+    settle(&mut sim);
+    these_talk(&mut sim, &ALL, "at the end");
+    // Never two orders by the server for one slot.
+    let log = KeyLog::read(sim.store("server").unwrap());
+    let me = sim.identity("server").unwrap();
+    let mut slots = std::collections::BTreeSet::new();
+    for o in log.orders.iter().filter(|o| o.author == me) {
+        let c = &log.commits[&o.commit];
+        assert!(slots.insert((c.group, c.epoch, c.prev)), "{o:?}");
+    }
 }
 
 /// Random absences of up to two weeks each, by any number of people, alone

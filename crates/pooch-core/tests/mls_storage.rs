@@ -184,6 +184,57 @@ fn an_old_private_key_is_gone_from_the_disk() {
     say_and_check(&mut c, "bob", general, "still here");
 }
 
+/// How far the owner's clock is ahead (ms), in the next test.
+static OWNERS: AtomicU64 = AtomicU64::new(0);
+
+fn owners_clock() -> u64 {
+    pooch_core::entries::now_ms() + OWNERS.load(Ordering::Relaxed)
+}
+
+/// What was kept for rolling back is gone from the file after 72 hours, not
+/// just marked as deleted in it.
+#[test]
+fn an_old_copy_for_rolling_back_is_gone_from_the_disk() {
+    let (d, mut c, _general) = community(107);
+    let owner = &mut c.node("owner").unwrap().core;
+    owner.set_clock(owners_clock);
+    let records = owner.groups().engine().records();
+    let copies: Vec<Vec<u8>> = records
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(b"g/") && k[34..].starts_with(b"/n/"))
+        .map(|(_, v)| v)
+        .collect();
+    let on_disk = || {
+        let files = all_files(d.path());
+        let has = |x: &[u8]| {
+            let mut all = files.values();
+            all.any(|f| f.windows(x.len()).any(|w| w == x))
+        };
+        copies.iter().filter(|x| has(x)).count()
+    };
+    assert!(!copies.is_empty());
+    assert_eq!(on_disk(), copies.len());
+    OWNERS.store(4 * 24 * 3_600_000, Ordering::Relaxed);
+    for _ in 0..40 {
+        c.step().unwrap();
+    }
+    c.settle(2000).unwrap();
+    assert_eq!(on_disk(), 0);
+}
+
+/// A crash while the file was written anew left the half of it, with keys
+/// that are deleted later. It goes when the app starts the next time.
+#[test]
+fn half_a_state_file_is_gone_after_a_start() {
+    let (_d, mut c, general) = community(106);
+    let dir = c.node("bob").unwrap().dir.clone();
+    let half = dir.join(".mls.kv.tmp-0123456789ab");
+    std::fs::write(&half, b"keys").unwrap();
+    c.restart("bob").unwrap();
+    assert!(!half.exists());
+    say_and_check(&mut c, "bob", general, "after that");
+}
+
 /// A member's and a host's folder from another version: refused in plain
 /// words, and nothing in it is touched, not even by a recovery or a join.
 #[test]

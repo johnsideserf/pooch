@@ -445,6 +445,36 @@ fn whoever_adds_takes_the_newest_key_package_that_is_valid() {
     assert!(reads(&sim, "bob", general, "before bob was let in"));
 }
 
+/// The server has contradicted itself (its folder was put back from a copy,
+/// say), and nobody takes its statements any more. That its Commits come
+/// after a key package shows as well that the server has it.
+#[test]
+fn a_server_whose_statements_do_not_count_still_gets_key_packages() {
+    let mut sim = pack(9018);
+    sim.fork_server(&[&["owner", "alice"], &["bob"]], &[0, 0])
+        .unwrap();
+    sim.run(20);
+    let general = sim.channel("general").unwrap();
+    for i in 0..4 {
+        post(&mut sim, "alice", general, &format!("a{i}"));
+        post(&mut sim, "bob", general, &format!("b{i}"));
+        sim.run(20);
+    }
+    assert!(!sim.fork_proofs("alice").unwrap().is_empty());
+    sim.unfork_server().unwrap();
+    let before = packages_of(&sim, "alice");
+    for _ in 0..14 {
+        days_pass(&mut sim, 8);
+        sim.run(100);
+    }
+    assert!(packages_of(&sim, "alice") > before + 1);
+    let late = new_channel(&mut sim, "late");
+    sim.run(200);
+    post(&mut sim, "alice", late, "in time");
+    sim.run(200);
+    assert!(reads(&sim, "owner", late, "in time"));
+}
+
 /// Alice adds Bob without a connection, with the last key package she knows
 /// of. It has expired when her Commit reaches him.
 #[test]

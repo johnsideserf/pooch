@@ -64,6 +64,18 @@ fn group_err(e: pooch_group::GroupError) -> CoreError {
 
 /// Opens the profile's state store.
 fn open_store(profile: &Profile) -> Result<KvStore, CoreError> {
+    // Written anew, the file is a second one for a moment. If Pooch was
+    // stopped in just that moment, that one is still there, with keys that
+    // are deleted since. (Nobody else is writing one: the profile is
+    // locked.)
+    let half = format!(".{STATE_FILE}.tmp-");
+    for f in std::fs::read_dir(profile.dir()).into_iter().flatten() {
+        if let Ok(f) = f
+            && f.file_name().to_string_lossy().starts_with(&half)
+        {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
     let (kv, _repair) = KvStore::open(&profile.dir().join(STATE_FILE))?;
     Ok(kv)
 }
