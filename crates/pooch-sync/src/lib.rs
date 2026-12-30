@@ -25,7 +25,7 @@ pub mod msg;
 mod node;
 mod parts;
 
-pub use config::{Limits, NodeConfig, Signer};
+pub use config::{GivenBack, Limits, NodeConfig, Signer};
 pub use msg::{ForkKind, ForkProof, HeadsStatement, LogHeads, Message, Role, StatementDelta};
 pub use node::{
     CloseReason, DEVICE_BURST, GRACE, KEY_BURST, LOOSE_ENDS, LocalError, NotTaken, Output,

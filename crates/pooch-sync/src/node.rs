@@ -237,8 +237,8 @@ const PAUSE: u64 = 600;
 
 // What people and agents write: messages, edits, reactions, tasks and
 // threads. (Files have limits of their own.) One point per entry, one more
-// for every full KiB, and THREAD_POINTS more for a thread, whose log is in
-// every list of logs from then on.
+// for every full KiB, one for every four entries it cites, and THREAD_POINTS
+// more for a thread, whose log is in every list of logs from then on.
 
 /// What one person can write at once, one device half of it: what they wrote
 /// in weeks offline, or an agent that brings a history along.
@@ -292,6 +292,13 @@ fn allowance(class: LogClass) -> (u64, u64) {
         LogClass::Content => (WRITE_BURST, WRITE_EVERY),
         LogClass::Key => (KEY_BURST, KEY_EVERY),
     }
+}
+
+/// What a message or anything like it costs, but for what is special about
+/// it. What it cites costs too: whoever opens the log follows all of that
+/// to work out what was before what. Honest apps cite the few latest.
+fn points(e: &SignedEntry) -> u64 {
+    1 + e.bytes().len() as u64 / 1024 + e.entry().parents.len() as u64 / 4
 }
 
 /// The ticks that a person can use up at once, and a device too.
@@ -522,6 +529,9 @@ pub struct SyncNode {
     people: BTreeMap<PeerId, (IdentityId, PublicKey)>,
     /// What everybody has used up of what they may add ([`allowance`]).
     used: BTreeMap<(LogClass, Payer), Used>,
+    /// How much each has brought of this server's lost history, or of what
+    /// passed for it ([`SyncNode::give_back`]).
+    given_back: BTreeMap<(LogClass, Option<Payer>), u64>,
     /// Peers that nothing of one kind is fetched from for now, and until
     /// when.
     paused: BTreeMap<(PeerId, LogClass), u64>,
@@ -632,6 +642,7 @@ impl SyncNode {
             turned_away: BTreeSet::new(),
             people: BTreeMap::new(),
             used: BTreeMap::new(),
+            given_back: BTreeMap::new(),
             paused: BTreeMap::new(),
             limited: BTreeSet::new(),
             unsent: Vec::new(),
@@ -1993,15 +2004,23 @@ impl SyncNode {
     /// good for one.
     fn door(&mut self, e: &SignedEntry, from: Option<PeerId>) -> Option<NotTaken> {
         let f = e.entry();
+        let here = |id: &EntryId| self.store.contains(id);
+        let log_here = self.class_of(&f.log) != LogClass::Content || here(&f.log);
         if self.cfg.role != Role::Server
-            || self.store.contains(&e.id())
-            || !f.parents.iter().all(|p| self.store.contains(p))
+            || here(&e.id())
+            || !log_here
+            || !f.parents.iter().chain(&f.auth_heads).all(here)
         {
             return None;
         }
         // It is getting its own history back, or is shown a part of it.
+        // (What has to wait is asked about again, so it isn't paid yet.)
         let mine = self.cfg.signer.as_ref().map(|s| s.key.public());
-        let its_own = self.lost_something() || mine == Some(f.device);
+        let waits = self.held.contains(&f.author)
+            && f.log == self.store.community()
+            && f.kind != Kind::IDENTITY_RECOVER;
+        let its_own =
+            mine == Some(f.device) || (self.lost_something() && (waits || self.give_back(e, from)));
         if f.log != self.store.community() {
             let why = if its_own {
                 None
@@ -2035,6 +2054,43 @@ impl SyncNode {
             self.pay(class, payers, 1 + e.bytes().len() as u64 / 4096);
         }
         closed
+    }
+
+    /// Whether `e` still passes for a part of this server's own history,
+    /// which it is getting back. That can't be told from the entry, and
+    /// whoever keeps one of those back decides how long it takes. So each
+    /// person and device can bring so much of each kind of log
+    /// ([`crate::GivenBack`]), and all of them twice that, once while this
+    /// server runs. What the owner brings doesn't count towards the second:
+    /// others can't use that up first. It isn't taken off what they may add.
+    /// The rest comes in as anything else does, only more slowly.
+    fn give_back(&mut self, e: &SignedEntry, from: Option<PeerId>) -> bool {
+        let class = self.class_of(&e.entry().log);
+        let each = match class {
+            LogClass::Membership => self.cfg.limits.given_back.membership,
+            LogClass::Content => self.cfg.limits.given_back.content,
+            LogClass::Key => self.cfg.limits.given_back.keys,
+        };
+        let who = self.who_brought(e, from);
+        let owner = self.store.membership().owner();
+        let owns = |p: &Payer| match p {
+            Payer::Person(who) => *who == owner,
+            Payer::Device(device) => self.is_device_of(device, &owner),
+        };
+        let all = (!who.iter().any(owns)).then_some(None);
+        let who = who.into_iter().map(Some).chain(all);
+        let who: Vec<_> = who.map(|p| (class, p)).collect();
+        let full = |p: &(LogClass, Option<Payer>)| {
+            let most = if p.1.is_some() { each } else { 2 * each };
+            self.given_back.get(p).is_some_and(|n| *n >= most)
+        };
+        if who.iter().any(full) {
+            return false;
+        }
+        for p in who {
+            *self.given_back.entry(p).or_default() += points(e);
+        }
+        true
     }
 
     /// Who pays for an entry that is refused: whoever brought it, since
@@ -2120,7 +2176,7 @@ impl SyncNode {
             }
             return Some(NotTaken::TooMuch);
         }
-        let mut points = 1 + e.bytes().len() as u64 / 1024;
+        let mut points = points(e);
         if f.kind == Kind::THREAD_OPEN {
             points += THREAD_POINTS;
         }
