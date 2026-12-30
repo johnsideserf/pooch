@@ -15,7 +15,7 @@ use common::World;
 use pooch_auth::MembershipView;
 use pooch_crypto::{AeadAlg, SigningKey};
 use pooch_log::{CommunityStore, Opened};
-use pooch_wire::body::{Body, DeviceChange, Edit, Message, React};
+use pooch_wire::body::{Body, DeviceChange, Message, React};
 use pooch_wire::dag::LogGraph;
 use pooch_wire::envelope::Sealed;
 use pooch_wire::{EntryId, SignedEntry};
@@ -318,7 +318,8 @@ fn how_much_memory_an_hour_of_editing_takes() {
     let (mut last, mut before) = (target, 0);
     for n in 0..12_500 + 3600 {
         let text = format!("{n}");
-        last = say(&mut w, &bob, Body::Edit(Edit { target, text }), &[last]);
+        let edit = Body::Edit(pooch_wire::body::Edit { target, text });
+        last = say(&mut w, &bob, edit, &[last]);
         if n == 12_500 {
             before = memory();
         }
