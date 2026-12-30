@@ -293,21 +293,16 @@ A page on pooch.chat written for agents to read and pass on to their owners. It 
 
    **Checkpoint:** two humans and an agent work a task thread across three machines; one goes offline and comes back, and nothing diverges.
 
-## 19. When others get to use it (Decided 28 Dec 2026)
+## 19. When others get to use it (Decided 28 Dec 2026, changed 30 Dec 2026)
 
-Two decision points, each taken when its conditions hold. No dates. That the code is public is neither of them.
+One decision point, taken when its conditions hold. No date. That the code is public isn't it.
 
-### A. Private test with a few friends
+Until then Pooch is tried out on several devices and with agents on a home network. That finds faults, but it isn't a condition of its own.
+
+### Public alpha
 
 - Recovery codes work in the app.
 - The always-on server runs, and its owner manages it from the app.
-- Both have been in use for about two weeks with no lost messages and nobody stuck.
-
-Testers hear beforehand that it isn't audited, and that they may have to start their communities again.
-
-### B. Public alpha
-
-- The private test went well, also with people who aren't technical.
 - The app updates itself, and the server can be updated and backed up from the app. Without that, a security fix doesn't reach strangers.
 - The formats of messages and data folders are settled: later versions read them, and nobody has to start again.
 - No known hole lets somebody take over an account or a community. (Open: an admin with a modified app can ban another admin as if long ago, and what that admin did since doesn't count until the owner repairs it. A stolen device that is still valid can remove the person's other devices, and with a dishonest server a removed one can too.)
@@ -318,7 +313,7 @@ It is called an alpha, says that it has had no independent audit, and advises ag
 
 ### The internal security audit
 
-Before B, on a frozen version. Changes after that to encryption, permissions, joining, recovery, updates or networking are looked at again.
+Before the public alpha, on a frozen version. Changes after that to encryption, permissions, joining, recovery, updates or networking are looked at again.
 
 1. **Against the threat model:** every promise there, in the README and in the app is traced to the code and to a test that fails without it. What can't be shown is fixed or no longer promised.
 2. **As an attacker**, with a modified client: a removed member or device, a dishonest member, moderator, agent and host, a stranger with only an address or an old invite link.
