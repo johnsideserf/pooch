@@ -108,7 +108,7 @@ fn describe(
     let name = |id: &IdentityId| name_of(state, id);
     let channel = |id: &EntryId| {
         let c = state.channels.get(id);
-        c.map_or("a channel".into(), |c| format!("#{}", c.name))
+        c.map_or("a channel".into(), |c| channel_name(&c.name))
     };
     Some(match Body::decode(e.entry().kind, &e.entry().body).ok()? {
         Body::DeviceAdd(d) => format!("added {}", id_of(&d.device, devices)),
@@ -125,11 +125,11 @@ fn describe(
             };
             format!("made {} {role}", name(&b.target))
         }
-        Body::ChannelCreate(b) => format!("made the channel #{}", b.name),
+        Body::ChannelCreate(b) => format!("made the channel {}", channel_name(&b.name)),
         Body::ChannelSet(b) => match (b.name, b.topic) {
             (Some(n), _) => match names_before.get(&e.id()) {
-                Some(was) => format!("renamed #{was} to #{n}"),
-                None => format!("renamed a channel to #{n}"),
+                Some(was) => format!("renamed {} to {}", channel_name(was), channel_name(&n)),
+                None => format!("renamed a channel to {}", channel_name(&n)),
             },
             _ => format!("changed the topic of {}", channel(&b.channel)),
         },
@@ -154,6 +154,18 @@ fn plain(text: &str) -> String {
     let fine = |c: &char| !c.is_control() && !('\u{202a}'..='\u{202e}').contains(c);
     let shown = text.chars().filter(fine);
     shown.take(MAX_TEXT).collect()
+}
+
+/// `#name`, for a line of text. The rules let an admin with a modified app
+/// call a channel anything, also something with room for a line of its own.
+fn channel_name(name: &str) -> String {
+    let fine = |c: &char| !pooch_auth::names::is_hidden(*c);
+    let name: String = plain(name).chars().filter(fine).collect();
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let name = words.join(" ");
+    let cut = if name.chars().count() > 40 { "…" } else { "" };
+    let name: String = name.chars().take(40).collect();
+    format!("#{name}{cut}")
 }
 
 /// Every device that ever signed for `identity` here or was named by it, so
@@ -491,6 +503,17 @@ mod tests {
     fn what_an_entry_cites_fits_into_one_answer() {
         let answer = pooch_sync::Limits::default().max_entries_per_request;
         assert!(pooch_wire::MAX_CITED + 2 <= answer as usize);
+    }
+
+    /// An admin with a modified app can call a channel anything, also
+    /// something that looks like a line of its own or hides letters.
+    #[test]
+    fn a_channel_cant_write_more_than_its_name() {
+        let long = format!("a{}\u{2066}b\u{200b}{}", " ".repeat(200), "c".repeat(200));
+        assert_eq!(channel_name(&long), format!("#a b{}…", "c".repeat(37)));
+        assert_eq!(channel_name("general"), "#general");
+        let forty = "x".repeat(40);
+        assert_eq!(channel_name(&forty), format!("#{forty}"));
     }
 
     /// A server can't write over the terminal or fill it.
