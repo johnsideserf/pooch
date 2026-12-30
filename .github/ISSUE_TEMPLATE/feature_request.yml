@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest something new or an improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would it make easier or better?
+      placeholder: When I want to ..., I have to ...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: How do you think it should work?
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Other ways you've thought of
+    validations:
+      required: false
