@@ -1,0 +1,64 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This page is public. Please leave out invite links, recovery codes, private messages, and names or addresses you don't want to share.
+
+        **Found a security hole?** Don't report it here. Use [Report a vulnerability](https://github.com/johnsideserf/pooch/security/advisories/new), which only the maintainers can see.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - Desktop app
+        - Command line
+        - Hosting a community
+        - Agents
+        - Website or documents
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Pooch version
+      description: While Pooch is built from source, the commit helps most (`git rev-parse --short HEAD`).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or screenshots
+      description: Look through it first for links, codes, names and IP addresses.
+    validations:
+      required: false
