@@ -238,6 +238,20 @@ Option 1, with a bounded fork-repair rule:
 - *(Decided 21 Dec 2026.) Every joiner, agents included, gets the current period's key from the server on join (the epoch before its add, this week), so it reads messages from members who hadn't seen the add yet. Older periods still follow the history setting and the agent's history permission.*
 - **Setup check:** it's the existing history question. Passes.
 
+### 8a. Private messages through a mailbox (built, not used yet)
+
+This is to replace today's direct messages, which are logs that every member's device holds ([threat model](threat-model.md), 4.4a). The code is in `pooch-core/src/mail`; **no app uses it so far**, and the format may still change.
+
+- **Way.** The app signs a **letter**, seals it once for each device of everybody in the conversation (HPKE to the device's key package, padded to one of five sizes) and hands these envelopes to the server. The server keeps one until that device says that it has saved it, then overwrites it. Nothing of this is in a log.
+- **Letter.** The signed fields are a version, the community, the conversation, the people in it (2 to 10), author, device, a number per device and conversation, the last letters seen, the heads of the membership log that the author had, a hash of the devices it was written to, the time, the kind, what it is about, and a hash of what it says. An app that doesn't know a kind keeps the letter and says that it needs a newer Pooch.
+- **Kinds:** message (also as an answer to one), edit, deletion, reaction. As in channels, only the author changes a message or takes it back, the last change counts, and a deletion is final. Unlike in channels, nobody can delete what others wrote.
+- **Conversations.** Between two people there is exactly one. Three or more get a random start value, so the same people can have several. Its people are part of what is signed, so for now nobody can be added or leave.
+- **Who wrote it, and when.** A letter is judged at its own membership heads. Only if its author was banned or removed, or the device removed, since then does it matter when it came. This device having had it before is one answer. The other is a proof from the server: when a person or device is put out, it puts the envelopes that wait into a tree of hashes, and the root goes into its next heads statement (`mail`). With each envelope goes its way to that root. Each statement also names the last one in which the membership log changed (`step`), so none can be slipped in later. The tree has a fixed depth and random places, and the field is random if nothing waits, so nobody learns how many do.
+- **Reliable.** The server confirms once an envelope is on disk. The confirmation is a receipt that only it can read. After a restart of the server, apps show their receipts, and it says which it doesn't know, for instance because it was put back from a backup; those are handed over again.
+- **Undelivered** envelopes go after 90 days, and the device is told how many. The server counts these days itself, so a wrong clock deletes nothing. If a device is removed and its owner is left with only new ones, those are told how many letters are gone. What waits for a banned person stays for the 90 days.
+- **What is missing shows:** letters that others follow but that never came, two different ones with the same number, and ones that couldn't be opened.
+- **Limits.** Whoever hands something over pays, by size. One mailbox holds 40 MB, all together 2 GB, and from half of that on each person can add only a little. The ways through the tree come on top, up to 2 KiB for each envelope.
+
 ## 9. Files and chunking (DD §11; mechanism Proposed)
 
 1. The sender strips EXIF (unless "keep original"), makes a thumbnail, and picks a random file key.

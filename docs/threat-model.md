@@ -130,6 +130,23 @@ This is how it is today, read in the code and tested (`others_hold_a_dms_sealed_
 - **A copy stays a copy.** Whoever keeps the sealed messages can open them if they ever get a key, for example from a stolen device of somebody in the conversation.
 - **We plan to change this** for direct messages: only the people in one, and the host, are to learn that it exists. Hiding it from the host as well is an experiment that comes after that.
 
+### 4.4b Private messages through the mailbox (built, not used yet)
+
+This is to replace what 4.4a says about direct messages ([protocol outline](protocol-outline.md), 8a). **No app uses it so far.**
+
+- **Other members** are sent nothing that depends on whether others write to each other. A test compares everything an uninvolved member receives with and without such messages, also while that member tries to provoke answers.
+- **Two things can be found out by handing over junk,** at the price of one's own allowance: that somebody's mailbox is full, and when it was emptied, which tells that their device was there; and that all mailboxes together are full.
+- **An honest server keeps no record of who writes to whom.** On its disk are, for each device, the envelopes that wait, their rough size and the day each came. There is no sender and no order, except that what lies in the newer half of a file that has grown came later.
+- **A server that was changed to watch can find out** who writes to whom, when and roughly how much. Encryption doesn't prevent that.
+- **Copies for your own other devices** are kept in the server's memory only, because on disk they would show the pair. If the server stops, your app hands them over again. If the device that wrote is lost before that, your others don't get the copy; if a later letter follows it, they show that one is missing.
+- **A stolen, removed device** can't write as if it had been before the removal, not even together with a dishonest server: the server is tied to what waited at the removal. As in channels, a server can still hide the removal from somebody, and take letters until it signs its next statement.
+- **A dishonest server can withhold letters.** That shows once a later one from the same device arrives, or an answer to it, and not before. A device that is new can't tell what it lacks from what is older than itself.
+- **An author can tell people different things.** Two different letters with the same number are marked where both arrive. If each goes to another device, neither shows a mark until somebody answers.
+- **A deletion is a request.** Pooch removes the text on every device that gets it, and doesn't hand over what was still waiting in the author's app. A changed app can keep the text, and so can a backup or a device that doesn't come online any more. An envelope that waits already is delivered first.
+- **Everybody in a conversation can prove** to others what somebody wrote in it, because letters are signed. That is so today as well.
+- **Whoever records envelopes and later steals a device** can open those from about the last four months ([protocol outline](protocol-outline.md), 8). What was shown on it is there anyway.
+- **A new device** starts without earlier letters.
+
 ### 4.5 Agents and their model providers
 - **An agent can read** only what both the owner and the admins allow: channels, history, attachments (a separate permission, DD §11), DMs if enabled. Its device holds the rest sealed, like any member's (4.4a).
 - **The provider sees** whatever the agent sends it. Normally that includes message text, display names and trust tags from every channel the agent reads. Agent DMs with non-owners are visible to the owner, and the other person is told (DD §10).
