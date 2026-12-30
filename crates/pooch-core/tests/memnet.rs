@@ -171,6 +171,15 @@ fn a_restarted_host_keeps_its_heads_statements() {
         .max()
         .unwrap();
     assert!(newest > last_seq);
+    // Its numbers have no gap, so nothing can be put into one later.
+    let mut told: Vec<_> = c.host.store().statements().collect();
+    told.sort_by_key(|s| s.seq);
+    let ids: Vec<_> = told.iter().map(|s| (s.seq, s.id())).collect();
+    for s in told {
+        let before = ids.iter().find(|(seq, _)| *seq + 1 == s.seq);
+        assert!(before.is_none_or(|b| s.prev == Some(b.1)), "{}", s.seq);
+    }
+    assert!(newest < last_seq + 200, "{last_seq}, {newest}");
     assert!(c.host.store().statement_forks().is_empty());
     let owner = c.node("owner").unwrap().core.store();
     assert!(owner.statement_forks().is_empty());
@@ -179,6 +188,124 @@ fn a_restarted_host_keeps_its_heads_statements() {
             .statements()
             .any(|s| s.signer == signer && s.seq == newest)
     );
+}
+
+/// A statement that couldn't be written stays to be written: nothing may go
+/// out before that. Otherwise the host uses its number again after a crash.
+#[test]
+fn a_statement_that_isnt_written_isnt_forgotten() {
+    use pooch_log::StatementChange;
+    use pooch_wire::Hash;
+    use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
+    let dir = tempfile::tempdir().unwrap();
+    let c = MemCommunity::new(dir.path(), "pack", 9).unwrap();
+    let host_dir = c.host_dir.clone();
+    drop(c);
+    let (mut profile, _) = pooch_core::profile::Profile::open(&host_dir).unwrap();
+    // More than fits one write.
+    let heads = (0..2_100_000_u32).map(|n| {
+        let mut b = [0; 32];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        Hash(b)
+    });
+    let logs = vec![LogHeads {
+        log: Hash([1; 32]),
+        heads: heads.collect(),
+    }];
+    let c = Hash([2; 32]);
+    let s = HeadsStatement::sign(&profile.device, c, c, 1, None, logs);
+    let keep = StatementChange::Keep(Box::new(StatementDelta::new(&s, None)));
+    assert!(profile.persist_statements(vec![keep]).is_err());
+    assert!(profile.persist_statements(Vec::new()).is_err());
+}
+
+/// The host's file of statements is gone, and the first who comes back has
+/// only older ones. It doesn't use a number again that somebody else has.
+#[test]
+fn a_host_that_lost_its_statements_uses_no_number_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = MemCommunity::new(dir.path(), "pack", 19).unwrap();
+    let general = c.node("owner").unwrap().core.channel("general").unwrap();
+    c.wait_can_post("owner", &general, 1000).unwrap();
+    let link = c.invite(None).unwrap();
+    c.join("bob", &link, None).unwrap();
+    c.settle(1000).unwrap();
+    c.wait_can_post("bob", &general, 1000).unwrap();
+    let file = c.host_dir.join("statements.kv");
+    let early = std::fs::read(&file).unwrap();
+    // Bob hears more of them than the owner.
+    c.cut("owner").unwrap();
+    for n in 0..5 {
+        let core = &mut c.node("bob").unwrap().core;
+        core.say(general, &format!("m{n}")).unwrap();
+        (0..40).for_each(|_| c.step().unwrap());
+    }
+    let mine = c.host.node().last_statement().unwrap().clone();
+    c.cut("bob").unwrap();
+    std::fs::write(&file, b"").unwrap();
+    c.restart_host().unwrap();
+    (0..100).for_each(|_| c.step().unwrap());
+    assert!(c.host.node().last_statement().is_none(), "it signs nothing");
+    // It got an old one back, and was killed before it signed anything.
+    std::fs::write(&file, early).unwrap();
+    c.restart_host().unwrap();
+    c.reconnect("owner");
+    let signs = |c: &MemCommunity| c.host.node().last_statement().is_some();
+    c.run_until(1000, signs).unwrap();
+    (0..100).for_each(|_| c.step().unwrap());
+    let again = c.host.node().last_statement().unwrap().clone();
+    assert!(again.seq > mine.seq, "{} {}", again.seq, mine.seq);
+    c.reconnect("bob");
+    c.settle(1000).unwrap();
+    // And after another start it goes on from there, without a gap.
+    let last = c.host.node().last_statement().unwrap().seq;
+    c.restart_host().unwrap();
+    c.settle(1000).unwrap();
+    c.node("bob").unwrap().core.say(general, "last").unwrap();
+    c.settle(1000).unwrap();
+    let now = c.host.node().last_statement().unwrap().seq;
+    assert!(now > last && now < last + 50, "{last} {now}");
+    for name in ["owner", "bob"] {
+        let core = &c.node(name).unwrap().core;
+        assert!(core.store().statement_forks().is_empty(), "{name}");
+        assert!(core.node().fork_proofs().is_empty(), "{name}");
+    }
+}
+
+/// A host that is killed after any step whatever, again and again, while
+/// people write and join, never signs two statements with one number and
+/// never drops what it had stated.
+#[test]
+fn a_host_that_keeps_crashing_never_contradicts_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = MemCommunity::new(dir.path(), "pack", 17).unwrap();
+    let general = c.node("owner").unwrap().core.channel("general").unwrap();
+    c.wait_can_post("owner", &general, 1000).unwrap();
+    let link = c.invite(None).unwrap();
+    c.join("bob", &link, None).unwrap();
+    let mut said = 0;
+    for n in 1..60 {
+        if n % 4 == 0 {
+            let _ = c.run_until(400, |c| c.ready("owner"));
+            let core = &mut c.node("owner").unwrap().core;
+            said += u32::from(core.say(general, &format!("m{n}")).is_ok());
+        }
+        for _ in 0..n % 13 {
+            c.step().unwrap();
+        }
+        c.restart_host().unwrap();
+    }
+    assert!(said > 5, "{said}");
+    c.settle(3000).unwrap();
+    let id = c.node("owner").unwrap().core.say(general, "last").unwrap();
+    c.settle(1000).unwrap();
+    for name in ["owner", "bob"] {
+        let core = &c.node(name).unwrap().core;
+        assert!(core.store().contains(&id), "{name}");
+        assert!(core.store().statement_forks().is_empty(), "{name}");
+        assert!(core.node().fork_proofs().is_empty(), "{name}");
+    }
+    assert!(!c.host.node().lost_something());
 }
 
 #[test]

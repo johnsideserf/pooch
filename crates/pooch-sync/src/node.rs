@@ -515,7 +515,8 @@ pub struct SyncNode {
     /// Entries that a statement of this node's own lists and that it
     /// doesn't hold ([`SyncNode::lost_something`]).
     lost: BTreeSet<EntryId>,
-    /// It has signed statements before and holds none of them.
+    /// It has signed statements before and holds none of them, or not the
+    /// last.
     lost_all: bool,
     /// Entries that weren't taken, so that nobody is asked for them again.
     turned_away: BTreeSet<EntryId>,
@@ -587,13 +588,13 @@ impl SyncNode {
 
     /// A node over an existing store.
     pub fn from_store(cfg: NodeConfig, store: CommunityStore) -> SyncNode {
-        let stmt_seq = cfg.first_statement_seq;
         // Once is enough: what this node signs from now on lists only what
         // it holds, and what others bring is looked at when it comes
         // (`book_statement`).
         let me = cfg.signer.as_ref().map(|s| s.key.public());
         let mine = || store.statements().filter(|s| Some(s.device) == me);
-        let lost_all = me.is_some() && stmt_seq > 0 && mine().next().is_none();
+        let last = mine().map(|s| s.seq).max().unwrap_or(0);
+        let lost_all = me.is_some() && cfg.stated > 0 && last == 0;
         let heads = mine().flat_map(heads_in);
         let lost = heads.filter(|h| !store.contains(h)).collect();
         SyncNode {
@@ -613,7 +614,7 @@ impl SyncNode {
             last_full_heads: 0,
             next_req: 1,
             outbox: VecDeque::new(),
-            stmt_seq,
+            stmt_seq: last,
             last_statement: None,
             mail: None,
             last_statement_at: None,
@@ -734,11 +735,11 @@ impl SyncNode {
             .unwrap_or_default()
     }
 
-    /// The last heads-statement sequence number used (server). A server
-    /// persists a value at or above it and restarts from there
-    /// ([`NodeConfig::first_statement_seq`]).
+    /// The number of the last statement that it signed, or what it was told
+    /// ([`NodeConfig::stated`]). A signer keeps it, or a higher one, apart
+    /// from its store.
     pub fn statement_seq(&self) -> u64 {
-        self.stmt_seq
+        self.stmt_seq.max(self.cfg.stated)
     }
 
     // ------------------------------------------------------------------
@@ -2504,31 +2505,27 @@ impl SyncNode {
         }
         // Chain on our own last statement; the store's copy only after a
         // restart (statements relayed back to us were signed here).
-        let latest = self.last_statement.clone().or_else(|| {
-            self.store
-                .latest_statement_of(&signer.key.public())
-                .cloned()
-        });
+        let key = signer.key.public();
+        let last = self.last_statement.as_ref();
+        let latest = last.or_else(|| self.store.latest_statement_of(&key));
+        let latest = latest.cloned();
         // A signer that lost its store (it has signed before, but holds
         // none of its statements) or does not yet hold what its last
-        // statement listed waits for sync: signing now would drop heads
-        // its chain already stated, which every peer would take for a
-        // fork.
+        // statement listed waits for sync: signing now would drop heads its
+        // chain already stated, which every peer would take for a fork.
         if self.lost_something() {
             return;
         }
         let community = self.store.community();
-        let seq = self.stmt_seq.max(latest.as_ref().map_or(0, |s| s.seq)) + 1;
-        // The last statement that everybody keeps ([`pooch_log::letter`]).
-        let step = latest.as_ref().and_then(|l| {
-            let before = l.prev.and_then(|p| self.store.statement(&p));
-            let changed = before.is_some_and(|b| b.heads_of(&community) != l.heads_of(&community));
-            if l.prev.is_none() || changed {
-                Some(l.id())
-            } else {
-                l.step
-            }
-        });
+        let last = latest.as_ref().map_or(0, |s| s.seq);
+        let seq = last.max(self.cfg.stated) + 1;
+        // The first one of a device builds on what another device of the
+        // same signer stated last, as far as that is known here: about what
+        // that one covers, it has nothing to say.
+        let before = latest
+            .clone()
+            .or_else(|| self.store.statement_before(&signer.identity, &key).cloned());
+        let step = before.as_ref().and_then(|l| self.store.step_after(l));
         let mail = match (self.cfg.role, self.mail) {
             (Role::Server, Some(root)) => root,
             // Nobody else can work it out, and nobody can tell it from the
@@ -2543,7 +2540,7 @@ impl SyncNode {
             &signer.key,
             community,
             signer.identity,
-            (seq, latest.as_ref().map(HeadsStatement::id), step),
+            (seq, before.as_ref().map(HeadsStatement::id), step),
             mail,
             self.all_heads(),
         );
@@ -3004,13 +3001,14 @@ mod tests {
         .sign(&key);
         let server = |seq| {
             let mut cfg = NodeConfig::server(g.id(), key.duplicate());
-            cfg.first_statement_seq = seq;
+            cfg.stated = seq;
             SyncNode::new(cfg, g.bytes()).unwrap()
         };
         let mut new = server(0);
         assert!(!new.lost_something(), "it never had anything");
         (1..100).for_each(|now| new.tick(now));
         let s = new.last_statement().unwrap().clone();
+        assert_eq!(s.seq, 1);
         let mut lost = server(100);
         assert!(lost.lost_something());
         (1..100).for_each(|now| lost.tick(now));
@@ -3018,6 +3016,124 @@ mod tests {
         // One of its own turns up, and it has all that this one lists.
         lost.book_statement(s, None);
         assert!(!lost.lost_something());
+    }
+
+    /// A server that goes on as a new device starts with number 1, on top of
+    /// what its last device had stated, also if nothing else is new.
+    #[test]
+    fn a_new_device_starts_a_line_on_the_last_one() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind, DeviceChange};
+        let keys = [1, 3].map(|n| SigningKey::from_seed([n; 32]));
+        let body = Body::CommunityGenesis(CommunityGenesis {
+            name: "pack".into(),
+            community_kind: CommunityKind::Standard,
+            expires_at: None,
+            recovery: SigningKey::from_seed([2; 32]).public(),
+        });
+        let g = pooch_wire::Entry {
+            kind: body.kind(),
+            body: body.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&keys[0]);
+        let (c, device) = (g.id(), keys[1].public());
+        let add = Body::DeviceAdd(DeviceChange { device });
+        let add = pooch_wire::Entry {
+            community: c,
+            log: c,
+            kind: add.kind(),
+            author: c,
+            seq: 1,
+            parents: vec![c],
+            body: add.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&keys[0]);
+        let of = |n: usize| NodeConfig::server(c, keys[n].duplicate());
+        let mut old = SyncNode::new(of(0), g.bytes()).unwrap();
+        (1..50).for_each(|now| old.tick(now));
+        old.add_local(add.bytes()).unwrap();
+        (50..100).for_each(|now| old.tick(now));
+        let last = old.last_statement().unwrap().clone();
+        assert_eq!(last.seq, 2);
+        let mut new = SyncNode::from_store(of(1), old.store().clone());
+        (1..100).for_each(|now| new.tick(now));
+        let s = new.last_statement().unwrap();
+        assert_eq!((s.seq, s.prev, s.device), (1, Some(last.id()), device));
+        assert_eq!(s.logs, last.logs);
+        assert!(new.store().statement_forks().is_empty());
+    }
+
+    /// `step` leads to the last statement at which somebody or some device
+    /// was put out, past all others: those are let go of first.
+    #[test]
+    fn a_step_names_the_last_one_that_put_somebody_out() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind, DeviceChange};
+        let key = SigningKey::from_seed([1; 32]);
+        let sign = |body: Body, seq: u64, parents: Vec<EntryId>| {
+            let c = parents.first().copied().unwrap_or(Hash::ZERO);
+            pooch_wire::Entry {
+                community: c,
+                log: c,
+                kind: body.kind(),
+                author: c,
+                seq,
+                parents,
+                body: body.encode(),
+                ..pooch_wire::Entry::default()
+            }
+        };
+        let g = sign(
+            Body::CommunityGenesis(CommunityGenesis {
+                name: "pack".into(),
+                community_kind: CommunityKind::Standard,
+                expires_at: None,
+                recovery: SigningKey::from_seed([2; 32]).public(),
+            }),
+            0,
+            Vec::new(),
+        )
+        .sign(&key);
+        let c = g.id();
+        let mut node = SyncNode::new(NodeConfig::server(c, key.duplicate()), g.bytes()).unwrap();
+        let phone = |n: u8| DeviceChange {
+            device: SigningKey::from_seed([n; 32]).public(),
+        };
+        let bodies = [
+            Body::DeviceAdd(phone(10)),
+            Body::DeviceAdd(phone(11)),
+            Body::DeviceRemove(phone(10)),
+            Body::DeviceAdd(phone(12)),
+            Body::DeviceAdd(phone(13)),
+            Body::DeviceRemove(phone(11)),
+            Body::DeviceAdd(phone(14)),
+            Body::DeviceAdd(phone(15)),
+        ];
+        let (mut now, mut on, mut said) = (0, c, Vec::new());
+        for (n, body) in bodies.into_iter().enumerate() {
+            let mut e = sign(body, n as u64 + 1, vec![on]);
+            (e.community, e.log, e.author) = (c, c, c);
+            let e = e.sign(&key);
+            node.add_local(e.bytes()).unwrap();
+            on = e.id();
+            for _ in 0..50 {
+                now += 1;
+                node.tick(now);
+            }
+            said.push(node.last_statement().unwrap().clone());
+        }
+        let step = |n: usize| said[n].step;
+        for n in 0..3 {
+            assert_eq!(step(n), None, "nobody was put out before {n}");
+        }
+        for n in 3..6 {
+            assert_eq!(step(n), Some(said[2].id()), "{n}");
+        }
+        for n in 6..8 {
+            assert_eq!(step(n), Some(said[5].id()), "{n}");
+        }
     }
 
     #[test]

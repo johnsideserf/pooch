@@ -65,7 +65,7 @@ use crate::{Core, Out};
 
 /// Ticks in an hour.
 const HOUR: u64 = 72_000;
-/// Statement sequence numbers reserved per write of `profile.json`.
+/// Statement numbers reserved per write of `profile.json`.
 const STMT_BLOCK: u64 = 1000;
 /// Ticks a refused session stays open so the refusal arrives.
 const REFUSED_LINGER: u64 = 40;
@@ -365,8 +365,11 @@ impl HostCore {
             .as_mut()
             .ok_or_else(|| CoreError::corrupt("profile.json", "not a host profile"))?;
         let mut cfg = NodeConfig::server(identity, statement).with_max_frame(MAX_FRAME - 1);
-        cfg.first_statement_seq = host.stmt_seq_reserved;
-        host.stmt_seq_reserved += STMT_BLOCK;
+        let stated = store.statements().any(|s| s.device == statement_key);
+        host.statements_lost |= !stated && host.stmt_seq_reserved > 0;
+        if host.statements_lost {
+            cfg.stated = host.stmt_seq_reserved;
+        }
         let limits = host.files;
         profile.save_config()?;
         let history = crate::group::config_for(&profile)
@@ -1893,14 +1896,16 @@ impl HostCore {
             self.files.entries_stored(self.node.store(), &entries);
         }
         let changes = self.node.take_statement_changes();
-        self.profile.persist_statements(&changes)?;
-        if !changes.is_empty() {
+        let any = !changes.is_empty();
+        self.profile.persist_statements(changes)?;
+        if any {
             self.files.standing_changed();
         }
         if let Some(h) = self.profile.config.host.as_mut()
             && self.node.statement_seq() > h.stmt_seq_reserved
         {
             h.stmt_seq_reserved = self.node.statement_seq() + STMT_BLOCK;
+            h.statements_lost = false;
             self.profile.save_config()?;
         }
         Ok(())

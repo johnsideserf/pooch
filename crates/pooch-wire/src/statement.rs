@@ -30,10 +30,16 @@
 //! `mail` ties a server to the letters that waited in its mailbox when
 //! somebody or some device was put out, without saying how many there were:
 //! it is random if there was none ([`crate::posted`]). `step` names the last
-//! statement before this one that has another state of the membership log
-//! than the one before it. Those are the ones that everybody keeps, so
-//! whoever holds a statement can follow `step` back and be sure that what
-//! they find was signed earlier.
+//! statement before this one that was the first to cover a cut-off: that
+//! somebody or some device was put out, an agent was stopped, or that this
+//! was undone. Those are the ones that everybody keeps longest, so whoever
+//! holds a statement can follow `step` back and be sure that what they find
+//! was signed earlier.
+//!
+//! `seq` starts at 1 for every device and has no gaps. `prev` is the
+//! statement right before; for the first one of a device, the last that it
+//! knows of another device of the same signer, if there is one
+//! ([`HeadsStatement::follows`]).
 //!
 //! Logs are strictly ascending by ID and each log's heads are a sorted
 //! set. The signature is Ed25519 by `device` over `signed`. Entries sign
@@ -80,14 +86,13 @@ pub struct HeadsStatement {
     /// The signing device: a device of `signer`. The signature is by this
     /// key.
     pub device: PublicKey,
-    /// Increases with every statement of this chain.
+    /// Counts the statements of this chain, from 1.
     pub seq: u64,
-    /// The ID of this chain's previous statement (`None` for the first one,
-    /// or after the signer lost its chain).
+    /// The ID of the statement right before this one ([`Self::follows`]).
+    /// `None` only for the first one of a signer.
     pub prev: Option<Hash>,
-    /// The ID of the last statement of this chain before this one that has
-    /// another state of the membership log than its own `prev`, or starts
-    /// the chain.
+    /// The ID of the last statement before this one that was the first to
+    /// cover a cut-off.
     pub step: Option<Hash>,
     /// What waited in the server's mailbox ([`crate::posted`]), or
     /// something random. Zero from anybody who has no mailbox.
@@ -225,6 +230,18 @@ impl HeadsStatement {
         self.device
             .verify(SigAlg::Ed25519, &self.signing_bytes(), &self.sig)
             .is_ok()
+    }
+
+    /// Whether this one comes right after `before`, which is its `prev`: the
+    /// next number of the same device, or number 1 of another device of the
+    /// same signer.
+    pub fn follows(&self, before: &HeadsStatement) -> bool {
+        self.signer == before.signer
+            && if self.device == before.device {
+                before.seq.checked_add(1) == Some(self.seq)
+            } else {
+                self.seq == 1
+            }
     }
 
     /// The chain this statement belongs to: `(signer, device)`.

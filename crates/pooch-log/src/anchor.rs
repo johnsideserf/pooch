@@ -12,15 +12,19 @@
 //!   ([`pooch_auth::MembershipView::cut_offs`]: a stop, ban, revocation or
 //!   their undoing). Every other entry is decided as before.
 //! - For each cut-off `y`, the sequencers are walked in priority order at
-//!   `y` ([`pooch_auth::sequencers`]). The first non-forked chain with a
-//!   **boundary pair** for `y` (consecutive statements `B` then `A`, `B`
-//!   not covering `y`, `A` covering it; when `A` starts its chain, `B` is
-//!   "nothing") decides: `B` covers the entry → **before**; neither covers
-//!   it → **after**; `A` covers both → a **tie**, try the next chain; a
-//!   missing head → **undecided**. Ties all the way down count as after;
-//!   no pair at all is undecided. A statement that doesn't list a log
-//!   covers nothing in it, so "after" is decided as soon as a pair without
-//!   the entry exists, even before the entry arrives anywhere.
+//!   `y` ([`pooch_auth::sequencers`]), each with all its devices together
+//!   (`CommunityStore::word`). Every device has a chain, and a chain has at
+//!   most one **boundary pair** for `y`: consecutive statements `B` then
+//!   `A`, `B` not covering `y`, `A` covering it; when `A` starts its chain
+//!   and names nothing, `B` is "nothing". `B` covers the entry →
+//!   **before**; neither covers it → **after**; `A` covers both → a **tie**;
+//!   a missing head → **undecided**. Of what the devices say, one "after"
+//!   stands against everything else, then "undecided", then "before", then
+//!   a tie. A tie, or no pair at all: try the next sequencer. Ties all the
+//!   way down count as after; no pair at all is undecided. A statement that
+//!   doesn't list a log covers nothing in it, so "after" is decided as soon
+//!   as a pair without the entry exists, even before the entry arrives
+//!   anywhere.
 //! - Undecided → the entry is **pending**. Otherwise the author's standing
 //!   in "the state at its `auth_heads` plus every cut-off seen before it"
 //!   decides ([`pooch_auth::MembershipView::standing_in`]).
@@ -43,17 +47,23 @@
 //! statement is admitted only if its signature verifies and its signer is
 //! a sequencer, now or at the statement's own membership heads.
 //!
+//! **Nothing can be put in later.** The numbers of a chain have no gaps: `B`
+//! has the number right before `A`'s, or nothing is decided. The first
+//! statement of a new device names the last one that it knows of an earlier
+//! device, and has nothing to say about what that one covers.
+//!
 //! **Forks.** Two statements of one chain with one `seq` (`SameSeq`), or a
 //! later one whose heads don't include an earlier one's (`Rollback`), make
-//! the chain **forked**: it counts for nothing from then on, on every
-//! replica holding the evidence, and the evidence is kept and synced
-//! ([`CommunityStore::statement_forks`]). One statement is enough if its
+//! the chain **forked**. Its signer then counts for nothing, with all its
+//! devices, on every replica holding the evidence, and the evidence is kept
+//! and synced ([`CommunityStore::statement_forks`]); except at cut-offs that
+//! come after the device was taken away. One statement is enough if its
 //! heads in one log are ancestors of each other (`NotHeads`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use pooch_crypto::PublicKey;
-use pooch_wire::dag::CausalGraph;
+use pooch_wire::dag::{BitSet, CausalGraph};
 use pooch_wire::statement::{HeadsStatement, StatementDelta};
 use pooch_wire::{EntryId, Hash, IdentityId, LogId};
 
@@ -106,9 +116,9 @@ fn length(s: &HeadsStatement) -> usize {
 }
 
 /// Whether `s`, whose `prev` is `b`, can be a boundary with it: another
-/// state of the membership log, later in the same chain.
+/// state of the membership log, or the first word of a new device.
 fn is_step(b: &HeadsStatement, s: &HeadsStatement, community: &Hash) -> bool {
-    b.chain() == s.chain() && b.seq < s.seq && b.heads_of(community) != s.heads_of(community)
+    s.follows(b) && (s.seq == 1 || b.heads_of(community) != s.heads_of(community))
 }
 
 /// What [`CommunityStore::add_statement`] did with a statement.
@@ -186,9 +196,21 @@ pub enum Side {
     Undecided,
 }
 
+/// What a sequencer says about a cut-off and something else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Word {
+    /// Nothing: the next one is asked.
+    Nothing,
+    /// It had both at once: the next one is asked too.
+    Tie,
+    /// This, and nobody else is asked.
+    Is(Side),
+}
+
 /// A chain's boundary for one cut-off.
 pub(crate) enum Boundary<'a> {
-    /// No statement of the chain covers the cut-off yet.
+    /// No statement of the chain covers the cut-off yet, or an earlier
+    /// device's did, on which this chain builds.
     None,
     /// A statement needed to tell is missing here (a head, or the
     /// predecessor of the first statement covering the cut-off).
@@ -352,31 +374,32 @@ impl Book {
             checks.pop_first();
         }
         // Pairs: this statement's predecessor, and any held successor. A
-        // chain's first statement is a pair on its own (nothing before
-        // it), so it is pinned too: every boundary is then durable, and
+        // chain's first statement is pinned too, with the one of another
+        // device that it builds on: every boundary is then durable, and
         // replicas that hold different windows still decide alike.
         let mut pins = Vec::new();
-        let mine = s.heads_of(community);
-        if s.prev.is_none() {
-            pins.push(id);
+        if seq == 1 {
+            pins.push((chain, id));
         }
         if let Some(p) = s.prev
             && let Some(b) = self.held.get(&p)
-            && b.chain() == chain
-            && b.seq < seq
-            && b.heads_of(community) != mine
+            && is_step(b, &s, community)
         {
-            pins.extend([p, id]);
+            pins.extend([(b.chain(), p), (chain, id)]);
         }
-        let later = seqs_after(&self.chains, &chain, seq);
-        for a in later.filter_map(|a| self.held.get_key_value(a)) {
-            if a.1.prev == Some(id) && a.1.heads_of(community) != mine {
-                pins.extend([id, *a.0]);
+        let next = seqs_at(&self.chains, &chain, seq.saturating_add(1));
+        let firsts = self.chains.range(of_signer(&chain.0));
+        let firsts = firsts.flat_map(|(c, _)| seqs_at(&self.chains, c, 1));
+        for a in next.chain(firsts).filter_map(|a| self.held.get(a)) {
+            if a.prev == Some(id) && is_step(&s, a, community) {
+                pins.extend([(chain, id), (a.chain(), a.id())]);
             }
         }
         self.held.insert(id, s);
         self.loose.entry(chain).or_default().insert((seq, id));
-        self.pin(&chain, &pins);
+        for (chain, id) in pins {
+            self.pin(&chain, &[id]);
+        }
         true
     }
 
@@ -453,15 +476,14 @@ impl Book {
     }
 }
 
-/// The IDs in `chain` after `seq`.
-fn seqs_after<'a>(
+/// The IDs in `chain` with the number `seq`.
+fn seqs_at<'a>(
     chains: &'a BTreeMap<Chain, BTreeMap<u64, BTreeSet<Hash>>>,
     chain: &Chain,
     seq: u64,
-) -> impl Iterator<Item = &'a Hash> {
-    let seqs = chains.get(chain).into_iter();
-    let after = seqs.flat_map(move |s| s.range(seq.saturating_add(1)..));
-    after.flat_map(|(_, ids)| ids)
+) -> impl Iterator<Item = &'a Hash> + use<'a> {
+    let at = chains.get(chain).and_then(|s| s.get(&seq));
+    at.into_iter().flatten()
 }
 
 /// True if `node` is one of `heads` or in their causal past in `graph`.
@@ -534,7 +556,10 @@ impl CommunityStore {
     /// anchoring, and checked against the chain's other statements for
     /// forks. Entries' statuses may change.
     pub fn add_statement(&mut self, s: HeadsStatement) -> StatementAdded {
-        if s.community != self.community() || !s.verify() {
+        // The first has the number 1, and every other one names the one
+        // before it.
+        let has_place = s.seq == 1 || (s.seq > 1 && s.prev.is_some());
+        if s.community != self.community() || !has_place || !s.verify() {
             return StatementAdded::Bad;
         }
         if self.book().held.contains_key(&s.id()) {
@@ -729,16 +754,21 @@ impl CommunityStore {
             for s in ids.filter_map(|(_, ids)| book.held.get(ids.first()?)) {
                 let heads = s.heads_of(&community);
                 let mut pair = vec![s.id()];
-                if let Some(p) = s.prev {
-                    let before = book.held.get(&p);
-                    if before.is_none_or(|b| !is_step(b, s, &community)) {
-                        continue;
-                    }
-                    pair.push(p);
+                let before = s.prev.and_then(|p| book.held.get(&p));
+                let before = before.filter(|b| is_step(b, s, &community));
+                if let Some(b) = before {
+                    pair.push(b.id());
+                } else if s.seq != 1 {
+                    continue;
                 }
                 let stands = pair.iter().all(|id| standing.contains(id));
                 let mut by = BTreeSet::new();
                 if stands {
+                    if let Some(b) = before.filter(|_| s.seq == 1) {
+                        // Another device had stated these.
+                        let covered = view.closure(b.heads_of(&community));
+                        open.retain(|(n, _)| !covered.contains(*n));
+                    }
                     let covered = view.closure(heads);
                     open.retain(|(n, who)| {
                         let here = covered.contains(*n);
@@ -759,8 +789,10 @@ impl CommunityStore {
                 steps.push(Step { chain: c, pair, by });
             }
         }
-        // How many steps need each statement, and how long the chains are.
+        // How many steps need each statement, for which chain it was counted
+        // first, and how long the chains are.
         let mut needed: BTreeMap<Hash, usize> = BTreeMap::new();
+        let mut counted: BTreeMap<Hash, usize> = BTreeMap::new();
         let mut long: BTreeMap<usize, usize> = BTreeMap::new();
         let size = |id: &Hash| book.held.get(id).map_or(0, length);
         for s in &steps {
@@ -768,6 +800,7 @@ impl CommunityStore {
                 let n = needed.entry(*id).or_default();
                 *n += 1;
                 if *n == 1 {
+                    counted.insert(*id, s.chain);
                     *long.entry(s.chain).or_default() += size(id);
                 }
             }
@@ -778,7 +811,8 @@ impl CommunityStore {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     needed.remove(id);
-                    *long.entry(s.chain).or_default() -= size(id);
+                    let chain = counted.get(id).copied().unwrap_or(s.chain);
+                    *long.entry(chain).or_default() -= size(id);
                 }
             }
         };
@@ -900,8 +934,10 @@ impl CommunityStore {
     /// The boundary for membership node `y` on `chain`: the lowest-`seq`
     /// statement `A` covering `y`, with its predecessor `B`. `B` is `None`
     /// when `A` starts the chain (`prev` is `None`): nothing was stated
-    /// before it, so `B` covers nothing.
-    pub(crate) fn boundary(&self, chain: &Chain, y: usize) -> Boundary<'_> {
+    /// before it, so `B` covers nothing. If `A` is a device's first and `B`,
+    /// of another device, covers `y` as well, this chain has nothing to say
+    /// about `y`: the other one has.
+    fn boundary(&self, chain: &Chain, y: usize) -> Boundary<'_> {
         let book = self.book();
         let community = self.community();
         let Some(seqs) = book.chains.get(chain) else {
@@ -925,12 +961,13 @@ impl CommunityStore {
                 // Its predecessor will come with it (sync keeps pairs).
                 return Boundary::Unknown;
             };
-            if b.chain() != *chain || b.seq >= a.seq {
-                // A malformed link: the signer broke its own chain.
+            if !a.follows(b) {
+                // The signer broke its own chain.
                 return Boundary::Unknown;
             }
             return match self.covers(b, &community, y) {
                 Some(false) => Boundary::Pair(Some(b), a),
+                Some(true) if a.seq == 1 => Boundary::None,
                 // The lowest held statement covering `y` follows one that
                 // also does: that one was trimmed or is missing.
                 Some(true) | None => Boundary::Unknown,
@@ -939,47 +976,79 @@ impl CommunityStore {
         Boundary::None
     }
 
+    /// What `signer` says about the membership entry at node `y` and
+    /// something else, all its devices together. `at_y` is the past of `y`,
+    /// with `y`. `asked` is what one pair (`B`, `A`) that is the boundary of
+    /// `y` says.
+    ///
+    /// - A signer of whom two statements contradict each other says nothing,
+    ///   unless the device that signed them had been taken away before `y`.
+    /// - One "after" of any device is the answer, whatever the others say.
+    ///   So nothing that it states later makes a "before" of it.
+    pub(crate) fn word<'a>(
+        &'a self,
+        signer: &IdentityId,
+        y: usize,
+        at_y: &BitSet,
+        asked: impl Fn(Option<&'a HeadsStatement>, &'a HeadsStatement) -> Word,
+    ) -> Word {
+        let (view, book) = (self.membership(), self.book());
+        let (graph, ids) = (view.graph(), view.identities());
+        let community = self.community();
+        let mut forked = book.forks.range(of_signer(signer)).map(|(c, _)| c);
+        if forked.any(|c| !ids.device_gone(signer, &c.1, at_y)) {
+            return Word::Nothing;
+        }
+        let mut out = Word::Nothing;
+        for chain in book.open_chains(signer) {
+            let said = match self.boundary(&chain, y) {
+                Boundary::None => continue,
+                Boundary::Unknown => Word::Is(Side::Undecided),
+                Boundary::Pair(b, a) => {
+                    let signed_at = graph.closure_of_ids(a.heads_of(&community));
+                    if !ids.device_valid_in(signer, &chain.1, &signed_at) {
+                        continue;
+                    }
+                    asked(b, a)
+                }
+            };
+            out = match (out, said) {
+                (_, Word::Is(Side::After)) => return said,
+                (Word::Is(Side::Undecided), _) | (_, Word::Nothing) => out,
+                (_, Word::Is(Side::Undecided)) => said,
+                (Word::Is(Side::Before), _) => out,
+                _ => said,
+            };
+        }
+        out
+    }
+
     /// Was the entry at `node` of `log` seen before or after the
     /// membership entry at node `y`? See the module docs.
     pub(crate) fn side(&self, y: usize, log: &LogId, node: usize) -> Side {
         let view = self.membership();
         let graph = view.graph();
-        let community = self.community();
         let mut at_y = graph.past(y).clone();
         at_y.insert(y);
         let order = pooch_auth::sequencers(view, &view.state_in(&at_y));
-        let book = self.book();
+        let asked = |b: Option<&HeadsStatement>, a: &HeadsStatement| {
+            let before = match b {
+                Some(b) => self.covers(b, log, node),
+                None => Some(false),
+            };
+            match (before, self.covers(a, log, node)) {
+                (Some(true), _) => Word::Is(Side::Before),
+                (Some(false), Some(false)) => Word::Is(Side::After),
+                (Some(false), Some(true)) => Word::Tie,
+                (None, _) | (Some(false), None) => Word::Is(Side::Undecided),
+            }
+        };
         let mut tie = false;
         for signer in order {
-            let chains = book
-                .chains
-                .range((signer, PublicKey([0; 32]))..=(signer, PublicKey([0xff; 32])));
-            for (chain, _) in chains {
-                if book.forks.contains_key(chain) {
-                    continue;
-                }
-                let (b, a) = match self.boundary(chain, y) {
-                    Boundary::None => continue,
-                    Boundary::Unknown => return Side::Undecided,
-                    Boundary::Pair(b, a) => (b, a),
-                };
-                let signed_at = graph.closure_of_ids(a.heads_of(&community));
-                if !view
-                    .identities()
-                    .device_valid_in(&chain.0, &chain.1, &signed_at)
-                {
-                    continue;
-                }
-                let before = match b {
-                    Some(b) => self.covers(b, log, node),
-                    None => Some(false),
-                };
-                match (before, self.covers(a, log, node)) {
-                    (Some(true), _) => return Side::Before,
-                    (Some(false), Some(false)) => return Side::After,
-                    (Some(false), Some(true)) => tie = true,
-                    (None, _) | (Some(false), None) => return Side::Undecided,
-                }
+            match self.word(&signer, y, &at_y, asked) {
+                Word::Nothing => {}
+                Word::Tie => tie = true,
+                Word::Is(side) => return side,
             }
         }
         if tie { Side::After } else { Side::Undecided }
@@ -1025,8 +1094,10 @@ impl CommunityStore {
                 if !book.pinned.contains(id) {
                     continue;
                 }
-                let Some(p) = s.prev else {
+                if s.seq == 1 {
                     ids.insert(*id);
+                }
+                let Some(p) = s.prev else {
                     continue;
                 };
                 let before = book.held.get(&p).filter(|b| {
@@ -1061,6 +1132,45 @@ impl CommunityStore {
             .flat_map(|(_, ids)| ids.iter())
             .filter_map(|id| book.held.get(id))
             .max_by_key(|s| (s.seq, s.id()))
+    }
+
+    /// What the first statement of `device` builds on: of the last
+    /// statements of `signer`'s other devices, the one that covers most of
+    /// the membership log.
+    pub fn statement_before(
+        &self,
+        signer: &IdentityId,
+        device: &PublicKey,
+    ) -> Option<&HeadsStatement> {
+        let (view, community) = (self.membership(), self.community());
+        let others = self.book().open_chains(signer).into_iter();
+        let others = others.filter(|c| c.1 != *device);
+        let last = others.filter_map(|c| self.latest_statement_of(&c.1));
+        last.max_by_key(|s| (view.closure(s.heads_of(&community)).len(), s.id()))
+    }
+
+    /// What the statement after `last` names as its `step`: `last` if that
+    /// one was the first to cover some cut-off, or else what `last` names.
+    /// All of those are let go of after everything else, so the line of them
+    /// doesn't break.
+    pub fn step_after(&self, last: &HeadsStatement) -> Option<Hash> {
+        let community = self.community();
+        let heads = last.heads_of(&community);
+        let before = last.prev.and_then(|p| self.statement(&p));
+        let before = before.map_or(&[][..], |b| b.heads_of(&community));
+        // If `prev` isn't kept, nothing had changed since.
+        if last.prev.is_some() && (before.is_empty() || before == heads) {
+            return last.step;
+        }
+        let view = self.membership();
+        let (old, new) = (view.closure(before), view.closure(heads));
+        let first = |n: usize| new.contains(n) && !old.contains(n);
+        let cut_offs = view.all_cut_offs();
+        if cut_offs.iter().any(|(n, _)| first(*n)) {
+            Some(last.id())
+        } else {
+            last.step
+        }
     }
 
     /// Chains found forked, with their evidence.

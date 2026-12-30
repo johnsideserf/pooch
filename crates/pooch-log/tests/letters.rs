@@ -141,23 +141,6 @@ fn what_waited_before_the_removal_counts_and_nothing_else() {
     assert_eq!(t.phones(t.removed, Some(other(9))), Standing::Refused);
 }
 
-/// The server left a number free, and signs a statement as if from before
-/// the removal once the thief has written something.
-#[test]
-fn a_statement_slipped_in_later_counts_for_nothing() {
-    let mut t = theft();
-    let server = dup(&t.server);
-    let (first, gone) = (t.before, t.removed);
-    let s1 = t.states(&server, 1, None, None, first, other(1));
-    let s9 = t.states(&server, 9, Some(&s1), Some(&s1), gone, other(9));
-    let forged = t.states(&server, 5, Some(&s1), Some(&s1), first, ROOT);
-    assert_eq!(t.phones(gone, Some(ROOT)), Standing::Refused);
-    // Nor if a later one leads back to it.
-    let later = t.w.identity(40, &[gone]).id;
-    t.states(&server, 10, Some(&s9), Some(&forged), later, other(10));
-    assert_eq!(t.phones(gone, Some(ROOT)), Standing::Refused);
-}
-
 /// Two statements with one number prove that the server lies.
 #[test]
 fn a_second_line_makes_the_server_count_for_nothing() {
@@ -184,6 +167,70 @@ fn only_a_server_can_say_that_something_waited() {
     let a1 = t.states(&alice, 1, None, None, first, other(1));
     t.states(&alice, 2, Some(&a1), Some(&a1), gone, ROOT);
     assert_eq!(t.phones(gone, Some(ROOT)), Standing::Waits);
+}
+
+/// The letter waited when somebody else's device was removed. Many people
+/// joined since, in a community with very long lists, and then the phone was
+/// removed. Statements in between are let go of. If each led to the one
+/// before it, the line would be broken.
+#[test]
+#[ignore = "hashes two gigabytes; run it in a release build"]
+fn a_long_line_doesnt_break() {
+    for by_the_rule in [true, false] {
+        let mut t = theft();
+        let (server, alice) = (dup(&t.server), dup(&t.alice));
+        let (c, tablet) = (t.w.community, alice.device(33));
+        let has = t.w.add_device(&alice, &tablet, &[t.before]);
+        let first_removal = t.w.remove_device(&alice, &tablet, &[has]);
+        let mut heads = vec![vec![has], vec![first_removal]];
+        let mut on = first_removal;
+        for n in 0..45 {
+            on = t.w.identity(100 + n, &[on]).id;
+            heads.push(vec![on]);
+        }
+        heads.push(vec![on, t.removed]);
+        let thread = Hash([1; 32]);
+        let long: Vec<Hash> = (0..800_000_u32)
+            .map(|n| {
+                let mut b = [2; 32];
+                b[1..5].copy_from_slice(&n.to_be_bytes());
+                Hash(b)
+            })
+            .collect();
+        let mut last: Option<HeadsStatement> = None;
+        let empty = t.w.store.clone();
+        for (n, heads) in heads.into_iter().enumerate() {
+            let logs = vec![
+                LogHeads { log: c, heads },
+                LogHeads {
+                    log: thread,
+                    heads: long.clone(),
+                },
+            ];
+            let prev = last.as_ref().map(HeadsStatement::id);
+            let step = last.as_ref().and_then(|l| t.w.store.step_after(l));
+            let step = if by_the_rule { step } else { prev };
+            let mail = if n == 1 { ROOT } else { other(9) };
+            let at = (n as u64 + 1, prev, step);
+            let s = HeadsStatement::sign_with_mail(&server.key, c, server.id, at, mail, logs);
+            t.w.store.add_statement(s.clone());
+            last = Some(s);
+        }
+        assert!(t.w.store.statements().count() < 45, "some are gone");
+        assert!(t.w.store.statement_forks().is_empty());
+        // Whoever starts anew, or syncs, has only what is kept for good.
+        let kept: Vec<HeadsStatement> = t.w.store.statements().cloned().collect();
+        t.w.store = empty;
+        for s in kept {
+            t.w.store.add_statement(s);
+        }
+        let stands = t.phones(t.removed, Some(ROOT));
+        if by_the_rule {
+            assert_eq!(stands, Standing::Counts);
+        } else {
+            assert_eq!(stands, Standing::Waits, "this test tests nothing");
+        }
+    }
 }
 
 /// What is in between may arrive later. Until then nothing is decided.

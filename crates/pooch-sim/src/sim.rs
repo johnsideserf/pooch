@@ -44,6 +44,7 @@ use pooch_wire::body::{
     DeviceChange, DmOpen, MemberAdd, MemberRemove, Message as Msg, Role as Rank, RoleSet, Scope,
     ServerList, Unban,
 };
+use pooch_wire::statement::HeadsStatement;
 use pooch_wire::{CommunityId, EntryId, IdentityId, LogId, SignedEntry};
 
 use crate::adversary::{Adversary, Attack};
@@ -765,7 +766,7 @@ impl Sim {
         &self,
         kind: NodeKind,
         direct: bool,
-        first_seq: u64,
+        stated: u64,
         signer: Option<(IdentityId, pooch_crypto::SigningKey)>,
     ) -> NodeConfig {
         let mut cfg = match kind {
@@ -789,7 +790,7 @@ impl Sim {
                 .with_direct(direct)
                 .with_role(Role::Agent),
         };
-        cfg.first_statement_seq = first_seq;
+        cfg.stated = stated;
         cfg.with_max_frame(self.max_frame)
             .with_limits(self.limits.clone())
     }
@@ -1437,7 +1438,7 @@ impl Sim {
             self.lost.push((name.into(), self.tick));
         }
         // Its statement counter is device state too, so a restarted signer
-        // never reuses a `seq` (its chain starts again without `prev`).
+        // never reuses a `seq`: it waits until it has its last one back.
         let seq = self.nodes[i].views.first().map_or(0, |v| v.statement_seq());
         let fresh = lose.then(|| {
             let signer = Self::signer_of(self.nodes[i].author.as_ref());
@@ -1486,8 +1487,8 @@ impl Sim {
 
     /// Turns the server malicious: from now on it keeps one view per group
     /// of members, shows each group only its own view, and each view
-    /// refuses entries written by the other groups. View `k` numbers its
-    /// statements from its current `seq` plus `seq_jump[k]`.
+    /// refuses entries written by the other groups. View `k` leaves out
+    /// `seq_jump[k]` numbers of its statements first.
     pub fn fork_server(&mut self, groups: &[&[&str]], seq_jump: &[u64]) -> Result<(), SimError> {
         let s = self.idx("server")?;
         self.trace
@@ -1497,15 +1498,29 @@ impl Sim {
             .first()
             .ok_or_else(|| SimError::NoAuthor("server".into()))?;
         let store = base.store().clone();
-        let seq = base.last_statement().map_or(0, |st| st.seq);
+        let last = base.last_statement().cloned();
         let mut views = Vec::new();
         let mut view_of = BTreeMap::new();
         let mut members_of: Vec<BTreeSet<IdentityId>> = Vec::new();
         for (k, g) in groups.iter().enumerate() {
             let jump = seq_jump.get(k).copied().unwrap_or(0);
+            let mut store = store.clone();
+            if let Some(s) = last.as_ref().filter(|_| jump > 0) {
+                let logs = s.logs.iter().map(|l| (**l).clone()).collect();
+                let (seq, prev) = (s.seq + jump, Some(s.id()));
+                let key = key_from(&self.server_label());
+                store.add_statement(HeadsStatement::sign(
+                    &key,
+                    s.community,
+                    s.signer,
+                    seq,
+                    prev,
+                    logs,
+                ));
+            }
             views.push(SyncNode::from_store(
-                self.config_for(NodeKind::Server, true, seq + jump, None),
-                store.clone(),
+                self.config_for(NodeKind::Server, true, 0, None),
+                store,
             ));
             let mut ids = BTreeSet::new();
             for n in *g {

@@ -642,8 +642,8 @@ fn a_forked_server_doesnt_stop_the_app_from_signing() {
     let last = t.c.host.node().last_statement().unwrap().clone();
     let key = t.c.host.profile().device.duplicate();
     let logs: Vec<_> = last.logs.iter().map(|l| (**l).clone()).collect();
-    for prev in [Some(last.id()), None] {
-        let (c, seq) = (last.community, last.seq + 5);
+    for prev in [Some(last.id()), last.prev] {
+        let (c, seq) = (last.community, last.seq + 1);
         let s = HeadsStatement::sign(&key, c, last.signer, seq, prev, logs.clone());
         let stated = Sync::Statement(Box::new(StatementDelta::new(&s, None)));
         let frame = Frame::new([vec![CH_SYNC], stated.encode()].concat()).unwrap();

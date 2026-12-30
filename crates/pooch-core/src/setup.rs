@@ -156,6 +156,7 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
             quic_port,
             bind_ip: setup.bind_ip.to_string(),
             stmt_seq_reserved: 0,
+            statements_lost: false,
             settings: setup.settings.clone(),
             backup_relay: setup.backup_relay.clone(),
             port_mapping: setup.port_mapping,

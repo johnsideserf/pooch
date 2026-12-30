@@ -23,12 +23,14 @@
 //!    written after the change.
 //!
 //! **Why a statement from before the change can't be made later.** The one
-//! that covers the change first is the one that decides in channels too. It
-//! names the last earlier one in which the membership log changed (`step`),
-//! that one the next, and so on, all by their hashes. A statement that isn't
-//! on that line counts for nothing, whatever number it has. And a server
-//! that signs a second line has two statements with one number: the proof
-//! that it can't be believed.
+//! that covers the change first is the one that decides in channels too, and
+//! nothing can be put before it any more ([`crate::anchor`]). It names the
+//! last earlier one that covered such a change first (`step`), that one the
+//! next, and so on, all by their hashes. A statement that isn't on that line
+//! counts for nothing. And a server that signs a second line has two
+//! statements with one number: the proof that it can't be believed, for
+//! whoever gets both. Apps connect only to the server, so one that shows
+//! different people different lines isn't found out today.
 //!
 //! What stays possible is what is possible in channels. A server can hide a
 //! removal from somebody, and until it signs the statement that covers it,
@@ -39,7 +41,7 @@ use pooch_wire::dag::BitSet;
 use pooch_wire::statement::HeadsStatement;
 use pooch_wire::{EntryId, Hash, IdentityId};
 
-use crate::anchor::{Boundary, Chain, Side};
+use crate::anchor::{Side, Word};
 use crate::store::CommunityStore;
 
 /// What there is to know about a letter, besides what it says.
@@ -115,23 +117,13 @@ impl CommunityStore {
     /// `y`, the first one decides that has a statement for it.
     fn waited(&self, y: usize, root: &Hash) -> Side {
         let view = self.membership();
-        let graph = view.graph();
-        let community = self.community();
-        let mut at_y = graph.past(y).clone();
+        let mut at_y = view.graph().past(y).clone();
         at_y.insert(y);
         let state = view.state_in(&at_y);
         for signer in state.servers.iter().filter(|s| state.is_member(s)) {
-            for chain in self.book().open_chains(signer) {
-                let a = match self.boundary(&chain, y) {
-                    Boundary::None => continue,
-                    Boundary::Unknown => return Side::Undecided,
-                    Boundary::Pair(_, a) => a,
-                };
-                let signed_at = graph.closure_of_ids(a.heads_of(&community));
-                let ids = view.identities();
-                if ids.device_valid_in(&chain.0, &chain.1, &signed_at) {
-                    return self.on_the_line(&chain, a, root);
-                }
+            let asked = |_: Option<_>, a| Word::Is(self.on_the_line(a, root));
+            if let Word::Is(side) = self.word(signer, y, &at_y, asked) {
+                return side;
             }
         }
         Side::Undecided
@@ -139,7 +131,7 @@ impl CommunityStore {
 
     /// Whether `a`, or one of the statements that it leads back to, carries
     /// `root`.
-    fn on_the_line(&self, chain: &Chain, a: &HeadsStatement, root: &Hash) -> Side {
+    fn on_the_line(&self, a: &HeadsStatement, root: &Hash) -> Side {
         let mut s = a;
         loop {
             if s.mail == *root {
@@ -149,8 +141,9 @@ impl CommunityStore {
                 return Side::After;
             };
             match self.statement(&step) {
-                Some(b) if b.chain() == *chain && b.seq < s.seq => s = b,
-                // The signer broke its own chain.
+                // Also one of an earlier device. No loop: each names the
+                // next by its hash.
+                Some(b) if b.signer == s.signer => s = b,
                 Some(_) => return Side::After,
                 None => return Side::Undecided,
             }

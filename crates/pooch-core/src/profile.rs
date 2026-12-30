@@ -97,9 +97,11 @@ pub struct HostConfig {
     pub quic_port: u16,
     /// IP to bind; "0.0.0.0" normally, "127.0.0.1" for local tests.
     pub bind_ip: String,
-    /// Statement sequence numbers below this are used; the next run starts
-    /// here.
+    /// No statement has a higher number than this.
     pub stmt_seq_reserved: u64,
+    /// The file of its statements was gone at a start, and it has signed
+    /// none since.
+    pub statements_lost: bool,
     /// The setup answers.
     pub settings: Settings,
     /// A member-run backup relay, if configured (ladder step 2).
@@ -285,6 +287,8 @@ pub struct Profile {
     log: FileLog,
     /// Spike 8: heads statements kept durably, by statement ID.
     statements: KvStore,
+    /// Changes to them that couldn't be written yet.
+    unwritten: Vec<StatementChange>,
     lock: Option<ProfileLock>,
     /// Set if a torn tail was cut off when opening the log.
     pub repair: Option<Repair>,
@@ -377,6 +381,7 @@ impl Profile {
             transport_secret: keys.transport,
             log,
             statements,
+            unwritten: Vec::new(),
             lock: Some(lock),
             repair: None,
         };
@@ -409,6 +414,7 @@ impl Profile {
                 transport_secret,
                 log: opened.log,
                 statements,
+                unwritten: Vec::new(),
                 lock: Some(lock),
                 repair: opened.repair,
             },
@@ -417,12 +423,17 @@ impl Profile {
     }
 
     /// Spike 8: records changes to the statements the store keeps, in one
-    /// transaction. Call before sending anything that depends on them.
-    pub fn persist_statements(&mut self, changes: &[StatementChange]) -> Result<(), CoreError> {
-        if changes.is_empty() {
+    /// transaction. Call before sending anything that depends on them: a
+    /// signer that sent a statement and has lost it uses its number again,
+    /// and looks like a liar. So what couldn't be written is tried again,
+    /// and nothing may go out before that.
+    pub fn persist_statements(&mut self, changes: Vec<StatementChange>) -> Result<(), CoreError> {
+        self.unwritten.extend(changes);
+        if self.unwritten.is_empty() {
             return Ok(());
         }
-        let ops = changes
+        let ops = self
+            .unwritten
             .iter()
             .map(|c| match c {
                 StatementChange::Keep(d) => KvOp::Put(d.id().0.to_vec(), d.encode()),
@@ -430,6 +441,7 @@ impl Profile {
             })
             .collect();
         self.statements.commit(ops)?;
+        self.unwritten.clear();
         Ok(())
     }
 

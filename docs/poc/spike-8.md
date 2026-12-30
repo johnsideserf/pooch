@@ -26,16 +26,17 @@ dimmed, as **Pending** for a moment.
 ### Words
 
 - A **statement** is what a sequencer signs: its heads for every log, a
-  sequence number, and (new in spike 8) who signed it and the statement
-  before it in its own chain (`prev`). One signing device of one identity
-  makes one **chain**.
+  number, who signed it, and the statement before it (`prev`). One signing
+  device of one identity makes one **chain**. Its numbers start at 1 and
+  have no gaps. The first statement of a new device names as `prev` the last
+  one that it knows of another device of the same identity, if there is one.
 - A statement **covers** an entry if the entry is one of the statement's
   heads for its log, or in their causal past within that log. A statement
   that doesn't list a log covers nothing in it.
 - **Sequencers** are the same list, in the same order, as the MLS
   sequencer priority of spike 4 (protocol-outline §7.4): the servers in
   `server_list` order, then the owner and the admins by rank, ties by
-  seniority. Two devices of one identity: the lower device key first.
+  seniority. All devices of one identity are asked together.
 - A **cut-off** is a membership entry that changes whether someone may
   post: a ban, an unban or a (re-)add of the author; a `device_remove` or
   `device_add` of the signing device; an agent's pause or mute, on or
@@ -43,8 +44,10 @@ dimmed, as **Pending** for a moment.
 - A **boundary pair** for a cut-off `y` on a chain is the first statement
   `A` of that chain that covers `y`, and the statement `B` before it
   (`A.prev`), which doesn't. `B` is "everything this sequencer had seen
-  just before it saw `y`". If `A` is the first statement of its chain,
-  `B` is "nothing".
+  just before it saw `y`". `B` has the number right before `A`'s, or `A` is
+  the first of its device and `B` is another device's. If `A` names no
+  statement before it, `B` is "nothing". If `A` is the first of its device
+  and `B` covers `y` too, this chain has nothing to say about `y`.
 
 ### Which entries are anchored
 
@@ -63,19 +66,27 @@ only ever adds rejections.
 
 For one cut-off `y` and one entry `E`, walk the sequencers in priority
 order as they were at `y` (the server list and roles in `y`'s causal
-past, plus `y`), skipping chains that are forked (below), and use the
-first chain that has a boundary pair `(B, A)` for `y`:
+past, plus `y`), skipping those of whom a chain is forked (below). A chain
+that has a boundary pair `(B, A)` for `y` says:
 
-1. `B` covers `E`: **E was seen before y**. Done.
-2. Neither `B` nor `A` covers `E`: **E was seen after y**. Done. (This
+1. `B` covers `E`: **E was seen before y**.
+2. Neither `B` nor `A` covers `E`: **E was seen after y**. (This
    can be decided before `E` has reached anyone: neither statement lists
    it.)
 3. `A` covers both: a **tie**. This chain saw both in one step (for
    example, it was offline and caught up on both at once), so it says
-   nothing about their order. Try the next sequencer.
-4. A head that `B` or `A` lists for `E`'s log is not stored here, or `A`'s
-   predecessor isn't held: **undecided** for now. Stop (don't fall
-   through, or replicas holding fewer entries would decide differently).
+   nothing about their order.
+4. A head that `B` or `A` lists for `E`'s log is not stored here, `A`'s
+   predecessor isn't held, or `A` doesn't follow it: **undecided** for now
+   (falling through would make replicas holding fewer entries decide
+   differently).
+
+A sequencer with several devices has several chains. One "after" is its
+answer, whatever the others say; otherwise one "undecided"; otherwise one
+"before"; otherwise a tie. After a tie, or if no chain of it has a pair, the
+next sequencer is asked. A new device can therefore take nothing back that an
+earlier one had stated, and a chain that was left can't be finished later to
+say something else.
 
 A chain whose signing device was not valid at `A`'s membership heads is
 skipped. If the walk ends after at least one tie, `E` counts as **after**
@@ -124,13 +135,15 @@ in the ban (sim test `rejoin_after_ban`).
 
 - Signed by a device that is valid in its identity at the statement's own
   membership heads, of an identity that is a sequencer at `y`.
-- Not from a **forked** chain: two statements with one sequence number,
-  or a later statement that drops a head an earlier one listed (spike 2's
-  `SameSeq` and `Rollback`). A forked chain counts for nothing, for every
-  cut-off, on every replica that holds the evidence; the fork is surfaced
-  (the existing fork proofs, plus the store's own list, which is synced).
-  Entries it would have decided fall to the next sequencer, or stay
-  pending.
+- Not from an identity with a **forked** chain: two statements with one
+  number, or a later statement that drops a head an earlier one listed
+  (spike 2's `SameSeq` and `Rollback`). It counts for nothing then, with all
+  its devices, for every cut-off, on every replica that holds the evidence;
+  the fork is surfaced (the existing fork proofs, plus the store's own list,
+  which is synced). Entries it would have decided fall to the next sequencer,
+  or stay pending. Exception: a fork by a device that had been taken away
+  before the cut-off, so that whoever has an old machine can't silence the
+  new one.
 
 ### How statements are kept and synced
 
@@ -156,9 +169,10 @@ in the ban (sim test `rejoin_after_ban`).
   500 ms, without a server session) or once the server's chain is proven
   forked, as §7.4's fallback sequencers. Members and agents never sign.
 - **A signer never contradicts its own chain:** it chains to its own last
-  statement, and if it has lost its store it waits until sync gives back
-  what its last statement listed. Otherwise an honest admin restarting
-  from scratch would look like a fork.
+  statement, writes each one to disk before it sends it, and if it has lost
+  its store it waits until sync gives back its last statement and what that
+  one listed. Otherwise an honest admin restarting from scratch would look
+  like a fork.
 - **The host persists its statements** next to its store
   (`statements.kv`), before sending anything that depends on them; so do
   members, for the statements they keep.
@@ -280,13 +294,16 @@ so B's order still decides.
   statements arrive.
 
 **Can't:**
-- Make a backdated entry from a stopped actor accepted after a stop it
-  already anchored: its own earlier statement proves the stop came first.
-  To pretend otherwise it must sign a statement that drops what it
-  already listed (`Rollback`) or two with one number (`SameSeq`). Whoever
-  gets both has the proof; a forked chain then counts for nothing, and the
-  admins sequence instead. But apps connect only to the server, so one that
-  shows each member only one of the two isn't caught today.
+- Make somebody who has its statement on a stop accept an entry that a
+  stopped actor writes after that. Its own statement proves the stop came
+  first. Its numbers have no gaps, so another one that covers the stop first
+  is a second one with the same number (`SameSeq`) or drops what an earlier
+  one listed (`Rollback`), and what another device of the server says changes
+  nothing. Whoever gets both has the proof; the server then counts for
+  nothing, and the admins sequence instead. **But apps connect only to the
+  server, so one that shows each member only one of the two isn't caught
+  today.** What it had in the same step as the stop (a tie) it can still call
+  "before" later with another device; it could have done so at the time.
 - Use forked statements to decide anything, on any replica that has the
   evidence (sim test `an_equivocating_servers_chain_decides_nothing`).
 - Forge statements for another sequencer, or entries for anyone.
@@ -294,6 +311,14 @@ so B's order still decides.
 
 ## Trade-offs
 
+- **A signer with several devices is as strict as its strictest.** If an
+  owner's phone and laptop both sign without a server, and one had a post
+  before a stop and the other after it, the post is rejected. The other way
+  round, anybody with a second device could take back what the first one
+  stated.
+- **A server put back from an old copy goes on as a new device.** What the old
+  one stated since the copy counts again once somebody brings it. A post that
+  the new device lacks when it first states a stop counts as after it.
 - **A genuine late post can be lost.** An agent's post written before a
   pause but delivered after it (an offline outbox) is rejected. The
   community can't tell it from a backdated one; that is the price

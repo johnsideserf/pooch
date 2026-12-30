@@ -1442,7 +1442,7 @@ impl MemberCore {
 
     pub(crate) fn persist(&mut self) -> Result<(), CoreError> {
         let changes = self.node.take_statement_changes();
-        self.profile.persist_statements(&changes)?;
+        self.profile.persist_statements(changes)?;
         let new = self.node.take_inserted();
         if !new.is_empty() {
             self.profile.persist(&new)?;
