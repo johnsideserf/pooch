@@ -61,7 +61,7 @@ pub(crate) mod shelf;
 #[cfg(test)]
 mod tests;
 
-pub use bag::{Private, PrivateState, PrivateView, Unsent};
+pub use bag::{Private, PrivateState, PrivateView, Shown, Unsent};
 pub use desk::MailLimits;
 
 use pooch_crypto::PublicKey;

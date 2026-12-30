@@ -7,7 +7,11 @@
 //!
 //! ```text
 //! private.kv (owner-only)
-//! l/<letter>        a letter, yours or theirs, as it was signed
+//! l/<letter>        [arrived_ms, deleted, bytes]: a letter, yours or
+//!                   theirs, as it was signed. Of a deleted one everything
+//!                   but what it said stays: the ID, so that it can't come
+//!                   back when somebody hands it over once more, and its
+//!                   place
 //! q/<item:u64be>    [other, text, queued_ms, reason / null]: not signed yet
 //! p/<letter>        [sent, written_ms, reason / null,
 //!                    [[device, own, [run, n, envelope] / null]…]]:
@@ -43,7 +47,8 @@ use pooch_wire::codec::{Dec, Enc};
 use pooch_wire::{EntryId, Hash, IdentityId, WireError};
 
 use super::letter::{
-    Letter, LetterId, MAX_PARENTS, Signed, conversation, envelope_info, join, pad, split, unpad,
+    Content, Letter, LetterId, MAX_HEADS, MAX_PARENTS, MAX_TEXT, Signed, conversation,
+    devices_hash, envelope_info, join, pad, split, unpad,
 };
 use super::{EnvelopeId, KEEP_DAYS, MailMsg, NotTaken};
 use crate::Out;
@@ -51,7 +56,6 @@ use crate::error::CoreError;
 use crate::group::Kill;
 use crate::member::{AuthState, CoreEvent, MemberCore};
 use crate::outbox::Waiting;
-use crate::send::MAX_BODY_BYTES;
 
 /// File name in a member profile.
 pub const FILE: &str = "private.kv";
@@ -77,6 +81,18 @@ pub enum PrivateState {
     NotSent(String),
 }
 
+/// What there is to see of a letter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// Its text.
+    Text(String),
+    /// It was deleted here.
+    Deleted,
+    /// It was written with a newer version of Pooch, and this one can't show
+    /// it. It stays, and a newer version will.
+    NeedsNewer,
+}
+
 /// A message in a conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateMessage {
@@ -86,10 +102,58 @@ pub struct PrivateMessage {
     pub author: IdentityId,
     /// The author's clock (ms).
     pub ts: u64,
-    /// The text.
-    pub text: String,
+    /// When it came to this device, by its clock (ms). For one of your own:
+    /// when it was signed.
+    pub arrived: u64,
+    /// What it says.
+    pub shown: Shown,
     /// `None` for one that this device didn't write.
     pub state: Option<PrivateState>,
+}
+
+/// A letter that is kept.
+#[derive(Clone, Debug)]
+struct Kept {
+    letter: Letter,
+    arrived: u64,
+    /// What it said is gone from this device.
+    deleted: bool,
+}
+
+impl Kept {
+    fn shown(&self) -> Shown {
+        match &self.letter.content {
+            _ if self.deleted => Shown::Deleted,
+            Content::Message { text } => Shown::Text(text.clone()),
+            Content::Unknown { .. } => Shown::NeedsNewer,
+        }
+    }
+
+    fn encode(arrived: u64, deleted: bool, bytes: &[u8]) -> Vec<u8> {
+        let mut e = Enc::new();
+        e.array(3).u64(arrived).bool(deleted).bytes(bytes);
+        e.into_bytes()
+    }
+
+    fn decode(b: &[u8]) -> Result<(Kept, &[u8]), WireError> {
+        let mut d = Dec::new(b);
+        d.array_of(3)?;
+        let (arrived, deleted) = (d.u64()?, d.bool()?);
+        let bytes = d.bytes()?;
+        let letter = if deleted {
+            Letter::read(bytes)?
+        } else {
+            let s = Signed::restore(bytes);
+            let s = s.map_err(|_| WireError::Shape("not a letter".into()))?;
+            s.into_parts().1
+        };
+        let k = Kept {
+            letter,
+            arrived,
+            deleted,
+        };
+        Ok((k, bytes))
+    }
 }
 
 /// One of yours that isn't signed yet.
@@ -157,7 +221,7 @@ enum Came {
 /// The private messages of a member profile.
 pub struct Private {
     kv: KvStore,
-    letters: BTreeMap<LetterId, Signed>,
+    letters: BTreeMap<LetterId, Kept>,
     talks: BTreeMap<Hash, BTreeSet<LetterId>>,
     /// Letters that nothing here follows, by conversation.
     ends: BTreeMap<Hash, BTreeSet<LetterId>>,
@@ -313,8 +377,9 @@ impl Private {
             (p.missed, p.tally) = read().map_err(bad)?;
         }
         let mut letters = Vec::new();
-        for (_, v) in p.kv.scan(b"l/") {
-            letters.push(Signed::decode(v).map_err(bad)?);
+        for (k, v) in p.kv.scan(b"l/") {
+            let id = Hash::from_slice(&k[2..]).unwrap_or(Hash::ZERO);
+            letters.push((id, Kept::decode(v).map_err(bad)?.0));
         }
         for (k, v) in p.kv.scan(b"q/") {
             let item = Item::decode(v).map_err(bad)?;
@@ -325,8 +390,8 @@ impl Private {
             let id = Hash::from_slice(&k[2..]).unwrap_or(Hash::ZERO);
             posts.push((id, Post::decode(v).map_err(bad)?));
         }
-        for l in letters {
-            p.know(l);
+        for (id, l) in letters {
+            p.know(id, l);
         }
         for (id, post) in posts {
             if post.stops.iter().all(|s| s.own) && !post.sent && post.failed.is_none() {
@@ -337,24 +402,56 @@ impl Private {
         Ok(p)
     }
 
-    fn know(&mut self, l: Signed) {
-        let talk = l.letter().conversation();
+    fn know(&mut self, id: LetterId, l: Kept) {
+        let talk = l.letter.talk;
         let ends = self.ends.entry(talk).or_default();
-        for parent in &l.letter().parents {
+        for parent in &l.letter.parents {
             ends.remove(parent);
             self.followed.insert(*parent);
         }
-        if !self.followed.contains(&l.id()) {
-            ends.insert(l.id());
+        if !self.followed.contains(&id) {
+            ends.insert(id);
         }
-        self.talks.entry(talk).or_default().insert(l.id());
-        self.letters.insert(l.id(), l);
+        self.talks.entry(talk).or_default().insert(id);
+        self.letters.insert(id, l);
+    }
+
+    /// Keeps a letter from now on: what to write down for it.
+    fn keep(&mut self, s: Signed, arrived: u64) -> KvOp {
+        let (id, letter, bytes) = s.into_parts();
+        let deleted = false;
+        let op = KvOp::Put(key(b"l/", &id.0), Kept::encode(arrived, deleted, &bytes));
+        self.know(
+            id,
+            Kept {
+                letter,
+                arrived,
+                deleted,
+            },
+        );
+        op
+    }
+
+    /// The bytes of a letter as they were signed, unless it was deleted.
+    fn signed_bytes(&self, id: &LetterId) -> Option<&[u8]> {
+        let (kept, bytes) = Kept::decode(self.kv.get(&key(b"l/", &id.0))?).ok()?;
+        (!kept.deleted).then_some(bytes)
+    }
+
+    /// Lets go of what a letter said: what to write down for that.
+    fn strip(&mut self, id: &LetterId) -> Option<KvOp> {
+        let k = self.letters.get_mut(id).filter(|k| !k.deleted)?;
+        k.deleted = true;
+        let (kind, body) = (0, Vec::new());
+        k.letter.content = Content::Unknown { kind, body };
+        let left = Kept::encode(k.arrived, true, &k.letter.fields());
+        Some(KvOp::Put(key(b"l/", &id.0), left))
     }
 
     /// A letter as it was signed (tests).
     #[cfg(test)]
     pub(crate) fn letter(&self, id: &LetterId) -> &Letter {
-        self.letters[id].letter()
+        &self.letters[id].letter
     }
 
     /// Where everything stands (tests).
@@ -427,17 +524,17 @@ impl Private {
     }
 
     /// Every message after its parents, and otherwise by the clock.
-    fn in_order(&self, talk: &Hash) -> Vec<&Signed> {
+    fn in_order(&self, talk: &Hash) -> Vec<(LetterId, &Kept)> {
         let Some(all) = self.talks.get(talk) else {
             return Vec::new();
         };
         let mut waits: BTreeMap<LetterId, usize> = BTreeMap::new();
         let mut after: BTreeMap<LetterId, Vec<LetterId>> = BTreeMap::new();
         let mut ready = BinaryHeap::new();
-        let ts = |id: &LetterId| self.letters.get(id).map_or(0, |l| l.letter().ts);
+        let ts = |id: &LetterId| self.letters.get(id).map_or(0, |l| l.letter.ts);
         for id in all {
             let parents = self.letters.get(id).into_iter();
-            let parents = parents.flat_map(|l| &l.letter().parents);
+            let parents = parents.flat_map(|l| &l.letter.parents);
             let here: Vec<&LetterId> = parents.filter(|p| all.contains(p)).collect();
             for p in &here {
                 after.entry(**p).or_default().push(*id);
@@ -449,7 +546,7 @@ impl Private {
         }
         let mut out = Vec::new();
         while let Some(Reverse((_, id))) = ready.pop() {
-            out.extend(self.letters.get(&id));
+            out.extend(self.letters.get(&id).map(|k| (id, k)));
             for next in after.remove(&id).unwrap_or_default() {
                 if let Some(n) = waits.get_mut(&next) {
                     *n -= 1;
@@ -475,7 +572,7 @@ impl Private {
         };
         let mut next: Vec<_> = due.map(|(id, d)| (own(id, d), *id, *d)).collect();
         let written = |id: &LetterId| {
-            let l = self.letters.get(id).map(Signed::letter);
+            let l = self.letters.get(id).map(|k| &k.letter);
             l.map(|l| (l.ts, l.n))
         };
         next.sort_by_key(|(own, id, _)| (*own, written(id)));
@@ -519,7 +616,7 @@ impl MemberCore {
         if text.trim().is_empty() {
             return Err(CoreError::NotFound("There's nothing to send.".into()));
         }
-        if text.len() > MAX_BODY_BYTES {
+        if text.len() > MAX_TEXT {
             return Err(CoreError::Cannot(
                 "That message is too long to send.".into(),
                 "Split it into several messages.",
@@ -559,24 +656,25 @@ impl MemberCore {
     /// The conversation with `other`.
     pub fn private_view(&self, other: &IdentityId) -> PrivateView {
         let community = self.store().community();
-        let talk = conversation(&community, &[*other, self.identity()]);
+        let talk = conversation(&community, &[*other, self.identity()], None);
         let p = &self.private;
         let mut numbers: BTreeMap<PublicKey, BTreeSet<u64>> = BTreeMap::new();
-        let messages = p.in_order(&talk).into_iter().map(|s| {
-            let l = s.letter();
+        let messages = p.in_order(&talk).into_iter().map(|(id, k)| {
+            let l = &k.letter;
             numbers.entry(l.device).or_default().insert(l.n);
             let mine = l.device == self.profile.device.public();
-            let post = p.posts.get(&s.id());
+            let post = p.posts.get(&id);
             let sent = post.is_none_or(|post| post.sent);
             PrivateMessage {
-                id: s.id(),
+                id,
                 author: l.author,
                 ts: l.ts,
-                text: l.text.clone(),
+                arrived: k.arrived,
+                shown: k.shown(),
                 state: mine.then(|| match post.and_then(|p| p.failed.clone()) {
                     Some(why) => PrivateState::NotSent(why),
                     None if sent => PrivateState::Sent,
-                    None if p.full.iter().any(|(id, _)| *id == s.id()) => {
+                    None if p.full.iter().any(|(l, _)| *l == id) => {
                         PrivateState::Sending("too much is waiting for them already")
                     }
                     None => PrivateState::Sending(self.private_waits().words()),
@@ -605,10 +703,19 @@ impl MemberCore {
         }
     }
 
-    /// The text of one message.
-    pub fn private_text(&self, id: &LetterId) -> Option<&str> {
-        let l = self.private.letters.get(id)?;
-        Some(&l.letter().text)
+    /// What one letter says.
+    pub fn private_shown(&self, id: &LetterId) -> Option<Shown> {
+        self.private.letters.get(id).map(Kept::shown)
+    }
+
+    /// Deletes a letter on this device, and nowhere else. It doesn't come
+    /// back: its ID stays.
+    pub fn private_forget(&mut self, id: &LetterId) -> Result<(), CoreError> {
+        let p = &mut self.private;
+        match p.strip(id) {
+            Some(op) => Ok(p.kv.commit_and_compact(vec![op])?),
+            None => Ok(()),
+        }
     }
 
     /// How many messages waited more than 90 days for this device and were
@@ -843,13 +950,18 @@ impl MemberCore {
             }
         }
         self.groups.maybe_kill(Kill::BeforeMailKept)?;
-        let puts = new.values();
-        let puts = puts.map(|l| KvOp::Put(key(b"l/", &l.id().0), l.bytes().to_vec()));
-        self.private.kv.commit(puts.collect())?;
+        let puts = std::mem::take(&mut new).into_iter();
+        let now = (self.clock)();
+        let mut came = Vec::new();
+        let mut ops = Vec::new();
+        for (id, l) in puts {
+            let with = l.letter().people.iter().find(|p| **p != me).copied();
+            came.push((id, with.unwrap_or(me)));
+            ops.push(self.private.keep(l, now));
+        }
+        self.private.kv.commit(ops)?;
         self.groups.maybe_kill(Kill::BeforeGot)?;
-        for l in new.into_values() {
-            let (id, with) = (l.id(), l.letter().other(&me));
-            self.private.know(l);
+        for (id, with) in came {
             self.emit(CoreEvent::Private { with, id });
         }
         for ids in done.chunks(super::MAX_IDS) {
@@ -887,7 +999,13 @@ impl MemberCore {
                     if stops.iter().all(|s| s.own) {
                         continue; // they never signed in yet
                     }
-                    let talk = conversation(&community, &[me, item.other]);
+                    let heads = self.store().membership().heads();
+                    if heads.len() > MAX_HEADS {
+                        continue; // the server ties them together
+                    }
+                    let mut to: Vec<PublicKey> = stops.iter().map(|s| s.device).collect();
+                    to.push(self.profile.device.public());
+                    let talk = conversation(&community, &[me, item.other], None);
                     let counter = key(b"n/", &talk.0);
                     let p = &mut self.private;
                     let before = numbers.get(&talk).copied();
@@ -896,13 +1014,19 @@ impl MemberCore {
                     let ends = p.ends.get(&talk).into_iter().flatten();
                     let letter = Letter {
                         community,
-                        people: [me, item.other],
+                        talk,
+                        start: None,
+                        people: vec![me, item.other],
                         author: me,
                         device: PublicKey([0; 32]),
                         n: number,
                         parents: ends.take(MAX_PARENTS).copied().collect(),
+                        heads,
+                        devices: devices_hash(&to),
                         ts: item.queued_ms,
-                        text: item.text.clone(),
+                        content: Content::Message {
+                            text: item.text.clone(),
+                        },
                     };
                     let letter = letter.sign(&self.profile.device);
                     let post = Post {
@@ -912,12 +1036,11 @@ impl MemberCore {
                         stops,
                     };
                     let id = letter.id();
-                    ops.push(KvOp::Put(key(b"l/", &id.0), letter.bytes().to_vec()));
                     ops.push(KvOp::Put(counter, number.to_be_bytes().to_vec()));
                     ops.push(KvOp::Delete(key(b"q/", &n.to_be_bytes())));
                     ops.push(p.put_post(id, post));
                     p.items.remove(&n);
-                    p.know(letter);
+                    ops.push(p.keep(letter, now));
                     continue;
                 }
             }
@@ -962,7 +1085,8 @@ impl MemberCore {
             let (Some(l), Some(post)) = (letter, self.private.posts.get(&id)) else {
                 continue;
             };
-            let (other, mut post) = (l.letter().other(&me), post.clone());
+            let others = l.letter.people.iter().find(|p| **p != me);
+            let (other, mut post) = (others.copied().unwrap_or(me), post.clone());
             let theirs = self.private_stops(log, &other).into_iter();
             if self.check_private(&other).is_err() {
                 post.failed = Some("They aren't in this community any more.".into());
@@ -993,8 +1117,7 @@ impl MemberCore {
         let next = self.private.next(tick);
         let community = self.store().community();
         for (_, id, device) in next {
-            let letter = self.private.letters.get(&id);
-            let plain = letter.and_then(|l| pad(l.bytes()));
+            let plain = self.private.signed_bytes(&id).and_then(pad);
             let info = envelope_info(&community, &device);
             // The one signed last is the one its device will open soonest.
             let sealed = plain.zip(latest_kp(log, &device)).and_then(|(plain, kp)| {

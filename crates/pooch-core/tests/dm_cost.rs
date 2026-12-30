@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use pooch_core::mail::Shown;
 use pooch_core::member::{CoreEvent, MemberCore};
 use pooch_core::memnet::MemCommunity;
 use pooch_core::net::{HostStart, JoinAs, RunningHost, Session, enroll_device, join, start_host};
@@ -94,8 +95,9 @@ fn news(core: &mut MemberCore) -> Vec<News> {
                 }
             }
             CoreEvent::Private { id, .. } => {
-                let text = core.private_text(&id).unwrap();
-                out.push(News::Shown(text.into()));
+                if let Some(Shown::Text(text)) = core.private_shown(&id) {
+                    out.push(News::Shown(text));
+                }
             }
             CoreEvent::Delivered { .. } | CoreEvent::PrivateSent(_) => out.push(News::Sent),
             _ => {}

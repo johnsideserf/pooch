@@ -13,7 +13,7 @@ use pooch_transport::{PeerId, Transport};
 use pooch_transport_mem::{Faults, SimRng};
 use pooch_wire::{EntryId, Hash, IdentityId, LogId};
 
-use super::letter::{Letter, LetterId, conversation, envelope_info, join, pad};
+use super::letter::{Content, Letter, LetterId, conversation, envelope_info, join, pad};
 use super::*;
 use crate::control::CH_SYNC;
 use crate::devices::OnPurpose;
@@ -22,6 +22,8 @@ use crate::member::{AuthState, CoreEvent};
 use crate::memnet::MemCommunity;
 use crate::moderation::BanWith;
 use crate::send::Draft;
+
+mod format;
 
 const DEVICES: [&str; 4] = ["alice", "alice2", "bob", "bob2"];
 
@@ -58,7 +60,11 @@ fn steps(c: &mut MemCommunity, n: u32) {
 fn texts(c: &MemCommunity, who: &str, with: &str) -> Vec<String> {
     let with = c.identity(with).unwrap();
     let view = c.nodes[who].core.private_view(&with);
-    view.messages.into_iter().map(|m| m.text).collect()
+    let said = view.messages.into_iter().map(|m| match m.shown {
+        Shown::Text(t) => t,
+        other => format!("{other:?}"),
+    });
+    said.collect()
 }
 
 fn states(c: &MemCommunity, who: &str, with: &str) -> Vec<PrivateState> {
@@ -167,15 +173,20 @@ fn hand_over(c: &MemCommunity, as_: &str, to: PublicKey, envelope: Vec<u8>) {
 }
 
 fn letter(c: &MemCommunity, author: &str, people: [&str; 2], text: &str) -> Letter {
+    let store = c.nodes[author].core.store();
     Letter {
-        community: c.nodes[author].core.store().community(),
-        people: people.map(|p| c.identity(p).unwrap()),
+        community: store.community(),
+        talk: Hash::ZERO,
+        start: None,
+        people: people.iter().map(|p| c.identity(p).unwrap()).collect(),
         author: c.identity(author).unwrap(),
         device: PublicKey([0; 32]),
         n: 1,
         parents: Vec::new(),
+        heads: store.membership().heads(),
+        devices: Hash::ZERO,
         ts: 1,
-        text: text.into(),
+        content: Content::Message { text: text.into() },
     }
 }
 
@@ -329,7 +340,7 @@ fn carl_finds_no_trace_of_a_dm() {
     let (_d, mut c) = pack(4);
     let community = c.host.store().community();
     let people = ["alice", "bob"].map(|p| c.identity(p).unwrap());
-    let talk = conversation(&community, &people);
+    let talk = conversation(&community, &people, None);
     // Bob's phone is away, so something waits for it as well.
     c.go_offline("bob2").unwrap();
     steps(&mut c, 50);
@@ -477,7 +488,7 @@ fn a_stolen_server_names_no_sender() {
     let community = c.host.store().community();
     for who in ["alice", "alice2", "carl"] {
         let id = c.identity(who).unwrap();
-        let talk = conversation(&community, &[id, c.identity("bob").unwrap()]);
+        let talk = conversation(&community, &[id, c.identity("bob").unwrap()], None);
         for x in [id.0, device(&c, who).0, peer(&c, who).0, talk.0] {
             assert!(!names(&file, &x), "{who}");
         }
