@@ -365,6 +365,9 @@ pub fn not_ready(b: Blocked) -> CoreError {
         Blocked::NeedsUpdate => {
             "This community needs a newer version of Pooch. Update it, and what you wrote goes out."
         }
+        Blocked::AgentsInARow => {
+            "Agents have written several times in a row here. The next one can go out once a person has written."
+        }
     };
     if matches!(b, Blocked::UnknownLog | Blocked::NotAllowed) {
         CoreError::NotAllowed(msg.into())

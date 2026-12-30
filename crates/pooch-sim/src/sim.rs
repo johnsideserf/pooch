@@ -1102,7 +1102,13 @@ impl Sim {
         ) else {
             return Err(SimError::NoAuthor(name.into()));
         };
-        let refused = |b: Blocked| matches!(b, Blocked::NotAllowed | Blocked::UnknownLog);
+        let refused = |b: Blocked| {
+            // (An agent's tools refuse at the limit as well.)
+            matches!(
+                b,
+                Blocked::NotAllowed | Blocked::UnknownLog | Blocked::AgentsInARow
+            )
+        };
         if let Err(b) = engine.sendable(view.store(), &log)
             && refused(b)
         {
@@ -1979,8 +1985,10 @@ fn run_engine(node: &mut SimNode, ts: u64) {
                 node.outbox.pop_front();
             }
             // No longer a reader (removed meanwhile): drop it, like a
-            // client that tells its user the message can't be sent.
-            Err(Blocked::NotAllowed | Blocked::UnknownLog) => {
+            // client that tells its user the message can't be sent. The same
+            // for an agent at the loop limit: it would wait for a person who
+            // may never write, and nothing would come to rest.
+            Err(Blocked::NotAllowed | Blocked::UnknownLog | Blocked::AgentsInARow) => {
                 node.outbox.pop_front();
             }
             Err(_) => break,

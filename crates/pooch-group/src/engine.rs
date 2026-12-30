@@ -47,7 +47,7 @@ use openmls::prelude::{
 use openmls_libcrux_crypto::CryptoProvider;
 use pooch_auth::{CommunityState, MembershipView, Readers};
 use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey};
-use pooch_log::{CommunityStore, LogStatus, Opened};
+use pooch_log::{AGENT_LOOP_LIMIT, CommunityStore, LogStatus, Opened};
 use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
 use pooch_wire::envelope::{SealHeader, file_refs};
 use pooch_wire::file::FileRefs;
@@ -110,6 +110,9 @@ pub enum Blocked {
     /// The community is at a level that this build doesn't
     /// understand. What isn't sent waits for the update.
     NeedsUpdate,
+    /// This is an agent, and agents have written as often in a row as they
+    /// may: the next would count for nobody until a person has written.
+    AgentsInARow,
 }
 
 impl std::fmt::Display for Blocked {
@@ -121,6 +124,7 @@ impl std::fmt::Display for Blocked {
             Blocked::PendingRemoval => "waiting for a removal to take effect",
             Blocked::NotAllowed => "no longer allowed to read this channel",
             Blocked::NeedsUpdate => "this community needs a newer version of Pooch",
+            Blocked::AgentsInARow => "waiting for a person to write first",
         })
     }
 }
@@ -247,6 +251,8 @@ pub struct Engine {
     pub(crate) heads: BTreeMap<GroupRef, Vec<EntryId>>,
     pub(crate) first_seen: BTreeMap<Slot, u64>,
     pub(crate) need_since: BTreeMap<GroupRef, u64>,
+    /// Since when the key log has all that a server stated (this run).
+    pub(crate) whole_since: Option<u64>,
     pub(crate) ordered: BTreeSet<(EntryId, Option<IdentityId>)>,
     pub(crate) kp_emitted: bool,
     /// Leaves already granted (or with nothing to grant) this session,
@@ -397,6 +403,7 @@ impl Engine {
             heads: BTreeMap::new(),
             first_seen: BTreeMap::new(),
             need_since: BTreeMap::new(),
+            whole_since: None,
             ordered: BTreeSet::new(),
             kp_emitted: false,
             no_grant: BTreeSet::new(),
@@ -656,12 +663,13 @@ impl Engine {
             }
         }
         let my_place = servers.iter().position(|s| *s == self.me);
+        let whole = my_place.is_none() && self.has_all_of_a_server(store, &servers, now);
         let mut kinds: BTreeSet<GroupKind> = specs.keys().copied().collect();
         kinds.extend(self.groups.values().map(|l| l.kind));
         for kind in kinds {
             let g = kind.group_ref(&self.community);
             let spec = specs.get(&kind).cloned().unwrap_or_default();
-            self.follow(view, &log, &seqs, kind, g, now);
+            self.follow(view, &log, whole, &seqs, kind, g, now);
             if let Some(place) = my_place {
                 out.extend(self.confirm(view, &log, &by_server, place, kind, g));
             }
@@ -675,6 +683,34 @@ impl Engine {
         }
         self.expire(store, &state, &by_server, now);
         out
+    }
+
+    /// Whether the key log here has had everything in a server's newest
+    /// statement for ten seconds. (The first moments after a connection
+    /// don't count: an older statement may be here before the newest is.)
+    fn has_all_of_a_server(
+        &mut self,
+        store: &CommunityStore,
+        servers: &[IdentityId],
+        now: u64,
+    ) -> bool {
+        let mut newest = BTreeMap::new();
+        for s in store.statements().filter(|s| servers.contains(&s.signer)) {
+            let n = newest.entry(s.device).or_insert(s);
+            if s.seq > n.seq {
+                *n = s;
+            }
+        }
+        let has_all = newest.values().any(|s| {
+            let heads = s.heads_of(&store.key_log());
+            !heads.is_empty() && heads.iter().all(|h| store.get(h).is_some())
+        });
+        if !has_all {
+            self.whole_since = None;
+            return false;
+        }
+        let since = *self.whole_since.get_or_insert(now);
+        now >= since.saturating_add(10_000)
     }
 
     // ------------------------------------------------------------------
@@ -701,10 +737,12 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
         view: &MembershipView,
         log: &KeyLog,
+        whole: bool,
         seqs: &[IdentityId],
         kind: GroupKind,
         g: GroupRef,
@@ -725,7 +763,18 @@ impl Engine {
             // on missing data. If another Commit is ranked there and ours
             // isn't, roll back to it below; the snapshot keeps our pending
             // Commit, so ours can still merge if it turns up ranked higher.
+            //
+            // If this store has all that a server has and the Commit isn't
+            // in it, nobody may have it any more: it was made without a
+            // connection, and then the log was lost.
             if ranked.is_empty() {
+                if whole
+                    && let Pos::Ahead(next) = self.position(&g, &chain)
+                    && !log.commits.contains_key(&next)
+                    && self.groups[&g].snapshots.range(..=e).next().is_some()
+                {
+                    self.rollback(log, &g, e, now);
+                }
                 break;
             }
             let mut picked = None;
@@ -1324,15 +1373,25 @@ impl Engine {
                 // Our Commit waits to be ordered. If its entry is gone
                 // (the store was lost before it synced out), publish it
                 // again: the same Commit, so whichever copy is ordered
-                // merges.
+                // merges. But not if what it was made for is gone as well,
+                // a ban, say: the entry would cite a log without it, and
+                // everybody else would refuse it.
                 let published = log.candidates(&slot).iter().any(|c| {
                     log.commits
                         .get(c)
                         .is_some_and(|r| r.author == self.me && r.commit == p.commit)
                 });
-                return (!published).then(|| p.bodies(g));
+                if published {
+                    return None;
+                }
+                let staged = l.group.pending_commit();
+                let right = staged.is_some_and(|s| fits(&self.community, &l.group, s, spec));
+                if creating || right {
+                    return Some(p.bodies(g));
+                }
             }
-            // Made for a slot the chain has left: it can't be ordered now.
+            // Made for a slot the chain has left, or for another state of
+            // the membership log: it can't be ordered now.
             let _ = l.group.clear_pending_commit(&l.storage);
             l.pending = None;
             self.dirty = true;
@@ -1823,6 +1882,10 @@ impl Engine {
         if !clean {
             return Err(Blocked::PendingRemoval);
         }
+        let agent = view.identities().agent_of(view.graph(), &self.me).is_some();
+        if agent && store.agents_in_a_row(log) >= AGENT_LOOP_LIMIT {
+            return Err(Blocked::AgentsInARow);
+        }
         Ok((g, l.group.epoch().as_u64()))
     }
 
@@ -1946,7 +2009,10 @@ impl Engine {
                     r.orphaned_at.is_none(),
                 )
             })
-            .find(|(k, _)| key_id(k) == s.key_id)
+            .filter(|(k, _)| key_id(k) == s.key_id)
+            // The same Commit may have been published twice, and one of the
+            // two entries lost: the secret is there for both, and it counts.
+            .max_by_key(|(_, live)| *live)
     }
 
     /// Opens a sealed entry's body, if this device has the key.

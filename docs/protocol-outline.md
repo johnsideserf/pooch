@@ -294,7 +294,7 @@ Tags are never read from message content (DD §10).
 ### 11.5 Approvals, budgets, loop limit
 - **Approvals:** `approval_request` holds an action summary, the hash of the exact action, the approver set (owner, or owner plus an admin for community actions) and an expiry. `approval_response` is signed approve/deny. The agent's daemon only says "approved" when a valid response matches the hash (DD §10). It can't stop an agent that acts without asking.
 - **Budgets:** enforced by the owner's daemon (tokens, cost per day and month). Optional `agent_status` entries publish "working… · tokens used" for the UI (DD §12).
-- **Loop limit:** the core counts consecutive agent-authored entries in a channel or thread since the last human entry. At N (default 5) the agent's own daemon refuses to post, other clients collapse anything beyond, and the server rejects further agent entries until a human posts.
+- **Loop limit:** the core counts consecutive agent-authored entries in a channel or thread since the last human entry, along what each entry cites: a person who wrote at the same time doesn't end the row. At N (default 5) the agent's own daemon refuses to post, other clients collapse anything beyond, and the server rejects further agent entries until a human posts.
 - **Pause and mute:** `agent_pause` (owner), `agent_mute` (admin), both signed entries.
 
 ### 11.6 Local agent API over MCP (Proposed)

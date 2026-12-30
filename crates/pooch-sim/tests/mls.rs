@@ -10,6 +10,7 @@
 
 use pooch_group::period::WEEK_MS;
 use pooch_group::{FORK_WINDOW_MS, GroupKind, HistoryPolicy};
+use pooch_log::EntryStatus;
 use pooch_sim::{SeedGuard, Sim, SimBuilder, SimError, seeds};
 use pooch_transport_mem::{Faults, SimRng};
 use pooch_wire::body::{AgentCap, AgentCaps, Body, ChannelScope, Role};
@@ -660,6 +661,223 @@ fn stolen_device_revoke_removes_the_leaf() {
     let last = sim.log_entries("server", &log).unwrap().pop().unwrap();
     assert!(thief.open(sim.store("server").unwrap(), &last).is_none());
     assert!(reads(&sim, "owner", "general", "phone was stolen"));
+}
+
+/// The statuses of `who`'s entries in #general, as the server sees them.
+fn statuses_of(sim: &Sim, who: &str) -> Vec<EntryStatus> {
+    let (id, log) = (sim.identity(who).unwrap(), sim.channel("general").unwrap());
+    let store = sim.store("server").unwrap();
+    let all = sim.log_entries("server", &log).unwrap();
+    let theirs = all.iter().filter(|e| e.author_identity() == id);
+    theirs.map(|e| store.status(&e.id()).unwrap()).collect()
+}
+
+/// An agent has written five times in a row, and Alice wrote at the same
+/// moment as the fifth: she sorts after it, but she hadn't seen it, so the
+/// row isn't over. One more would count for nobody. It isn't signed, and
+/// the agent is told.
+#[test]
+fn an_agent_signs_nothing_that_counts_for_nobody() {
+    let mut sim = SimBuilder::new(31)
+        .mls()
+        .member("alice", Role::Member)
+        .agent("bot", "owner")
+        .build();
+    settle(&mut sim);
+    for i in 0..4 {
+        post(&mut sim, "bot", "general", &format!("bot {i}"));
+    }
+    settle(&mut sim);
+    sim.partition(&[&["server", "owner", "alice"], &["bot"]])
+        .unwrap();
+    post(&mut sim, "bot", "general", "bot 4");
+    sim.run(5);
+    post(&mut sim, "alice", "general", "at the same time");
+    sim.heal();
+    settle(&mut sim);
+    let told = sim.post("bot", "general", "too many").is_err();
+    settle(&mut sim);
+    let all = statuses_of(&sim, "bot");
+    assert!(all.iter().all(EntryStatus::is_accepted), "{all:?}");
+    assert!(told);
+    post(&mut sim, "alice", "general", "go on");
+    settle(&mut sim);
+    post(&mut sim, "bot", "general", "thanks");
+    settle(&mut sim);
+    for who in ["server", "owner", "alice", "bot"] {
+        assert!(reads(&sim, who, "general", "thanks"), "{who}");
+        assert!(!reads(&sim, who, "general", "too many"), "{who}");
+    }
+}
+
+/// An agent wrote six messages on a branch that lost, with its owner in
+/// between. Sealed again they are six in a row. The sixth waits until a
+/// person has written; it isn't signed again at every step for good.
+#[test]
+fn an_agents_reposts_come_to_an_end() {
+    let mut sim = SimBuilder::new(32)
+        .mls()
+        .member("alice", Role::Member)
+        .agent("bot", "owner")
+        .build();
+    settle(&mut sim);
+    sim.partition(&[&["server", "alice"], &["owner", "bot"]])
+        .unwrap();
+    sim.skip_clock(8 * 24 * 3_600_000);
+    sim.run(60);
+    let mut texts = Vec::new();
+    for i in 0..6 {
+        if i == 3 {
+            post(&mut sim, "owner", "general", "go on");
+            sim.run(5);
+        }
+        texts.push(format!("bot {i}"));
+        post(&mut sim, "bot", "general", &texts[i]);
+        sim.run(5);
+    }
+    sim.heal();
+    sim.run(200);
+    let len = sim.store("bot").unwrap().len();
+    sim.run(200);
+    assert_eq!(sim.store("bot").unwrap().len(), len);
+    settle(&mut sim);
+    let all = statuses_of(&sim, "bot");
+    assert!(all.iter().all(EntryStatus::is_accepted), "{all:?}");
+    post(&mut sim, "alice", "general", "and?");
+    settle(&mut sim);
+    let log = sim.channel("general").unwrap();
+    for who in ["server", "owner", "alice", "bot"] {
+        let there = sim.texts(who, &log).unwrap();
+        for t in &texts {
+            assert_eq!(there.iter().filter(|x| *x == t).count(), 1, "{who}: {t}");
+        }
+    }
+}
+
+/// The owner's app made and followed a Commit while it was alone, and then
+/// lost its log, but not its keys. Nobody has that Commit any more, so
+/// waiting for it is no use.
+#[test]
+fn a_commit_that_nobody_has_any_more_holds_nobody_up() {
+    let mut sim = SimBuilder::new(33)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);
+    sim.partition(&[&["server", "alice", "bob"], &["owner"]])
+        .unwrap();
+    // The server goes nowhere meanwhile: only the owner's clock moves.
+    sim.set_clock_ahead("owner", 8 * 24 * 3_600_000).unwrap();
+    sim.run(60);
+    assert_eq!(chain(&sim, "owner").len(), chain(&sim, "server").len() + 1);
+    sim.set_clock_ahead("owner", 0).unwrap();
+    sim.crash("owner", false).unwrap();
+    sim.heal();
+    sim.restart("owner").unwrap();
+    settle(&mut sim);
+    for who in ["owner", "alice"] {
+        post(&mut sim, who, "general", &format!("{who} is here"));
+    }
+    settle(&mut sim);
+    for who in ["server", "owner", "alice", "bob"] {
+        assert!(reads(&sim, who, "general", "owner is here"), "{who}");
+        assert!(reads(&sim, who, "general", "alice is here"), "{who}");
+    }
+}
+
+/// The same with a ban: that is lost with the log, but the Commit that took
+/// Bob out isn't. Published again it would be wrong, since nobody has heard
+/// of a ban: everybody else would refuse it, and the owner's app follow it.
+#[test]
+fn a_lost_ban_is_not_carried_out_by_the_owners_app_alone() {
+    let mut sim = SimBuilder::new(34)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);
+    sim.partition(&[&["server", "alice", "bob"], &["owner"]])
+        .unwrap();
+    sim.ban("owner", "bob").unwrap();
+    sim.run(100);
+    assert_eq!(chain(&sim, "owner").len(), chain(&sim, "server").len() + 1);
+    sim.crash("owner", false).unwrap();
+    sim.heal();
+    sim.restart("owner").unwrap();
+    settle(&mut sim);
+    let all = ["server", "owner", "alice", "bob"];
+    for who in ["owner", "bob"] {
+        post(&mut sim, who, "general", &format!("{who} is here"));
+    }
+    settle(&mut sim);
+    for who in all {
+        assert!(reads(&sim, who, "general", "owner is here"), "{who}");
+        assert!(reads(&sim, who, "general", "bob is here"), "{who}");
+    }
+    // And a second ban is carried out.
+    sim.ban("owner", "bob").unwrap();
+    settle(&mut sim);
+    post(&mut sim, "owner", "general", "without bob");
+    settle(&mut sim);
+    for who in all {
+        let there = reads(&sim, who, "general", "without bob");
+        assert_eq!(there, who != "bob", "{who}");
+    }
+}
+
+/// The owner's log is lost, but the server has all of it. The connection
+/// goes when only a part is back. The owner's app waits for the rest, and
+/// doesn't take its own Commits for gone: it couldn't follow them again.
+#[test]
+fn a_log_that_is_only_partly_back_is_waited_for() {
+    let mut sim = SimBuilder::new(36)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .member("carl", Role::Member)
+        .member("dora", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let community = sim.community();
+    let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);
+    let apart: [&[&str]; 2] = [&["server", "alice"], &["owner"]];
+    sim.partition(&apart).unwrap();
+    for who in ["bob", "carl", "dora"] {
+        sim.ban("owner", who).unwrap();
+        sim.run(100);
+    }
+    let owners = chain(&sim, "owner");
+    let [.., first, second, _] = owners[..] else {
+        panic!("{owners:?}");
+    };
+    sim.heal();
+    settle(&mut sim);
+    assert_eq!(chain(&sim, "server"), owners);
+    sim.partition(&apart).unwrap();
+    sim.crash("owner", false).unwrap();
+    sim.restart("owner").unwrap();
+    // All that comes before the second of the three.
+    let keys = sim.store("server").unwrap().key_log();
+    let mut back = sim.log_entries("server", &community).unwrap();
+    let key_entries = sim.log_entries("server", &keys).unwrap();
+    back.extend(key_entries.into_iter().take_while(|e| e.id() != second));
+    for e in &back {
+        let _ = sim.inject("owner", e);
+    }
+    sim.run(100);
+    assert!(chain(&sim, "owner").ends_with(&[first]));
+    sim.heal();
+    settle(&mut sim);
+    assert_eq!(chain(&sim, "server"), owners);
+    post(&mut sim, "owner", "general", "all there again");
+    settle(&mut sim);
+    assert!(reads(&sim, "alice", "general", "all there again"));
 }
 
 /// Random churn (bans, re-adds, joins, role changes), partitions, faults
