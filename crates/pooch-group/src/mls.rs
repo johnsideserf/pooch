@@ -10,6 +10,7 @@
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::CryptoProvider;
+use openmls_traits::storage::StorageProvider as _;
 use pooch_crypto::{PublicKey, SigningKey};
 use pooch_wire::body::GroupRef;
 use pooch_wire::{CommunityId, IdentityId};
@@ -22,6 +23,20 @@ use crate::storage::MlsStorage;
 
 /// The MLS cipher suite: Pooch `mls = 1` (protocol-outline §7.1, §15).
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+
+/// How long a key package may be used to add its device to a group: openmls's
+/// own 12 weeks.
+pub(crate) const PACKAGE_LASTS_MS: u64 = 84 * DAY_MS;
+/// After how long a device publishes a new one. That leaves eight weeks in
+/// which it can be away without anybody being unable to add it.
+pub(crate) const PACKAGE_NEW_MS: u64 = 28 * DAY_MS;
+/// How long a device keeps the private keys of one that has expired, from
+/// when the server had the next: a Commit made with it may have waited in
+/// the log while the device was away.
+pub(crate) const PACKAGE_KEPT_MS: u64 = 7 * DAY_MS;
+const DAY_MS: u64 = 24 * 3_600_000;
+/// For clocks that are behind.
+const MARGIN_S: u64 = 3600;
 
 fn mls_err(e: impl std::fmt::Debug) -> GroupError {
     GroupError::Mls(format!("{e:?}"))
@@ -45,17 +60,22 @@ fn join_config() -> MlsGroupJoinConfig {
         .build()
 }
 
-/// A fresh last-resort key package; its private parts go into `storage`.
-/// Returns the KeyPackage (TLS encoding) and the HPKE init private key.
+/// A last-resort key package made at `now` (ms); its private parts go into
+/// `storage`. Returns the KeyPackage (TLS encoding) and the HPKE init
+/// private key.
 pub(crate) fn new_key_package(
     crypto: &CryptoProvider,
     storage: &MlsStorage,
     key: &SigningKey,
     community: &CommunityId,
     me: &IdentityId,
+    now: u64,
 ) -> Result<(Vec<u8>, Vec<u8>), GroupError> {
     let prov = Prov { crypto, storage };
+    let made = now / 1000;
+    let until = made + PACKAGE_LASTS_MS / 1000;
     let bundle = KeyPackage::builder()
+        .key_package_lifetime(Lifetime::init(made.saturating_sub(MARGIN_S), until))
         .mark_as_last_resort()
         .build(
             CIPHERSUITE,
@@ -72,19 +92,46 @@ pub(crate) fn new_key_package(
     Ok((bytes, private))
 }
 
-/// A published key package, checked: signature, lifetime, suite.
+/// A published key package, checked: signature, suite, and that it hasn't
+/// expired by `now` (ms). For adding its device to a group.
 pub(crate) fn parse_key_package(
     crypto: &CryptoProvider,
     bytes: &[u8],
+    now: u64,
+) -> Result<KeyPackage, GroupError> {
+    parse_under(crypto, bytes, LeafNodeLifetimePolicy::VerifyAt(now / 1000))
+}
+
+fn parse_under(
+    crypto: &CryptoProvider,
+    bytes: &[u8],
+    policy: LeafNodeLifetimePolicy,
 ) -> Result<KeyPackage, GroupError> {
     let kp = KeyPackageIn::tls_deserialize_exact(bytes).map_err(mls_err)?;
     let kp = kp
-        .validate(crypto, ProtocolVersion::Mls10)
+        .validate_with_lifetime_policy(crypto, ProtocolVersion::Mls10, policy)
         .map_err(mls_err)?;
     if kp.ciphersuite() != CIPHERSUITE {
         return Err(GroupError::Mls("key package for another suite".into()));
     }
     Ok(kp)
+}
+
+/// When a key package was made (ms), by the clock of its device.
+pub(crate) fn made_at(crypto: &CryptoProvider, bytes: &[u8]) -> Option<u64> {
+    let kp = parse_under(crypto, bytes, LeafNodeLifetimePolicy::Skip).ok()?;
+    Some((kp.life_time().not_before() + MARGIN_S) * 1000)
+}
+
+/// Deletes the private parts of a key package.
+pub(crate) fn forget_key_package(crypto: &CryptoProvider, storage: &MlsStorage, bytes: &[u8]) {
+    let kp = parse_under(crypto, bytes, LeafNodeLifetimePolicy::Skip);
+    if let Ok(r) = kp
+        .map_err(drop)
+        .and_then(|k| k.hash_ref(crypto).map_err(drop))
+    {
+        let _ = storage.delete_key_package(&r);
+    }
 }
 
 /// The Pooch leaf a credential and signature key name, if well formed and
@@ -145,6 +192,8 @@ pub(crate) fn commit(
     let refresh = adds.is_empty() || !removes.is_empty();
     let bundle = g
         .commit_builder()
+        // `parse_key_package` has looked at it, by the caller's clock.
+        .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
         .propose_adds(adds)
         .propose_removals(removes)
         .force_self_update(refresh)
@@ -204,16 +253,35 @@ pub(crate) fn join(prov: &Prov<'_>, bytes: &[u8]) -> Result<MlsGroup, GroupError
     let MlsMessageBodyIn::Welcome(w) = msg.extract() else {
         return Err(GroupError::Mls("not a welcome".into()));
     };
-    StagedWelcome::new_from_welcome(prov, &join_config(), w, None)
+    // A member's leaf has the lifetime of the key package it was added with
+    // until that member makes a Commit, which most never do. So in a group
+    // that is older than 12 weeks nearly every leaf has expired, and nobody
+    // could join. Who may be in the group is for the membership log to say.
+    StagedWelcome::build_from_welcome(prov, &join_config(), w)
+        .map_err(mls_err)?
+        .skip_lifetime_validation()
+        .build()
         .map_err(mls_err)?
         .into_group(prov)
         .map_err(mls_err)
 }
 
-/// The key package ref of an encoded key package.
+/// Processes a Commit. Whether the key packages in it have expired doesn't
+/// count: whoever made it checked that, and a device that was away for
+/// months must come to the same answer as the others.
+pub(crate) fn process(
+    g: &mut MlsGroup,
+    prov: &Prov<'_>,
+    commit: ProtocolMessage,
+) -> Result<ProcessedMessage, GroupError> {
+    let any = LeafNodeLifetimePolicy::Skip;
+    g.process_message_with_lifetime_policy(prov, commit, any)
+        .map_err(mls_err)
+}
+
+/// The key package ref of an encoded key package, expired or not.
 pub(crate) fn kp_ref(crypto: &CryptoProvider, bytes: &[u8]) -> Option<Vec<u8>> {
-    let kp = KeyPackageIn::tls_deserialize_exact(bytes).ok()?;
-    let kp = kp.validate(crypto, ProtocolVersion::Mls10).ok()?;
+    let kp = parse_under(crypto, bytes, LeafNodeLifetimePolicy::Skip).ok()?;
     kp.hash_ref(crypto).ok().map(|r| r.as_slice().to_vec())
 }
 

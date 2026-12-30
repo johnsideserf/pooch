@@ -3,7 +3,8 @@
 //!
 //! Each [`Engine::step`]:
 //!
-//! 1. publishes this device's key package if the key log lacks it;
+//! 1. publishes this device's key package if the key log lacks it, and a
+//!    new one every four weeks;
 //! 2. opens history grants addressed to this device;
 //! 3. for every group, **follows** the chain (see [`crate::chain`]):
 //!    applies ordered Commits it can check, joins from a Welcome that names
@@ -132,6 +133,10 @@ pub(crate) struct MyKp {
     pub(crate) bytes: Vec<u8>,
     pub(crate) private: Vec<u8>,
     pub(crate) kp_ref: Vec<u8>,
+    /// When it was made (ms).
+    pub(crate) made: u64,
+    /// When this device first knew that the server has it (ms); 0: not yet.
+    pub(crate) out: u64,
 }
 
 /// A storage snapshot taken before applying a chain Commit.
@@ -361,21 +366,91 @@ impl Engine {
 
     /// This device's key package body, making one if there is none yet.
     pub fn key_package(&mut self, key: &SigningKey) -> Result<Body, GroupError> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        self.key_package_at(key, now)
+    }
+
+    fn key_package_at(&mut self, key: &SigningKey, now: u64) -> Result<Body, GroupError> {
         if self.kps.is_empty() {
-            let (bytes, private) =
-                mls::new_key_package(&self.crypto, &self.kp_store, key, &self.community, &self.me)?;
-            let kp_ref = mls::kp_ref(&self.crypto, &bytes)
-                .ok_or_else(|| GroupError::Mls("own key package".into()))?;
-            self.kps.push(MyKp {
-                bytes,
-                private,
-                kp_ref,
-            });
-            self.dirty = true;
+            self.new_key_package(key, now)?;
         }
         self.kp_emitted = true;
         let bytes = self.kps.last().map(|k| k.bytes.clone()).unwrap_or_default();
         Ok(Body::KeyPackage(KeyPackageBody { key_package: bytes }))
+    }
+
+    /// Makes one that hasn't been published yet.
+    fn new_key_package(&mut self, key: &SigningKey, now: u64) -> Result<(), GroupError> {
+        let (c, me) = (&self.community, &self.me);
+        let (bytes, private) = mls::new_key_package(&self.crypto, &self.kp_store, key, c, me, now)?;
+        let kp_ref = mls::kp_ref(&self.crypto, &bytes)
+            .ok_or_else(|| GroupError::Mls("own key package".into()))?;
+        self.kps.push(MyKp {
+            bytes,
+            private,
+            kp_ref,
+            made: now,
+            out: 0,
+        });
+        self.kp_emitted = false;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// How many key packages this device still has the private keys of.
+    pub fn key_packages_kept(&self) -> usize {
+        self.kps.len()
+    }
+
+    /// Makes the next key package in good time: others can't add this device
+    /// to anything with one that has expired.
+    ///
+    /// An expired one goes a week after the server got the next, and never
+    /// because of its age alone: this device may have been away for months,
+    /// and what was made for it with the old one is still in the log. For
+    /// the same reason a device without a connection makes no more than one.
+    fn renew_key_package(
+        &mut self,
+        store: &CommunityStore,
+        log: &KeyLog,
+        key: &SigningKey,
+        now: u64,
+    ) {
+        if let Some(newest) = self.kps.last_mut()
+            && newest.out == 0
+        {
+            let mine = log.kps.get(&self.device).into_iter().flatten();
+            let there = mine.filter(|r| r.bytes == newest.bytes).any(|r| {
+                let heads = store
+                    .statements()
+                    .flat_map(|s| s.heads_of(&store.key_log()));
+                heads.into_iter().any(|h| store.is_ancestor(&r.entry, h))
+            });
+            if there {
+                newest.out = now;
+                self.dirty = true;
+            }
+        }
+        let Some(newest) = self.kps.last() else {
+            return;
+        };
+        let old = now >= newest.made.saturating_add(mls::PACKAGE_NEW_MS);
+        // The clock was wrong when it was made: for everybody else it isn't
+        // good yet.
+        let early = newest.made > now.saturating_add(WEEK_MS);
+        if newest.out > 0 && (old || early) && self.new_key_package(key, now).is_err() {
+            return;
+        }
+        while let [first, next, ..] = self.kps.as_slice()
+            && next.out > 0
+            && now >= next.out.saturating_add(mls::PACKAGE_KEPT_MS)
+            && now >= first.made.saturating_add(mls::PACKAGE_LASTS_MS)
+        {
+            mls::forget_key_package(&self.crypto, &self.kp_store, &first.bytes);
+            self.kps.remove(0);
+            self.dirty = true;
+        }
     }
 
     /// The newest proposed Welcome in the key log for the key package
@@ -423,13 +498,14 @@ impl Engine {
         let specs = desired(view, &state);
         let seqs = sequencers(view, &state);
 
+        self.renew_key_package(store, &log, key, now);
         let published = log.kps.get(&self.device).is_some_and(|v| {
-            v.iter()
-                .any(|r| self.kps.iter().any(|k| k.bytes == r.bytes))
+            let newest = self.kps.last().map(|k| &k.bytes);
+            v.iter().any(|r| Some(&r.bytes) == newest)
         });
         if !published
             && !self.kp_emitted
-            && let Ok(b) = self.key_package(key)
+            && let Ok(b) = self.key_package_at(key, now)
         {
             out.push(b);
         }
@@ -691,7 +767,7 @@ impl Engine {
             crypto: &self.crypto,
             storage: &l.storage,
         };
-        let Ok(processed) = l.group.process_message(&prov, pm) else {
+        let Ok(processed) = mls::process(&mut l.group, &prov, pm) else {
             return Check::Invalid;
         };
         let Sender::Member(idx) = processed.sender().clone() else {
@@ -1060,7 +1136,7 @@ impl Engine {
             if kp.identity != leaf.identity {
                 continue;
             }
-            let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes) else {
+            let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes, now) else {
                 continue;
             };
             let ln = parsed.leaf_node();
@@ -1214,7 +1290,7 @@ impl Engine {
                 self.no_grant.insert((g, leaf.device, added));
                 continue;
             }
-            let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes) else {
+            let Ok(parsed) = mls::parse_key_package(&self.crypto, &kp.bytes, now) else {
                 continue;
             };
             let info = grant_info(&self.community, &g, &leaf.device);

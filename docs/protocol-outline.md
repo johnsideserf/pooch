@@ -232,6 +232,7 @@ Option 1, with a bounded fork-repair rule:
 - **Agents:** history keys are only sent if the admin cap and the owner allow history reads (DD §8, §10).
 - **Trade-off, stated plainly:** history is protected by period keys, not per-message forward secrecy. A stolen device exposes all history it holds.
 - *Implemented in spike 4: period keys come from the MLS exporter (per epoch, per channel, per week), and grants are HPKE-sealed `history_grant` entries sent right after the Welcome. See [poc/spike-4.md](poc/spike-4.md).*
+- *Key packages* last 12 weeks. A device publishes a new one every four weeks, and keeps the private keys of an expired one until the server has had the next for a week. Whoever adds a device refuses an expired package; whoever joins or follows a Commit doesn't check, because all devices must come to the same answer whenever they see it.
 - *(Decided 21 Dec 2026.) Every joiner, agents included, gets the current period's key from the server on join (the epoch before its add, this week), so it reads messages from members who hadn't seen the add yet. Older periods still follow the history setting and the agent's history permission.*
 - **Setup check:** it's the existing history question. Passes.
 

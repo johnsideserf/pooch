@@ -9,8 +9,8 @@
 //! keeps a crash from ever splitting a step.
 //!
 //! ```text
-//! m                         ["pooch group state v2", community, identity, device]
-//! p                         [[kp_bytes, init_private, kp_ref]...]
+//! m                         ["pooch group state v3", community, identity, device]
+//! p                         [[kp_bytes, init_private, kp_ref, out]...]
 //! k/<openmls key>           the key-package store (openmls value)
 //! g/<group:32>/m            [kind, [applied...], joined_at, pending / null]
 //! g/<group:32>/s/<key>      the group's openmls storage (openmls value)
@@ -42,7 +42,7 @@ use crate::engine::{Config, Engine, Local, MyKp, Pending, SecretRec, Snap};
 use crate::ids::GroupKind;
 use crate::storage::{Changes, MlsStorage, StoreMap};
 
-const CONTEXT: &str = "pooch group state v2";
+const CONTEXT: &str = "pooch group state v3";
 
 /// Records as they are on disk.
 pub type Records = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -218,10 +218,11 @@ impl Engine {
         let mut e = Enc::new();
         e.array(self.kps.len() as u64);
         for k in &self.kps {
-            e.array(3)
+            e.array(4)
                 .bytes(&k.bytes)
                 .bytes(&k.private)
-                .bytes(&k.kp_ref);
+                .bytes(&k.kp_ref)
+                .u64(k.out);
         }
         r.insert(b"p".to_vec(), e.into_bytes());
         for (g, l) in &self.groups {
@@ -389,11 +390,14 @@ impl Engine {
             let mut d = Dec::new(b);
             e.kps = d
                 .list(|d| {
-                    d.array_of(3)?;
+                    d.array_of(4)?;
+                    let bytes = d.bytes()?.to_vec();
                     Ok(MyKp {
-                        bytes: d.bytes()?.to_vec(),
+                        made: crate::mls::made_at(&e.crypto, &bytes).unwrap_or(0),
+                        bytes,
                         private: d.bytes()?.to_vec(),
                         kp_ref: d.bytes()?.to_vec(),
+                        out: d.u64()?,
                     })
                 })
                 .map_err(bad)?;
