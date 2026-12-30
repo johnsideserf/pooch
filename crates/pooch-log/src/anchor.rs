@@ -187,7 +187,7 @@ pub enum Side {
 }
 
 /// A chain's boundary for one cut-off.
-enum Boundary<'a> {
+pub(crate) enum Boundary<'a> {
     /// No statement of the chain covers the cut-off yet.
     None,
     /// A statement needed to tell is missing here (a head, or the
@@ -267,7 +267,7 @@ impl Book {
     }
 
     /// The chains of `signer` that can still decide something.
-    fn open_chains(&self, signer: &IdentityId) -> Vec<Chain> {
+    pub(crate) fn open_chains(&self, signer: &IdentityId) -> Vec<Chain> {
         let all = self.chains.range(of_signer(signer)).map(|(c, _)| *c);
         all.filter(|c| !self.forks.contains_key(c)).collect()
     }
@@ -901,7 +901,7 @@ impl CommunityStore {
     /// statement `A` covering `y`, with its predecessor `B`. `B` is `None`
     /// when `A` starts the chain (`prev` is `None`): nothing was stated
     /// before it, so `B` covers nothing.
-    fn boundary(&self, chain: &Chain, y: usize) -> Boundary<'_> {
+    pub(crate) fn boundary(&self, chain: &Chain, y: usize) -> Boundary<'_> {
         let book = self.book();
         let community = self.community();
         let Some(seqs) = book.chains.get(chain) else {

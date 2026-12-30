@@ -28,6 +28,7 @@
 //!   content entry the community first saw after its author was stopped,
 //!   removed or revoked ([`Invalid::SeenAfter`]), or holds it as
 //!   [`EntryStatus::Pending`] until the statements decide.
+//! - [`letter`]: the same question for a private letter, which is in no log.
 //!
 //! Everything is in memory; storage is `pooch-store`'s job later.
 
@@ -35,6 +36,7 @@ pub mod anchor;
 mod approval;
 mod equivocation;
 mod error;
+pub mod letter;
 mod store;
 mod views;
 
@@ -44,6 +46,7 @@ pub use approval::{
 };
 pub use equivocation::EquivocationProof;
 pub use error::{EntryStatus, InsertError, Invalid, LogRef, LogStatus};
+pub use letter::{Letter, Standing};
 pub use store::{CITED, CommunityStore, Inserted, Receipt};
 pub use views::{ChannelView, Deletion, MessageView, Opened, TaskChange, TaskState, ThreadInfo};
 

@@ -481,6 +481,40 @@ proptest! {
         prop_assert_eq!(&all(&again).1, &old.1);
     }
 
+    /// What a statement says about a mailbox changes nothing in a channel,
+    /// also if it is nonsense.
+    #[test]
+    fn a_mailbox_changes_no_verdict(
+        ops in proptest::collection::vec(op(), 1..28),
+        prio in proptest::collection::vec(any::<u32>(), 1..80),
+        said in proptest::collection::vec(any::<([u8; 32], Option<[u8; 32]>)>(), 1..20),
+    ) {
+        let (w, ch) = play(&ops, None);
+        let owner = pooch_crypto::SigningKey::from_seed([1; 32]);
+        let mut with: Vec<HeadsStatement> = Vec::new();
+        for (n, s) in w.all_statements.iter().enumerate() {
+            let (mail, step) = said[n % said.len()];
+            let prev = s.prev.and_then(|_| with.last().map(HeadsStatement::id));
+            let logs = s.logs.iter().map(|l| (**l).clone()).collect();
+            let at = (s.seq, prev, step.map(pooch_wire::Hash));
+            let mail = pooch_wire::Hash(mail);
+            with.push(HeadsStatement::sign_with_mail(
+                &owner, w.community, s.signer, at, mail, logs,
+            ));
+        }
+        let all = |stated: &[HeadsStatement]| {
+            let s = deliver_mixed(&w.entries[0], &w.entries, stated, &prio);
+            let mut sides = Vec::new();
+            for y in &w.entries {
+                for e in &w.entries {
+                    sides.push(s.anchor_side(&y.id(), &e.id()));
+                }
+            }
+            (snapshot(&s, &w, ch), sides, s.statement_forks().len())
+        };
+        prop_assert_eq!(all(&with), all(&w.all_statements));
+    }
+
     /// Whoever states what its store has, after any entry of any history
     /// and in whatever order they came, is never refused, by nobody.
     #[test]

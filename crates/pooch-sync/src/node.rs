@@ -479,6 +479,8 @@ pub struct SyncNode {
     // Server side.
     stmt_seq: u64,
     last_statement: Option<HeadsStatement>,
+    /// See [`SyncNode::state_mail`].
+    mail: Option<Hash>,
     last_statement_at: Option<u64>,
     // Member side.
     statements: BTreeMap<(u64, pooch_wire::Hash), HeadsStatement>,
@@ -613,6 +615,7 @@ impl SyncNode {
             outbox: VecDeque::new(),
             stmt_seq,
             last_statement: None,
+            mail: None,
             last_statement_at: None,
             statements: BTreeMap::new(),
             pending_pairs: BTreeMap::new(),
@@ -770,6 +773,13 @@ impl SyncNode {
     /// Server statements held (members).
     pub fn statements(&self) -> impl Iterator<Item = &HeadsStatement> {
         self.statements.values()
+    }
+
+    /// What the statements that this server signs from now on say about its
+    /// mailbox: the root of a tree ([`pooch_wire::posted`]), or `None` if
+    /// there is nothing to say, which nobody can tell from the outside.
+    pub fn state_mail(&mut self, root: Option<Hash>) {
+        self.mail = root;
     }
 
     /// The last statement this node signed (server).
@@ -2506,12 +2516,33 @@ impl SyncNode {
             return;
         }
         let seq = self.stmt_seq.max(latest.as_ref().map_or(0, |s| s.seq)) + 1;
-        let s = HeadsStatement::sign(
+        let community = self.store.community();
+        // The last statement that everybody keeps ([`pooch_log::letter`]).
+        let step = latest.as_ref().and_then(|l| {
+            let before = l.prev.and_then(|p| self.store.statement(&p));
+            let changed = before.is_some_and(|b| b.heads_of(&community) != l.heads_of(&community));
+            if l.prev.is_none() || changed {
+                Some(l.id())
+            } else {
+                l.step
+            }
+        });
+        let mail = match (self.cfg.role, self.mail) {
+            (Role::Server, Some(root)) => root,
+            // Nobody else can work it out, and nobody can tell it from the
+            // root of a tree.
+            (Role::Server, None) => {
+                let nothing = signer.key.sign(format!("no mail, {seq}").as_bytes());
+                pooch_crypto::hash_blake3(&nothing.0)
+            }
+            _ => Hash::ZERO,
+        };
+        let s = HeadsStatement::sign_with_mail(
             &signer.key,
-            self.store.community(),
+            community,
             signer.identity,
-            seq,
-            latest.as_ref().map(HeadsStatement::id),
+            (seq, latest.as_ref().map(HeadsStatement::id), step),
+            mail,
             self.all_heads(),
         );
         if let Some(l) = latest
