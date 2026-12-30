@@ -522,9 +522,9 @@ pub enum CoreEvent {
     /// A private message came ([`crate::mail`]), or one that you wrote on
     /// another device.
     Private {
-        /// The other person.
-        with: IdentityId,
-        /// The message.
+        /// The conversation.
+        talk: pooch_wire::Hash,
+        /// The letter: a message, or something about one.
         id: crate::mail::letter::LetterId,
     },
     /// The server has a private message of yours for the other person.
@@ -662,7 +662,7 @@ impl MemberCore {
         };
         let mut m = MemberCore {
             replacement: crate::recovery::Replacement::open(profile.dir()),
-            private: crate::mail::Private::open(profile.dir())?,
+            private: crate::mail::Private::open(profile.dir(), profile.config.identity_id()?)?,
             cleanup,
             cleanup_due: false,
             rejoin: None,

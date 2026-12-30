@@ -3,39 +3,55 @@
 //! [`super::shelf`].
 //!
 //! **Who pays:** whoever hands an envelope over, whatever is in it. A point
-//! for every 2 KiB; a person has 10,000 and gets one back every second, one
-//! device half of that. That is as much as they may write elsewhere.
+//! for every 2 KiB that is taken, and one for a no; a person has 10,000 and
+//! gets one back every second, one device half of that. That is as much as
+//! they may write elsewhere. What is sent to a device a second time is on
+//! that device.
 //!
 //! **A mailbox that somebody fills:** at most 20,000 slots of 2 KiB for one
-//! device. From half of that on, each person can add only 200 more until it
-//! has been emptied. For this the server counts, in memory, who added how
-//! many to such a mailbox. In ordinary use it never does.
+//! device, and a million for all together (2 GB). From half of either on,
+//! each person can add only so many more until it is less again. For this
+//! the server counts, in memory, who added how many. In ordinary use it
+//! never does.
 //!
 //! **Copies for one's own devices** stay in memory, up to 4 MiB per person
 //! and 64 MiB in all. What doesn't fit waits in the app that sent it.
 //!
+//! **What goes out** is put together only when it can be sent
+//! ([`Desk::drain`]), and at most [`WINDOW`] envelopes are under way to a
+//! device. So nobody can make the server read or remember much with a small
+//! frame. One that is never confirmed is sent ever more seldom and holds up
+//! nothing.
+//!
 //! Nothing here makes a [`crate::host::HostEvent`]: whatever is printed on
-//! the server's console must not say that somebody wrote a direct message.
+//! the server's console must not say that somebody wrote a private message.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use pooch_crypto::{PublicKey, hash_blake3};
 use pooch_transport::PeerId;
-use pooch_wire::{EntryId, IdentityId};
+use pooch_wire::posted::Way;
+use pooch_wire::{EntryId, Hash, IdentityId};
 
 use super::shelf::{DATA, Shelf};
-use super::{EnvelopeId, MAX_AT, MAX_IDS, MailMsg, NotTaken};
+use super::{EnvelopeId, MAX_IDS, MailMsg, NotTaken, Receipt};
 use crate::error::CoreError;
 
 /// Ticks until a person gets a point back.
 const POINT_EVERY: u64 = 20;
 /// Envelopes under way to one device. More follow as it confirms them.
 const WINDOW: usize = 16;
-/// Ticks after which something unconfirmed is sent again.
+/// Ticks after which something unconfirmed is sent again, the first time.
 const AGAIN: u64 = 100;
+/// After so many tries an envelope doesn't count as under way any more.
+const TRIES: u32 = 3;
 /// Ticks between two looks for what waited too long (an hour).
 const SWEEP: u64 = 72_000;
+/// Ticks that have to pass between two days (20 hours).
+const DAY: u64 = 20 * SWEEP;
+/// IDs that are remembered for a device to tell it that they were fetched.
+const MAX_FETCHED: usize = 4096;
 
 /// Limits of the mailbox (tests make them smaller).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +62,10 @@ pub struct MailLimits {
     pub slots: usize,
     /// Slots each person can add to one that is half full.
     pub each: usize,
+    /// Slots in all mailboxes together.
+    pub all_slots: usize,
+    /// Slots each person can add once half of these are in use.
+    pub each_of_all: usize,
     /// Bytes of copies for a person's own devices.
     pub copies: usize,
     /// The same for everybody together.
@@ -58,6 +78,8 @@ impl Default for MailLimits {
             points: 10_000,
             slots: 20_000,
             each: 200,
+            all_slots: 1_000_000,
+            each_of_all: 10_000,
             copies: 4 << 20,
             all_copies: 64 << 20,
         }
@@ -75,15 +97,15 @@ struct Kept {
     id: EnvelopeId,
     envelope: Vec<u8>,
     from: PublicKey,
-    /// See [`Shelf::get`].
-    at: Option<Vec<EntryId>>,
+    way: Option<Way>,
 }
 
 struct Listener {
     device: PublicKey,
-    /// What is under way, and since when.
-    sent: BTreeMap<EnvelopeId, u64>,
+    /// What is under way: since when, and how often it was sent.
+    sent: BTreeMap<EnvelopeId, (u64, u32)>,
     missed_at: Option<u64>,
+    hello_at: u64,
 }
 
 /// A signed-in session.
@@ -94,23 +116,39 @@ pub(crate) struct Who {
     pub(crate) device: PublicKey,
 }
 
+/// Who there is. Agents and servers have no private mail.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct People {
+    /// The devices of every person who is a member.
+    pub(crate) now: BTreeMap<PublicKey, IdentityId>,
+    /// The same as the mailbox last knew it. `None` if nobody can tell.
+    pub(crate) before: Option<BTreeMap<PublicKey, IdentityId>>,
+    /// Devices of people who aren't members, but were, and could be again.
+    pub(crate) out: BTreeSet<PublicKey>,
+}
+
 /// The mailbox of a server.
 pub(crate) struct Desk {
     shelf: Shelf,
     pub(crate) limits: MailLimits,
-    /// Every device that may have mail, and whose it is.
     people: BTreeMap<PublicKey, IdentityId>,
-    heads: Vec<EntryId>,
     /// Until when each has used up their points.
     used: BTreeMap<Payer, u64>,
     /// Slots each person added to a mailbox that is half full.
     brought: BTreeMap<(PublicKey, IdentityId), usize>,
+    /// Slots each person added since all together were.
+    brought_all: BTreeMap<IdentityId, usize>,
     copies: BTreeMap<PublicKey, Vec<Kept>>,
     fetched: BTreeMap<PublicKey, Vec<EnvelopeId>>,
     here: BTreeMap<PeerId, Listener>,
+    room: BTreeMap<PeerId, usize>,
+    /// For whom there may be something to send.
+    due: BTreeSet<PeerId>,
     out: VecDeque<(PeerId, MailMsg)>,
     tick: u64,
     swept: Option<u64>,
+    /// When a day last passed, in this run.
+    day_at: Option<u64>,
 }
 
 /// Says nothing about who has mail.
@@ -126,50 +164,112 @@ impl Desk {
             shelf: Shelf::open(dir)?,
             limits: MailLimits::default(),
             people: BTreeMap::new(),
-            heads: Vec::new(),
             used: BTreeMap::new(),
             brought: BTreeMap::new(),
+            brought_all: BTreeMap::new(),
             copies: BTreeMap::new(),
             fetched: BTreeMap::new(),
             here: BTreeMap::new(),
+            room: BTreeMap::new(),
+            due: BTreeSet::new(),
             out: VecDeque::new(),
             tick: 0,
             swept: None,
+            day_at: None,
         })
     }
 
-    /// The heads of the membership log that what waits was taken at.
+    /// The heads of the membership log that the mailbox knows. Empty if
+    /// there were too many to note.
     pub(crate) fn was_at(&self) -> Option<&[EntryId]> {
         self.shelf.was_at()
     }
 
-    /// Something in the membership log changed: these are the devices now,
-    /// and `before` those at [`Desk::was_at`].
+    /// What the next statement has to say about it.
+    pub(crate) fn root(&self) -> Option<Hash> {
+        self.shelf.root()
+    }
+
+    /// A statement that says so is on the disk.
+    pub(crate) fn root_is_stated(&mut self) -> Result<(), CoreError> {
+        self.shelf.root_is_stated()
+    }
+
+    /// Something in the membership log changed. Before anything else is
+    /// taken: what waits by now came before that.
     pub(crate) fn community_is(
         &mut self,
-        heads: Vec<EntryId>,
-        before: &BTreeMap<PublicKey, IdentityId>,
-        now: BTreeMap<PublicKey, IdentityId>,
+        heads: &[EntryId],
+        people: People,
     ) -> Result<(), CoreError> {
-        let lost = before.iter().any(|(d, who)| now.get(d) != Some(who));
-        if lost {
-            let was = self.shelf.was_at().unwrap_or_default().to_vec();
-            for c in self.copies.values_mut().flatten() {
-                c.at.get_or_insert_with(|| was.clone());
-            }
+        let People { now, before, out } = people;
+        let lost = before.as_ref().is_none_or(|before| {
+            let mut all = before.iter();
+            all.any(|(d, who)| now.get(d) != Some(who))
+        });
+        let copies = self.copies.values().flatten();
+        let new: Vec<EnvelopeId> = copies.filter(|c| c.way.is_none()).map(|c| c.id).collect();
+        let ways = self.shelf.now_at(heads, lost, &new)?;
+        for c in self.copies.values_mut().flatten() {
+            c.way = c.way.take().or_else(|| ways.get(&c.id).cloned());
         }
-        self.shelf.now_at(&heads, lost)?;
-        self.shelf.only(|d| now.contains_key(d))?;
-        self.copies.retain(|d, _| now.contains_key(d));
-        self.fetched.retain(|d, _| now.contains_key(d));
+        let before = before.unwrap_or_default();
+        self.close_boxes(&now, &before, &out)?;
+        let stays = |d: &PublicKey| now.contains_key(d) || out.contains(d);
+        self.copies.retain(|d, _| stays(d));
+        self.fetched.retain(|d, _| stays(d));
         self.here.retain(|_, l| now.contains_key(&l.device));
         self.people = now;
-        self.heads = heads;
+        Ok(())
+    }
+
+    /// Wipes the mailboxes of devices that were removed. If the person has
+    /// only devices that weren't there before, as after a recovery, those
+    /// hear how much that was. If there are none, they hear it later.
+    fn close_boxes(
+        &mut self,
+        now: &BTreeMap<PublicKey, IdentityId>,
+        before: &BTreeMap<PublicKey, IdentityId>,
+        out: &BTreeSet<PublicKey>,
+    ) -> Result<(), CoreError> {
+        let mut theirs: BTreeMap<IdentityId, Vec<PublicKey>> = BTreeMap::new();
+        for (d, who) in now {
+            theirs.entry(*who).or_default().push(*d);
+        }
+        for d in self.shelf.boxes() {
+            if now.contains_key(&d) || out.contains(&d) {
+                continue;
+            }
+            // A person whose devices were all gone, or a device.
+            let person = Hash(d.0);
+            let waits = theirs.contains_key(&person);
+            let who = before.get(&d).copied().or(waits.then_some(person));
+            if who.is_none() && self.shelf.used_by(&d) == 0 {
+                continue; // still nobody to tell
+            }
+            let count = self.shelf.close(&d)?;
+            let Some(who) = who else { continue };
+            let heirs = theirs.get(&who).cloned().unwrap_or_default();
+            if heirs.is_empty() {
+                self.shelf.add_missed(&PublicKey(who.0), count)?;
+            } else if !heirs.iter().any(|h| before.get(h) == Some(&who)) || waits {
+                for h in heirs {
+                    self.shelf.add_missed(&h, count)?;
+                }
+            }
+        }
         Ok(())
     }
 
     pub(crate) fn gone(&mut self, peer: &PeerId) {
         self.here.remove(peer);
+        self.room.remove(peer);
+        self.due.remove(peer);
+    }
+
+    /// How many more frames can be queued for `peer`.
+    pub(crate) fn has_room(&mut self, peer: PeerId, frames: usize) {
+        self.room.insert(peer, frames);
     }
 
     fn used_up(&self, who: &Payer) -> bool {
@@ -177,52 +277,62 @@ impl Desk {
         self.used.get(who).is_some_and(|until| *until >= most)
     }
 
-    fn pay(&mut self, from: &Who, points: u64) {
-        let each = [
-            (Payer::Person(from.identity), 1),
-            (Payer::Device(from.device), 2),
-        ];
+    fn may(&self, identity: IdentityId, device: PublicKey) -> bool {
+        !self.used_up(&Payer::Person(identity)) && !self.used_up(&Payer::Device(device))
+    }
+
+    fn pay(&mut self, identity: IdentityId, device: PublicKey, points: usize) {
+        let each = [(Payer::Person(identity), 1), (Payer::Device(device), 2)];
         for (who, times) in each {
             let until = self.used.entry(who).or_insert(0);
-            *until = (*until).max(self.tick) + times * points * POINT_EVERY;
+            *until = (*until).max(self.tick) + times * points as u64 * POINT_EVERY;
         }
     }
 
-    /// A frame from somebody who is signed in. `today` counts days.
-    pub(crate) fn handle(&mut self, from: Who, msg: MailMsg, today: u32) -> Result<(), CoreError> {
+    /// A frame from somebody who is signed in.
+    pub(crate) fn handle(&mut self, from: Who, msg: MailMsg) -> Result<(), CoreError> {
         match msg {
             MailMsg::Collect => {
-                let runs = self.shelf.runs();
-                let l = Listener {
+                let (tick, new) = (self.tick, !self.here.contains_key(&from.peer));
+                let l = self.here.entry(from.peer).or_insert_with(|| Listener {
                     device: from.device,
                     sent: BTreeMap::new(),
                     missed_at: None,
-                };
-                self.here.insert(from.peer, l);
-                self.out.push_back((from.peer, MailMsg::Hello { runs }));
-                self.tell_fetched(&from.device);
-                self.send_waiting(&from.device)?;
+                    hello_at: tick,
+                });
+                if new || tick >= l.hello_at + AGAIN {
+                    l.hello_at = tick;
+                    let run = self.shelf.run();
+                    self.out.push_back((from.peer, MailMsg::Hello { run }));
+                }
+                if new {
+                    self.due.insert(from.peer);
+                    self.tell_fetched(&from.device);
+                }
             }
             MailMsg::Drop { to, envelope } => {
                 let id = hash_blake3(&envelope);
-                let answer = match self.take(&from, to, id, envelope, today)? {
-                    Ok(n) => {
-                        let run = self.shelf.run();
-                        MailMsg::Dropped { id, run, n }
-                    }
+                let answer = match self.take(&from, to, id, envelope)? {
+                    Ok(receipt) => MailMsg::Dropped { id, receipt },
                     Err(why) => MailMsg::NotTaken { id, why },
                 };
                 self.out.push_back((from.peer, answer));
-                self.send_waiting(&to)?;
+                self.is_due(&to);
             }
-            MailMsg::Got { ids } => self.got(&from, &ids)?,
+            MailMsg::Got { ids } => self.got(&from, &ids),
             MailMsg::GotMissed { tally, count } => {
                 self.shelf.told_missed(&from.device, &tally, count)?;
                 if let Some(l) = self.here.get_mut(&from.peer) {
                     l.missed_at = None;
                 }
             }
-            _ => {} // not for a server
+            MailMsg::Check { receipts } if self.may(from.identity, from.device) => {
+                self.pay(from.identity, from.device, 1);
+                let (known, lost) = receipts.into_iter().partition(|r| self.shelf.knows(r));
+                let m = MailMsg::Checked { known, lost };
+                self.out.push_back((from.peer, m));
+            }
+            _ => {} // not for a server, or too much of it
         }
         Ok(())
     }
@@ -233,32 +343,62 @@ impl Desk {
         to: PublicKey,
         id: EnvelopeId,
         envelope: Vec<u8>,
-        today: u32,
-    ) -> Result<Result<u64, NotTaken>, CoreError> {
-        let payers = [Payer::Person(from.identity), Payer::Device(from.device)];
-        if payers.iter().any(|p| self.used_up(p)) {
+    ) -> Result<Result<Receipt, NotTaken>, CoreError> {
+        if !self.may(from.identity, from.device) {
             return Ok(Err(NotTaken::Slow));
         }
         let slots = envelope.len().div_ceil(DATA);
-        self.pay(from, slots as u64);
-        let Some(whose) = self.people.get(&to).copied() else {
-            return Ok(Err(NotTaken::Gone));
+        let person = self.people.get(&from.device) == Some(&from.identity);
+        let taken = match self.people.get(&to).copied() {
+            Some(whose) if person && whose == from.identity => {
+                match self.keep_copy(from, to, id, envelope) {
+                    // The same as for anything else, so that it can be told
+                    // apart by nobody.
+                    Ok(()) => Ok(self.shelf.receipt()?),
+                    Err(why) => Err(why),
+                }
+            }
+            Some(_) if person => self.keep(from, to, id, &envelope, slots)?,
+            _ => Err(NotTaken::Gone),
         };
-        if whose == from.identity {
-            return Ok(self.keep_copy(from, to, id, envelope).map(|()| 0));
-        }
-        let used = self.shelf.used_by(&to);
-        if used + slots > self.limits.slots {
+        let points = if taken.is_ok() { slots } else { 1 };
+        self.pay(from.identity, from.device, points);
+        Ok(taken)
+    }
+
+    fn keep(
+        &mut self,
+        from: &Who,
+        to: PublicKey,
+        id: EnvelopeId,
+        envelope: &[u8],
+        slots: usize,
+    ) -> Result<Result<Receipt, NotTaken>, CoreError> {
+        let lim = self.limits;
+        let used = self.shelf.used_by(&to) + slots;
+        let all = self.shelf.used() + slots;
+        let (key, me) = ((to, from.identity), from.identity);
+        let half = used > lim.slots / 2;
+        let half_all = all > lim.all_slots / 2;
+        let brought = self.brought.get(&key).copied().unwrap_or(0) + slots;
+        let brought_all = self.brought_all.get(&me).copied().unwrap_or(0) + slots;
+        if used > lim.slots
+            || all > lim.all_slots
+            || (half && brought > lim.each)
+            || (half_all && brought_all > lim.each_of_all)
+        {
             return Ok(Err(NotTaken::Full));
         }
-        if used + slots > self.limits.slots / 2 {
-            let n = self.brought.entry((to, from.identity)).or_default();
-            if *n + slots > self.limits.each {
-                return Ok(Err(NotTaken::Full));
-            }
-            *n += slots;
+        let Some(receipt) = self.shelf.put(to, id, envelope)? else {
+            return Ok(Err(NotTaken::Full));
+        };
+        if half {
+            self.brought.insert(key, brought);
         }
-        self.shelf.put(to, id, &envelope, today).map(Ok)
+        if half_all {
+            self.brought_all.insert(me, brought_all);
+        }
+        Ok(Ok(receipt))
     }
 
     fn keep_copy(
@@ -286,15 +426,15 @@ impl Desk {
                 id,
                 envelope,
                 from: from.device,
-                at: None,
+                way: None,
             });
         }
         Ok(())
     }
 
-    fn got(&mut self, from: &Who, ids: &[EnvelopeId]) -> Result<(), CoreError> {
+    fn got(&mut self, from: &Who, ids: &[EnvelopeId]) {
         for id in ids {
-            if self.shelf.remove(&from.device, id)? {
+            if self.shelf.remove(&from.device, id) {
                 continue;
             }
             let Some(copies) = self.copies.get_mut(&from.device) else {
@@ -302,7 +442,12 @@ impl Desk {
             };
             if let Some(n) = copies.iter().position(|c| c.id == *id) {
                 let c = copies.remove(n);
-                self.fetched.entry(c.from).or_default().push(c.id);
+                let of = self.fetched.entry(c.from).or_default();
+                // If its app never comes for them, it hands them over again
+                // some day, and nobody is hurt.
+                if of.len() < MAX_FETCHED {
+                    of.push(c.id);
+                }
                 self.tell_fetched(&c.from);
             }
         }
@@ -312,7 +457,15 @@ impl Desk {
         if self.shelf.used_by(&from.device) == 0 {
             self.brought.retain(|(to, _), _| *to != from.device);
         }
-        self.send_waiting(&from.device)
+        if self.shelf.used() <= self.limits.all_slots / 2 {
+            self.brought_all.clear();
+        }
+        self.is_due(&from.device);
+    }
+
+    fn is_due(&mut self, device: &PublicKey) {
+        let theirs = self.here.iter().filter(|(_, l)| l.device == *device);
+        self.due.extend(theirs.map(|(p, _)| *p));
     }
 
     /// Tells a device which of its copies were fetched, if it is here.
@@ -328,85 +481,113 @@ impl Desk {
         }
     }
 
-    /// Sends `device` what waits for it, as far as there is room.
-    fn send_waiting(&mut self, device: &PublicKey) -> Result<(), CoreError> {
+    /// What waits for a session, as far as there is room.
+    fn waiting_for(
+        &mut self,
+        peer: PeerId,
+        room: usize,
+        out: &mut Vec<(PeerId, MailMsg)>,
+    ) -> Result<(), CoreError> {
         let tick = self.tick;
-        let due = |at: Option<&u64>| at.is_none_or(|t| tick >= t + AGAIN);
-        let here: Vec<PeerId> = self
-            .here
-            .iter()
-            .filter(|(_, l)| l.device == *device)
-            .map(|(p, _)| *p)
-            .collect();
-        for peer in here {
-            let Some(l) = self.here.get_mut(&peer) else {
+        let Some(l) = self.here.get_mut(&peer) else {
+            return Ok(());
+        };
+        let device = l.device;
+        if let Some((tally, count)) = self.shelf.missed(&device)
+            && l.missed_at.is_none_or(|t| tick >= t + AGAIN)
+        {
+            l.missed_at = Some(tick);
+            out.push((peer, MailMsg::Missed { tally, count }));
+        }
+        let copies = self.copies.get(&device).into_iter().flatten();
+        let mut under_way = l.sent.values().filter(|(_, tries)| *tries < TRIES).count();
+        let (mut next, mut again) = (Vec::new(), 0);
+        for id in self
+            .shelf
+            .waits(&device)
+            .copied()
+            .chain(copies.map(|c| c.id))
+        {
+            if next.len() >= room.min(WINDOW) {
+                break;
+            }
+            match l.sent.get(&id) {
+                None if under_way < WINDOW => {
+                    under_way += 1;
+                    next.push(id);
+                }
+                Some((t, tries)) if tick >= t + (AGAIN << tries.min(&6)) / 2 => {
+                    again += 1;
+                    next.push(id);
+                }
+                _ => {}
+            }
+        }
+        let whose = self.people.get(&device).copied();
+        if again > 0
+            && let Some(whose) = whose
+        {
+            self.pay(whose, device, again);
+        }
+        for id in next {
+            let copies = self.copies.get(&device).into_iter().flatten();
+            let found = match copies.into_iter().find(|c| c.id == id) {
+                Some(c) => Some((c.envelope.clone(), c.way.clone())),
+                None => self.shelf.get(&device, &id)?,
+            };
+            let Some((envelope, way)) = found else {
                 continue;
             };
-            if let Some((tally, count)) = self.shelf.missed(device)
-                && due(l.missed_at.as_ref())
-            {
-                l.missed_at = Some(tick);
-                let m = MailMsg::Missed { tally, count };
-                self.out.push_back((peer, m));
+            if let Some(l) = self.here.get_mut(&peer) {
+                let sent = l.sent.entry(id).or_insert((tick, 0));
+                *sent = (tick, sent.1 + 1);
             }
-            if self.heads.len() > MAX_AT {
-                continue; // until they are tied together
-            }
-            let copies = self.copies.get(device).into_iter().flatten();
-            let all = self.shelf.waits(device).copied();
-            let mut next = Vec::new();
-            for id in all.chain(copies.map(|c| c.id)) {
-                match l.sent.get(&id) {
-                    None if l.sent.len() + next.len() < WINDOW => next.push(id),
-                    Some(t) if tick >= t + AGAIN => next.push(id),
-                    _ => {}
-                }
-            }
-            for id in next {
-                l.sent.insert(id, tick);
-                let copies = self.copies.get(device).into_iter().flatten();
-                let (envelope, at) = match copies.into_iter().find(|c| c.id == id) {
-                    Some(c) => (c.envelope.clone(), c.at.clone()),
-                    None => match self.shelf.get(device, &id)? {
-                        Some(e) => e,
-                        None => continue,
-                    },
-                };
-                let at = at.unwrap_or_else(|| self.heads.clone());
-                let mail = MailMsg::Mail { id, at, envelope };
-                self.out.push_back((peer, mail));
-            }
+            out.push((peer, MailMsg::Mail { id, way, envelope }));
         }
         Ok(())
     }
 
-    /// Once per tick.
-    pub(crate) fn tick(&mut self, today: u32) -> Result<(), CoreError> {
+    /// Once per tick. `date` is what the clock says, in days.
+    pub(crate) fn tick(&mut self, date: u32) -> Result<(), CoreError> {
         self.tick += 1;
-        if self.swept.is_none_or(|t| self.tick >= t + SWEEP) {
-            self.swept = Some(self.tick);
-            self.shelf.sweep(today)?;
-            let tick = self.tick;
+        let tick = self.tick;
+        if date != self.shelf.date() && self.day_at.is_none_or(|t| tick >= t + DAY) {
+            self.day_at = Some(tick);
+            self.shelf.date_is(date)?;
+            self.swept = None;
+        }
+        if self.swept.is_none_or(|t| tick >= t + SWEEP) {
+            self.swept = Some(tick);
+            self.shelf.sweep()?;
             self.used.retain(|_, until| *until > tick);
         }
-        if self.tick.is_multiple_of(AGAIN) {
-            let here: Vec<PublicKey> = self.here.values().map(|l| l.device).collect();
-            for d in here {
-                self.send_waiting(&d)?;
-            }
+        if tick.is_multiple_of(AGAIN) {
+            self.due.extend(self.here.keys());
         }
         Ok(())
     }
 
-    /// Whether something isn't on the disk for certain.
     #[cfg(test)]
-    pub(crate) fn unsaved(&self) -> bool {
-        self.shelf.unsaved()
+    pub(crate) fn shelf(&mut self) -> &mut Shelf {
+        &mut self.shelf
     }
 
     /// What to send. Everything that it confirms is on the disk by then.
     pub(crate) fn drain(&mut self) -> Result<Vec<(PeerId, MailMsg)>, CoreError> {
-        self.shelf.sync()?;
-        Ok(self.out.drain(..).collect())
+        if !self.shelf.sync() {
+            // Not for certain. Their apps ask again.
+            self.out
+                .retain(|(_, m)| !matches!(m, MailMsg::Dropped { .. }));
+        }
+        let mut out: Vec<(PeerId, MailMsg)> = self.out.drain(..).collect();
+        for peer in std::mem::take(&mut self.due) {
+            // The other half is for everything that can't wait.
+            let room = self.room.get(&peer).map_or(WINDOW, |r| r / 2);
+            if room < WINDOW {
+                self.due.insert(peer);
+            }
+            self.waiting_for(peer, room, &mut out)?;
+        }
+        Ok(out)
     }
 }

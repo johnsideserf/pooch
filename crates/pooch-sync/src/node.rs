@@ -777,7 +777,9 @@ impl SyncNode {
 
     /// What the statements that this server signs from now on say about its
     /// mailbox: the root of a tree ([`pooch_wire::posted`]), or `None` if
-    /// there is nothing to say, which nobody can tell from the outside.
+    /// there is nothing to say, which nobody can tell from the outside. The
+    /// first statement after a removal has to carry the root, so this comes
+    /// before [`SyncNode::tick`], which signs.
     pub fn state_mail(&mut self, root: Option<Hash>) {
         self.mail = root;
     }
@@ -2515,8 +2517,8 @@ impl SyncNode {
         if self.lost_something() {
             return;
         }
-        let seq = self.stmt_seq.max(latest.as_ref().map_or(0, |s| s.seq)) + 1;
         let community = self.store.community();
+        let seq = self.stmt_seq.max(latest.as_ref().map_or(0, |s| s.seq)) + 1;
         // The last statement that everybody keeps ([`pooch_log::letter`]).
         let step = latest.as_ref().and_then(|l| {
             let before = l.prev.and_then(|p| self.store.statement(&p));

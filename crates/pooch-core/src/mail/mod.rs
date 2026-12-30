@@ -1,8 +1,8 @@
-//! **Experiment:** direct messages through a sealed mailbox, beside the
-//! ones in [`crate::channels`]. Text between two people. No app uses it.
+//! Private messages through a sealed mailbox, beside the ones in
+//! [`crate::channels`] that they are to replace. No app uses them yet.
 //!
 //! **In plain words.** Your app signs a message, seals it once for each
-//! device of the other person, and hands the envelopes to the server. The
+//! device of everybody it is for, and hands the envelopes to the server. The
 //! server keeps an envelope until that device has it, and then wipes it. It
 //! writes down for which device something waits and on which day it came,
 //! and nothing else: not from whom, not in which order. Nobody else in the
@@ -12,10 +12,12 @@
 //! ```text
 //! app                         server                       other device
 //! Collect            ->                                    (after signing in)
-//!                    <-  Hello { runs }
+//!                    <-  Hello { run }
+//! Check { receipts } ->                                    (after a restart)
+//!                    <-  Checked { known, lost }
 //! Drop { to, envelope } ->
-//!                    <-  Dropped { id, run, n }
-//!                            Mail { id, at, envelope }  ->
+//!                    <-  Dropped { id, receipt }
+//!                            Mail { id, way, envelope }  ->
 //!                                                       <- Got { ids }
 //! ```
 //!
@@ -24,13 +26,13 @@
 //! An envelope is an HPKE ciphertext (RFC 9180, X-Wing) to the key package
 //! of one device, padded so that there are only five sizes ([`SIZES`]). In
 //! it is a [`letter::Letter`], signed by the device that wrote it, which
-//! names both people. HPKE says nothing about who sealed something; the
-//! signature does.
+//! names everybody in the conversation. HPKE says nothing about who sealed
+//! something; the signature does.
 //!
 //! ## What the server knows
 //!
-//! - **On disk** (`shelf.rs`): per device, the envelopes that wait, the day
-//!   each came, and between which two removals of people or devices.
+//! - **On disk** (`shelf.rs`): per device, the envelopes that wait and the
+//!   day each came.
 //! - **In memory**: who handed over how much lately (`desk.rs`), as for
 //!   everything else. A server that was changed to watch sees who hands
 //!   over what for whom. That can't be helped here.
@@ -40,19 +42,29 @@
 //!   gone, and your app, which keeps them until they are fetched, hands them
 //!   over again.
 //!
+//! ## What other members can find out
+//!
+//! No frame says how much private mail there is. The server's receipts can
+//! only be read by itself. Two things are left, both by handing over junk:
+//! that a mailbox is full (and so when its device emptied it), and that all
+//! mailboxes together are.
+//!
 //! ## What makes it reliable
 //!
 //! - The server confirms an envelope once it is on disk, and wipes it once
 //!   the device says that it has it on its own.
 //! - The app keeps a message until it is confirmed for every device.
 //!   Handing over twice is harmless: devices know a message by its hash.
-//! - Each confirmation names the run of the server and counts up in it. A
-//!   server that was put back from a backup can't name that run, or has a
-//!   lower count for it, and the apps hand over again what it lost
-//!   ([`letter::Runs`]).
-//! - `at`: the state of the community in which the envelope came. A message
-//!   counts if its device was its author's then, so one that was written
-//!   before somebody lost a device or was banned still arrives.
+//! - Whenever the server was started again, an app shows it the receipts it
+//!   holds. One that was put back from a backup says which it doesn't know,
+//!   and the app hands over again what was lost.
+//!
+//! ## Who wrote it, and when
+//!
+//! A letter names the state of the membership log that its author had, and
+//! is judged by that. Only if its author or their device was put out since
+//! does it matter when it came. The server can't just say so: see
+//! [`pooch_log::letter`] and [`pooch_wire::posted`].
 
 pub(crate) mod bag;
 pub(crate) mod desk;
@@ -61,14 +73,15 @@ pub(crate) mod shelf;
 #[cfg(test)]
 mod tests;
 
-pub use bag::{Private, PrivateState, PrivateView, Shown, Unsent};
+pub use bag::{
+    Private, PrivateMessage, PrivateState, PrivateTalk, PrivateView, Shown, Unreadable, Unsent,
+};
 pub use desk::MailLimits;
 
 use pooch_crypto::PublicKey;
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
-use pooch_wire::{EntryId, Hash, WireError};
-
-use letter::Runs;
+use pooch_wire::posted::Way;
+use pooch_wire::{Hash, WireError};
 
 /// Channel byte for these frames. A server or app that doesn't know it
 /// ignores them.
@@ -80,18 +93,26 @@ pub const SIZES: [usize; 5] = [2048, 4096, 8192, 16384, 28672];
 /// Days that something waits for a device.
 pub const KEEP_DAYS: u32 = 90;
 
-/// The most IDs in one message.
+/// The most IDs, or receipts, in one message.
 pub(crate) const MAX_IDS: usize = 256;
 
 /// An envelope's ID: its hash.
 pub type EnvelopeId = Hash;
+
+/// One start of the server, until the next.
+pub type Run = [u8; 16];
+
+/// What the server gives for an envelope that it took. Only the server can
+/// read it: it says when that was, by a count that nobody else may know.
+pub type Receipt = [u8; 64];
 
 /// Why the server doesn't take an envelope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotTaken {
     /// That isn't a member's device, or not any more.
     Gone,
-    /// Too much waits for that device already. Try again later.
+    /// Too much waits for that device already, or altogether. Try again
+    /// later.
     Full,
     /// This person has handed over as much as anybody may at once.
     Slow,
@@ -100,10 +121,10 @@ pub enum NotTaken {
 /// A frame on [`CH_MAIL`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MailMsg {
-    /// Server → app: there is a mailbox here, and what it remembers.
+    /// Server → app: there is a mailbox here.
     Hello {
-        /// Its runs.
-        runs: Runs,
+        /// Random, and new whenever the server starts.
+        run: Run,
     },
     /// App → server: I'm here. Send me what waits, and from now on what
     /// comes.
@@ -119,11 +140,8 @@ pub enum MailMsg {
     Dropped {
         /// Which.
         id: EnvelopeId,
-        /// The run it was taken in.
-        run: [u8; 16],
-        /// How many had been taken for keeping by then. 0 for one of your
-        /// own devices: those aren't written down.
-        n: u64,
+        /// The proof.
+        receipt: Receipt,
     },
     /// Server → app: I don't take it.
     NotTaken {
@@ -136,9 +154,9 @@ pub enum MailMsg {
     Mail {
         /// Which.
         id: EnvelopeId,
-        /// Heads of the membership log when it came, or later, but before
-        /// anybody was removed.
-        at: Vec<EntryId>,
+        /// If somebody was put out while it waited: the way to the root
+        /// that the server's statement carries.
+        way: Option<Way>,
         /// The envelope.
         envelope: Vec<u8>,
     },
@@ -147,7 +165,7 @@ pub enum MailMsg {
         /// Which.
         ids: Vec<EnvelopeId>,
     },
-    /// Server → device: so many waited too long and are gone.
+    /// Server → device: so many are gone that this device never got.
     Missed {
         /// A random name for this count: it may come twice.
         tally: Hash,
@@ -166,22 +184,37 @@ pub enum MailMsg {
         /// Which.
         ids: Vec<EnvelopeId>,
     },
+    /// App → server: do you still know these?
+    Check {
+        /// From an earlier run.
+        receipts: Vec<Receipt>,
+    },
+    /// Server → app: the answer.
+    Checked {
+        /// What these are for was here when I started.
+        known: Vec<Receipt>,
+        /// I know nothing of these.
+        lost: Vec<Receipt>,
+    },
 }
 
-/// The most heads in a [`MailMsg::Mail`]: with the largest envelope they
-/// still fit in one frame. The server ties loose ends together long before.
-pub(crate) const MAX_AT: usize = 48;
+fn some<T>(all: Vec<T>) -> Result<Vec<T>, WireError> {
+    if all.len() > MAX_IDS {
+        return Err(WireError::Shape("too many at once".into()));
+    }
+    Ok(all)
+}
 
 fn ids(d: &mut Dec<'_>) -> Result<Vec<Hash>, WireError> {
-    let ids = d.list(|d| d.hash())?;
-    if ids.len() > MAX_IDS {
-        return Err(WireError::Shape("too many IDs".into()));
-    }
-    Ok(ids)
+    some(d.list(|d| d.hash())?)
 }
 
-fn run(d: &mut Dec<'_>) -> Result<[u8; 16], WireError> {
-    <[u8; 16]>::try_from(d.bytes()?).map_err(|_| WireError::Shape("a run has 16 bytes".into()))
+fn receipts(d: &mut Dec<'_>) -> Result<Vec<Receipt>, WireError> {
+    some(d.list(sized)?)
+}
+
+pub(crate) fn sized<const N: usize>(d: &mut Dec<'_>) -> Result<[u8; N], WireError> {
+    <[u8; N]>::try_from(d.bytes()?).map_err(|_| WireError::Shape(format!("not {N} bytes")))
 }
 
 fn envelope(d: &mut Dec<'_>) -> Result<Vec<u8>, WireError> {
@@ -203,17 +236,19 @@ impl MailMsg {
     /// Encodes.
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        let list = |e: &mut Enc, ids: &[Hash]| {
+        let ids = |e: &mut Enc, ids: &[Hash]| {
             e.list(ids, |e, h| {
                 e.hash(h);
             });
         };
+        let receipts = |e: &mut Enc, all: &[Receipt]| {
+            e.list(all, |e, r| {
+                e.bytes(r);
+            });
+        };
         match self {
-            MailMsg::Hello { runs } => {
-                e.array(2).u64(0);
-                e.list(&runs.0, |e, (run, last)| {
-                    e.array(2).bytes(run).u64(*last);
-                });
+            MailMsg::Hello { run } => {
+                e.array(2).u64(0).bytes(run);
             }
             MailMsg::Collect => {
                 e.array(1).u64(1);
@@ -221,8 +256,8 @@ impl MailMsg {
             MailMsg::Drop { to, envelope } => {
                 e.array(3).u64(2).key(to).bytes(envelope);
             }
-            MailMsg::Dropped { id, run, n } => {
-                e.array(4).u64(3).hash(id).bytes(run).u64(*n);
+            MailMsg::Dropped { id, receipt } => {
+                e.array(3).u64(3).hash(id).bytes(receipt);
             }
             MailMsg::NotTaken { id, why } => {
                 let why = match why {
@@ -232,14 +267,13 @@ impl MailMsg {
                 };
                 e.array(3).u64(4).hash(id).u64(why);
             }
-            MailMsg::Mail { id, at, envelope } => {
+            MailMsg::Mail { id, way, envelope } => {
                 e.array(4).u64(5).hash(id);
-                list(&mut e, at);
-                e.bytes(envelope);
+                e.opt(way, |e, w| w.write(e)).bytes(envelope);
             }
-            MailMsg::Got { ids } => {
+            MailMsg::Got { ids: all } => {
                 e.array(2).u64(6);
-                list(&mut e, ids);
+                ids(&mut e, all);
             }
             MailMsg::Missed { tally, count } => {
                 e.array(3).u64(7).hash(tally).u64(*count);
@@ -247,9 +281,18 @@ impl MailMsg {
             MailMsg::GotMissed { tally, count } => {
                 e.array(3).u64(8).hash(tally).u64(*count);
             }
-            MailMsg::Fetched { ids } => {
+            MailMsg::Fetched { ids: all } => {
                 e.array(2).u64(9);
-                list(&mut e, ids);
+                ids(&mut e, all);
+            }
+            MailMsg::Check { receipts: all } => {
+                e.array(2).u64(10);
+                receipts(&mut e, all);
+            }
+            MailMsg::Checked { known, lost } => {
+                e.array(3).u64(11);
+                receipts(&mut e, known);
+                receipts(&mut e, lost);
             }
         }
         e.into_bytes()
@@ -264,25 +307,16 @@ impl MailMsg {
                 let tag = d.u64()?;
                 let want = match tag {
                     1 => 1,
-                    0 | 6 | 9 => 2,
-                    2 | 4 | 7 | 8 => 3,
-                    3 | 5 => 4,
+                    0 | 6 | 9 | 10 => 2,
+                    2 | 3 | 4 | 7 | 8 | 11 => 3,
+                    5 => 4,
                     _ => return Err(WireError::Shape(format!("unknown mail message {tag}"))),
                 };
                 if n != want {
                     return Err(WireError::Shape("mail message length".into()));
                 }
                 Ok(match tag {
-                    0 => {
-                        let runs = d.list(|d| {
-                            d.array_of(2)?;
-                            Ok((run(d)?, d.u64()?))
-                        })?;
-                        if runs.len() > letter::MAX_RUNS {
-                            return Err(WireError::Shape("too many runs".into()));
-                        }
-                        MailMsg::Hello { runs: Runs(runs) }
-                    }
+                    0 => MailMsg::Hello { run: sized(d)? },
                     1 => MailMsg::Collect,
                     2 => MailMsg::Drop {
                         to: d.key()?,
@@ -290,8 +324,7 @@ impl MailMsg {
                     },
                     3 => MailMsg::Dropped {
                         id: d.hash()?,
-                        run: run(d)?,
-                        n: d.u64()?,
+                        receipt: sized(d)?,
                     },
                     4 => MailMsg::NotTaken {
                         id: d.hash()?,
@@ -302,15 +335,11 @@ impl MailMsg {
                             _ => return Err(WireError::Shape("unknown reason".into())),
                         },
                     },
-                    5 => {
-                        let id = d.hash()?;
-                        let at = d.list(|d| d.hash())?;
-                        if at.len() > MAX_AT {
-                            return Err(WireError::Shape("too many heads".into()));
-                        }
-                        let envelope = envelope(d)?;
-                        MailMsg::Mail { id, at, envelope }
-                    }
+                    5 => MailMsg::Mail {
+                        id: d.hash()?,
+                        way: d.opt(Way::read)?,
+                        envelope: envelope(d)?,
+                    },
                     6 => MailMsg::Got { ids: ids(d)? },
                     7 => MailMsg::Missed {
                         tally: d.hash()?,
@@ -320,7 +349,14 @@ impl MailMsg {
                         tally: d.hash()?,
                         count: d.u64()?,
                     },
-                    _ => MailMsg::Fetched { ids: ids(d)? },
+                    9 => MailMsg::Fetched { ids: ids(d)? },
+                    10 => MailMsg::Check {
+                        receipts: receipts(d)?,
+                    },
+                    _ => MailMsg::Checked {
+                        known: receipts(d)?,
+                        lost: receipts(d)?,
+                    },
                 })
             },
             |m| m.encode(),

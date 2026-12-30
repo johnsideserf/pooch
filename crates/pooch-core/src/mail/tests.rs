@@ -23,9 +23,13 @@ use crate::memnet::MemCommunity;
 use crate::moderation::BanWith;
 use crate::send::Draft;
 
+mod findings;
 mod format;
+mod kinds;
+mod random;
 
 const DEVICES: [&str; 4] = ["alice", "alice2", "bob", "bob2"];
+const SALT: letter::Salt = [5; 16];
 
 /// Alice and Bob with two devices each, and people who have nothing to do
 /// with it.
@@ -140,9 +144,9 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 /// The slots in use in a mailbox file: number and header.
 fn slots(dir: &Path) -> Vec<(usize, Vec<u8>)> {
     let b = std::fs::read(dir.join(shelf::FILE)).unwrap();
-    let all = b[8 + 400 * 48..].chunks(92 + 2048).enumerate();
+    let all = b[shelf::BASE..].chunks(shelf::SLOT).enumerate();
     let used = all.filter(|(_, s)| s[0] == 1);
-    used.map(|(n, s)| (n, s[..92].to_vec())).collect()
+    used.map(|(n, s)| (n, s[..shelf::HEAD].to_vec())).collect()
 }
 
 /// How many entries are in every log that `store` has.
@@ -159,9 +163,15 @@ fn seal_for(c: &MemCommunity, as_: &str, letter: &letter::Signed, to: &PublicKey
     let core = &c.nodes[as_].core;
     let log = KeyLog::read(core.store());
     let info = envelope_info(&core.store().community(), to);
-    let plain = pad(letter.bytes()).unwrap();
-    let kp = bag::latest_kp(&log, to).unwrap();
-    join(core.groups.engine().seal_to(kp, &info, &plain).unwrap())
+    let plain = pad(&letter.bytes()).unwrap();
+    let identity = log.kps[to].last().unwrap().identity;
+    let to = pooch_group::Leaf {
+        identity,
+        device: *to,
+    };
+    let now = crate::entries::now_ms();
+    let engine = core.groups.engine();
+    join(engine.seal_to(&log, &to, now, &info, &plain).unwrap())
 }
 
 fn hand_over(c: &MemCommunity, as_: &str, to: PublicKey, envelope: Vec<u8>) {
@@ -186,7 +196,7 @@ fn letter(c: &MemCommunity, author: &str, people: [&str; 2], text: &str) -> Lett
         heads: store.membership().heads(),
         devices: Hash::ZERO,
         ts: 1,
-        content: Content::Message { text: text.into() },
+        content: kinds::message(text),
     }
 }
 
@@ -499,7 +509,7 @@ fn a_stolen_server_names_no_sender() {
     let mut say: Vec<Vec<u8>> = Vec::new();
     for (_, mut h) in slots(&c.host_dir) {
         h[36..68].fill(0);
-        h[76..92].fill(0);
+        h[76..shelf::HEAD].fill(0);
         say.push(h);
     }
     say.sort();
@@ -532,7 +542,7 @@ fn delivered_mail_is_gone() {
     let waiting = std::fs::read(c.host_dir.join(shelf::FILE)).unwrap();
     let used = slots(&c.host_dir);
     assert_eq!(used.len(), 1 + 14);
-    let part = |n: usize| &waiting[8 + 400 * 48 + n * 2140 + 92..][..64];
+    let part = |n: usize| &waiting[shelf::BASE + n * shelf::SLOT + shelf::HEAD..][..64];
     let parts: Vec<Vec<u8>> = used.iter().map(|(n, _)| part(*n).to_vec()).collect();
     let ids: Vec<[u8; 32]> = used
         .iter()
@@ -570,7 +580,7 @@ fn order_and_time_arent_kept() {
             &mut c,
             if n % 2 == 0 { "alice" } else { "carl" },
             "bob",
-            &"x".repeat(1 + n * 20),
+            &"x".repeat(1 + n * 17),
         );
         steps(&mut c, 10);
         for (at, h) in slots(&c.host_dir) {
@@ -628,23 +638,22 @@ fn bob_cant_pass_alice_on() {
     steps(&mut c, 40);
     let carl = device(&c, "carl");
     // Her letter as it is, sealed for Carl.
-    let hers = letter(&c, "alice", ["alice", "bob"], "between us").sign(&key(&c, "alice"));
+    let hers = letter(&c, "alice", ["alice", "bob"], "between us").sign(&key(&c, "alice"), &SALT);
     let e = seal_for(&c, "bob", &hers, &carl);
     hand_over(&c, "bob", carl, e);
     // One "by Alice" to Carl, signed by Bob's device.
-    let fake = letter(&c, "alice", ["alice", "carl"], "I like Bob").sign(&key(&c, "bob"));
+    let fake = letter(&c, "alice", ["alice", "carl"], "I like Bob").sign(&key(&c, "bob"), &SALT);
     let e = seal_for(&c, "bob", &fake, &carl);
     hand_over(&c, "bob", carl, e);
     // Control: what he may do.
-    let own = letter(&c, "bob", ["bob", "carl"], "it's me").sign(&key(&c, "bob"));
+    let own = letter(&c, "bob", ["bob", "carl"], "it's me").sign(&key(&c, "bob"), &SALT);
     let e = seal_for(&c, "bob", &own, &carl);
     hand_over(&c, "bob", carl, e.clone());
     // A server that hands it to somebody else.
     let id = hash_blake3(&e);
-    let at = c.host.store().membership().heads();
     let mail = MailMsg::Mail {
         id,
-        at,
+        way: None,
         envelope: e,
     };
     let server = c.nodes["dana"].core.server_peer();
@@ -658,7 +667,9 @@ fn bob_cant_pass_alice_on() {
     }
     let kept = |who: &str| files(&c.nodes[who].dir).remove(bag::FILE).unwrap();
     assert!(!has(&kept("carl"), b"between us"), "he keeps nothing of it");
-    assert!(!has(&kept("carl"), b"I like Bob") && !has(&kept("dana"), b"it's me"));
+    assert!(!has(&kept("dana"), b"it's me"));
+    // What somebody signed in a wrong name is held back and counted.
+    assert_eq!(c.nodes["carl"].core.private_unreadable().refused, 1);
     assert!(has(&kept("carl"), b"it's me"));
     assert!(slots(&c.host_dir).is_empty(), "nobody holds on to them");
 }
@@ -679,7 +690,7 @@ fn replayed_and_changed_envelopes_do_nothing() {
         .into_iter()
         .find(|r| r.to == bob && r.bytes[0] == CH_MAIL);
     let mail = mail.unwrap();
-    let MailMsg::Mail { at, envelope, .. } = MailMsg::decode(&mail.bytes[1..]).unwrap() else {
+    let MailMsg::Mail { envelope, .. } = MailMsg::decode(&mail.bytes[1..]).unwrap() else {
         panic!("not mail");
     };
     for n in 0..20 {
@@ -688,8 +699,8 @@ fn replayed_and_changed_envelopes_do_nothing() {
             envelope[n * 90] ^= 1;
         }
         let id = Hash([n as u8; 32]); // it can lie about this as well
-        let at = at.clone();
-        let m = MailMsg::Mail { id, at, envelope };
+        let way = None;
+        let m = MailMsg::Mail { id, way, envelope };
         c.net.inject_raw(mail.from, bob, m.to_frame()).unwrap();
         steps(&mut c, 3);
     }
@@ -721,7 +732,7 @@ fn a_stolen_phone_gets_nothing_more() {
     steps(&mut c, 600);
     assert!(texts(&c, "bob2", "alice").is_empty());
     // The thief signs as Bob, and Carl hands it over for him.
-    let l = letter(&c, "bob", ["alice", "bob"], "send money").sign(&old_key);
+    let l = letter(&c, "bob", ["alice", "bob"], "send money").sign(&old_key, &SALT);
     let alice = device(&c, "alice");
     let e = seal_for(&c, "carl", &l, &alice);
     hand_over(&c, "carl", alice, e);
@@ -739,7 +750,7 @@ fn a_banned_member_cant_drop() {
     steps(&mut c, 40);
     let alice = c.identity("alice").unwrap();
     let bob = device(&c, "bob");
-    let late = letter(&c, "alice", ["alice", "bob"], "too late").sign(&key(&c, "alice"));
+    let late = letter(&c, "alice", ["alice", "bob"], "too late").sign(&key(&c, "alice"), &SALT);
     let sealed = seal_for(&c, "carl", &late, &bob);
     let core = &mut c.node("owner").unwrap().core;
     core.ban_member(alice, BanWith::default()).unwrap();
@@ -898,14 +909,18 @@ fn after_ninety_days_it_is_gone_and_bob_is_told() {
         say(&mut c, "alice", "bob", &format!("{n}"));
     }
     steps(&mut c, 60);
-    let wait = |days: u64| AFTER.store(days * DAY_S, std::sync::atomic::Ordering::Relaxed);
-    for (days, left) in [(90, 3), (91, 0)] {
-        wait(days);
-        c.restart_host().unwrap(); // it looks then, and once an hour
+    let day = |c: &mut MemCommunity, n: u64| {
+        AFTER.store(n * DAY_S, std::sync::atomic::Ordering::Relaxed);
+        c.restart_host().unwrap(); // it counts a day then, or after 20 hours
         c.host.set_clock(later);
-        steps(&mut c, 300);
-        assert_eq!(slots(&c.host_dir).len(), left, "after {days} days");
+        steps(c, 2);
+    };
+    for n in 1..=91 {
+        day(&mut c, n);
+        let left = if n <= 90 { 3 } else { 0 };
+        assert_eq!(slots(&c.host_dir).len(), left, "after {n} days");
     }
+    steps(&mut c, 300);
     say(&mut c, "alice", "bob", "still me");
     steps(&mut c, 40);
     c.come_back("bob").unwrap();
@@ -980,184 +995,26 @@ fn a_server_put_back_from_a_backup_loses_nothing() {
     );
 }
 
-/// Everything at once: frames are lost, doubled and late, apps and server
-/// stop at any step, also between saving and saying so. In the end every
-/// device has every message once, and what one device wrote in its order.
-#[test]
-fn nothing_lost_nothing_twice() {
-    let cases = std::env::var("PROPTEST_CASES").ok();
-    let cases = cases.and_then(|v| v.parse::<u32>().ok()).unwrap_or(40);
-    let seeds: Vec<u64> = match std::env::var("POOCH_MAIL_SEED") {
-        Ok(s) => vec![s.parse().unwrap()],
-        Err(_) => {
-            let mut rng = SimRng::new(0x4A11);
-            (0..cases.div_ceil(10).max(1))
-                .map(|_| rng.next_u64())
-                .collect()
-        }
-    };
-    for seed in seeds {
-        random_run(seed);
-    }
-}
-
-fn step_or_crash(c: &mut MemCommunity, seed: u64) {
-    if let Err(e) = c.step() {
-        assert_eq!(e.code(), "test.crash", "seed {seed}: {e}");
-        let armed = |n: &crate::memnet::MemNode| n.core.groups().kill_armed();
-        let fired: Vec<String> = c
-            .nodes
-            .iter()
-            .filter(|(_, n)| !armed(n))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for who in fired {
-            c.restart(&who).unwrap();
-        }
-    }
-}
-
-fn random_run(seed: u64) {
-    let mut rng = SimRng::new(seed);
-    let (_d, mut c) = pack(seed);
-    // Losing one frame of a sign-in ends it, which no real connection does.
-    // Those are lost by cutting the connection.
-    c.net.set_faults_for(Some(CH_MAIL));
-    let mut wrote: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for n in 0..60 {
-        let who = DEVICES[rng.index(4)];
-        let other = if who.starts_with("alice") {
-            "bob"
-        } else {
-            "alice"
-        };
-        match rng.below(12) {
-            0..=4 => {
-                let text = format!("{who} {n}");
-                let to = c.identity(other).unwrap();
-                let core = &mut c.node(who).unwrap().core;
-                match core.private_say(&to, &text) {
-                    Ok(_) => {}
-                    Err(e) if e.code() == "test.crash" => c.restart(who).unwrap(),
-                    Err(e) => panic!("seed {seed}: {e}"),
-                }
-                wrote.entry(who).or_default().push(text);
-            }
-            5 if c.is_cut(who) => c.reconnect(who),
-            5 => c.cut(who).unwrap(),
-            6 => c.restart(who).unwrap(),
-            7 => c.restart_host().unwrap(),
-            8 | 9 => {
-                let all = [Kill::BeforeDrop, Kill::BeforeMailKept, Kill::BeforeGot];
-                let k = all[rng.index(3)];
-                c.node(who).unwrap().core.groups_mut().kill_at(Some(k));
-            }
-            _ => c.net.set_faults(Faults {
-                drop_per_mille: rng.range(0, 500) as u32,
-                dup_per_mille: rng.range(0, 300) as u32,
-                min_delay: 1,
-                max_delay: rng.range(1, 12),
-            }),
-        }
-        for _ in 0..rng.range(1, 40) {
-            step_or_crash(&mut c, seed);
-        }
-    }
-    c.net.set_faults(Faults::NONE);
-    // If the word that a copy was fetched got lost, its sender keeps the
-    // copy until the server starts again. That does no harm.
-    c.restart_host().unwrap();
-    for who in DEVICES {
-        c.reconnect(who);
-        c.node(who).unwrap().core.groups_mut().kill_at(None);
-    }
-    c.run_until(9000, |c| {
-        DEVICES.iter().all(|w| c.nodes[*w].core.private_all_done())
-    })
-    .unwrap_or_else(|e| {
-        for w in DEVICES {
-            let core = &c.nodes[w].core;
-            let says = core.private.describe();
-            eprintln!("{w}: {:?} synced {} {says}", core.auth(), core.synced());
-        }
-        panic!("seed {seed}: {e}")
-    });
-    steps(&mut c, 400);
-    let first = texts(&c, "alice", "bob");
-    for who in DEVICES {
-        let other = if who.starts_with("alice") {
-            "bob"
-        } else {
-            "alice"
-        };
-        let got = texts(&c, who, other);
-        for (author, all) in &wrote {
-            let of = format!("{author} ");
-            let theirs: Vec<_> = got.iter().filter(|t| t.starts_with(&of)).cloned().collect();
-            assert_eq!(theirs, *all, "seed {seed}: {author} at {who}");
-        }
-        assert_eq!(got, first, "seed {seed}: the same order at {who}");
-    }
-    assert!(slots(&c.host_dir).is_empty(), "seed {seed}");
-}
-
 /// The server says that it has something only once it is on the disk.
 #[test]
 fn it_is_written_before_it_is_confirmed() {
     let dir = tempfile::tempdir().unwrap();
-    let mut d = desk::Desk::open(dir.path()).unwrap();
-    let (alice, bob) = (PublicKey([1; 32]), PublicKey([2; 32]));
-    let who = desk::Who {
-        peer: PeerId([1; 32]),
-        identity: Hash([1; 32]),
-        device: alice,
-    };
-    let people: BTreeMap<PublicKey, IdentityId> =
-        [(alice, Hash([1; 32])), (bob, Hash([2; 32]))].into();
-    d.community_is(vec![Hash([9; 32]) as EntryId], &people, people.clone())
-        .unwrap();
+    let mut d = findings::a_desk(dir.path(), &[PublicKey([1; 32]), PublicKey([2; 32])]);
     d.drain().unwrap();
     let m = MailMsg::Drop {
-        to: bob,
+        to: PublicKey([2; 32]),
         envelope: vec![5; SIZES[1]],
     };
-    d.handle(who, m, 20_000).unwrap();
-    assert!(d.unsaved());
+    d.handle(findings::who(PublicKey([1; 32])), m).unwrap();
+    assert!(d.shelf().unsaved());
     let out = d.drain().unwrap();
-    assert!(matches!(out[..], [(_, MailMsg::Dropped { n: 1, .. })]));
-    assert!(!d.unsaved());
+    assert!(matches!(out[..], [(_, MailMsg::Dropped { .. })]));
+    assert!(!d.shelf().unsaved());
 }
 
 // ---------------------------------------------------------------------
-// What isn't solved, and what can't be helped
+// What can't be helped
 // ---------------------------------------------------------------------
-
-/// **A gap.** The device takes the server's word for when an envelope came.
-/// A dishonest server that works together with whoever has a stolen device
-/// can say "before it was removed", and the letter counts. Neither of them
-/// can do it alone (see `a_stolen_phone_gets_nothing_more`).
-#[test]
-fn a_dishonest_server_can_backdate_for_a_stolen_device() {
-    let (_d, mut c) = pack(25);
-    let before = c.host.store().membership().heads();
-    let (phone, old_key) = (device(&c, "bob2"), key(&c, "bob2"));
-    let core = &mut c.node("bob").unwrap().core;
-    core.remove_device(&phone, OnPurpose::default()).unwrap();
-    steps(&mut c, 100);
-    let l = letter(&c, "bob", ["alice", "bob"], "send money").sign(&old_key);
-    let envelope = seal_for(&c, "carl", &l, &device(&c, "alice"));
-    let server = c.nodes["alice"].core.server_peer();
-    let now = c.host.store().membership().heads();
-    for (at, counts) in [(now, 0), (before, 1)] {
-        let (id, envelope) = (hash_blake3(&envelope), envelope.clone());
-        let m = MailMsg::Mail { id, at, envelope };
-        c.net
-            .inject_raw(server, peer(&c, "alice"), m.to_frame())
-            .unwrap();
-        steps(&mut c, 10);
-        assert_eq!(texts(&c, "alice", "bob").len(), counts);
-    }
-}
 
 /// Whether Bob is there must not show in how fast something counts as sent.
 #[test]

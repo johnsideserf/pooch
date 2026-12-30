@@ -1586,18 +1586,35 @@ impl Engine {
     }
 
     // ------------------------------------------------------------------
-    // Sealing to one device (experiment: the mailbox in `pooch-core`)
+    // Sealing to one device (the mailbox in `pooch-core`)
     // ------------------------------------------------------------------
 
-    /// HPKE-seals `plain` to the device that published `to`. Returns the KEM
-    /// output and the ciphertext. It says nothing about who sealed it.
+    /// HPKE-seals `plain` to a device, with the newest of its key packages
+    /// that is valid now. If none is, because it was away for months, with
+    /// the newest: it still has the key for that one longest. Returns the
+    /// KEM output and the ciphertext, or `None` if it has published none.
+    /// It says nothing about who sealed it.
     pub fn seal_to(
         &self,
-        to: &KpRec,
+        log: &KeyLog,
+        to: &Leaf,
+        now: u64,
         info: &[u8],
         plain: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), GroupError> {
-        mls::seal_to(&self.crypto, &to.bytes, info, plain)
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let mut newest = None;
+        for r in log.kps.get(&to.device)?.iter().rev() {
+            let p = mls::Package::read(&self.crypto, &self.community, &r.bytes);
+            let Some(p) = p.filter(|p| r.identity == to.identity && p.leaf == Some(*to)) else {
+                continue;
+            };
+            newest = newest.or(Some(r));
+            if p.valid_at(now) {
+                newest = Some(r);
+                break;
+            }
+        }
+        mls::seal_to(&self.crypto, &newest?.bytes, info, plain).ok()
     }
 
     /// Opens what was sealed to this device, with whichever of its key

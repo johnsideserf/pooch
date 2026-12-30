@@ -19,6 +19,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pooch_core::mail::Shown;
+use pooch_core::mail::letter::Content;
 use pooch_core::member::{CoreEvent, MemberCore};
 use pooch_core::memnet::MemCommunity;
 use pooch_core::net::{HostStart, JoinAs, RunningHost, Session, enroll_device, join, start_host};
@@ -243,6 +244,52 @@ fn bytes_and_steps_in_memory() {
                 );
             }
         }
+    }
+}
+
+/// Messages in a group of ten, two of them with a second device; and the
+/// tree that the server makes when somebody is put out.
+#[test]
+#[ignore = "measures; run it in a release build"]
+fn a_group_of_ten_and_a_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = in_memory(dir.path(), 10);
+    let people = ["alice", "bob", "m3", "m4", "m5", "m6", "m7", "m8", "m9"];
+    let others: Vec<IdentityId> = people.iter().map(|p| c.identity(p).unwrap()).collect();
+    let core = &mut c.node("owner").unwrap().core;
+    let talk = core.private_start(&others).unwrap();
+    for len in [4, 5000] {
+        for idle in [true, false] {
+            c.net.record();
+            for n in 0..20 {
+                if !idle {
+                    let (text, reply_to) = (text(n, len), None);
+                    let what = Content::Message { text, reply_to };
+                    let core = &mut c.node("owner").unwrap().core;
+                    core.private_write(&talk, what).unwrap();
+                }
+                for _ in 0..37 {
+                    c.step().unwrap();
+                }
+            }
+            let (out, got) = bytes(&c);
+            let of = |m: &BTreeMap<PeerId, u64>, who: &str| {
+                m.get(&c.nodes[who].net.local_peer()).unwrap_or(&0) / 20
+            };
+            println!(
+                "10 people, 12 devices, text {len}, idle {idle}: the writer sends {}, bob gets {}",
+                of(&out, "owner"),
+                of(&got, "bob")
+            );
+        }
+    }
+    for many in [1000u32, 20_000, 100_000] {
+        let all: Vec<_> = (0..many)
+            .map(|n| pooch_crypto::hash_blake3(&n.to_be_bytes()))
+            .collect();
+        let start = Instant::now();
+        let made = pooch_wire::posted::tree(&[7; 32], &all).1.len();
+        println!("tree over {made} envelopes: {:?}", start.elapsed());
     }
 }
 

@@ -56,7 +56,7 @@ use crate::error::CoreError;
 use crate::files::FileLimits;
 use crate::files::host::{Asker, HostFiles};
 use crate::group::Groups;
-use crate::mail::desk::{Desk, Who};
+use crate::mail::desk::{Desk, People, Who};
 use crate::mail::{CH_MAIL, MailLimits, MailMsg};
 use crate::profile::{Profile, parse_hash};
 use crate::recovery::only_replaces;
@@ -298,11 +298,16 @@ fn ended(
     }
 }
 
-/// Every member's devices at `heads`.
-fn devices_at(view: &MembershipView, heads: &[EntryId]) -> BTreeMap<PublicKey, IdentityId> {
+/// The devices, at `heads`, of every member who is a person: neither a
+/// server nor an agent.
+fn people_at(view: &MembershipView, heads: &[EntryId]) -> BTreeMap<PublicKey, IdentityId> {
     let past = view.graph().closure_of_ids(heads);
     let state = view.state_shared(heads);
-    let members = state.members.keys().filter(|id| state.is_member(id));
+    let members = state.members.keys().filter(|id| {
+        state.is_member(id)
+            && !state.servers.contains(id)
+            && view.identities().agent_of(view.graph(), id).is_none()
+    });
     let each = members.flat_map(|id| {
         let devices = view.identities().devices_in(id, &past);
         devices.into_iter().map(|d| (d, *id))
@@ -633,13 +638,38 @@ impl HostCore {
             return Ok(());
         }
         let was = match (&self.mail_at, self.mail.was_at()) {
-            (Some(at), _) => at.clone(),
-            (None, Some(at)) => at.to_vec(),
-            (None, None) => heads.clone(),
+            (Some(at), _) => Some(at.clone()),
+            (None, Some([])) => None, // it couldn't note them
+            // Or the server stopped before the last ones were on the disk.
+            (None, Some(at)) => at
+                .iter()
+                .all(|h| view.graph().contains(h))
+                .then(|| at.to_vec()),
+            (None, None) => Some(heads.clone()),
         };
-        let (before, now) = (devices_at(view, &was), devices_at(view, &heads));
-        self.mail.community_is(heads.clone(), &before, now)?;
+        let now = people_at(view, &heads);
+        let past = view.graph().closure_of_ids(&heads);
+        let ever = view.ever_added();
+        let all = ever
+            .iter()
+            .flat_map(|id| view.identities().devices_in(id, &past));
+        let out = all.filter(|d| !now.contains_key(d)).collect();
+        let before = was.map(|was| people_at(view, &was));
+        self.mail
+            .community_is(&heads, People { now, before, out })?;
+        self.node.state_mail(self.mail.root());
         self.mail_at = Some(heads);
+        Ok(())
+    }
+
+    /// The root of the mailbox is in a statement that is on the disk.
+    fn mail_is_stated(&mut self) -> Result<(), CoreError> {
+        let root = self.mail.root();
+        let said = self.node.last_statement().map(|s| s.mail);
+        if root.is_some() && root == said {
+            self.mail.root_is_stated()?;
+            self.node.state_mail(None);
+        }
         Ok(())
     }
 
@@ -657,9 +687,8 @@ impl HostCore {
         let Ok(m) = MailMsg::decode(bytes) else {
             return;
         };
-        let today = self.today();
         let done = self.tell_mail();
-        if let Err(e) = done.and_then(|()| self.mail.handle(who, m, today)) {
+        if let Err(e) = done.and_then(|()| self.mail.handle(who, m)) {
             self.mail_error = Some(e);
         }
     }
@@ -1944,6 +1973,10 @@ impl Core for HostCore {
         self.tick += 1;
         // Before anybody hears of them.
         self.tie_loose_ends();
+        // Before a statement covers it.
+        if let Err(e) = self.tell_mail() {
+            self.mail_error = Some(e);
+        }
         self.node.tick(self.tick);
         self.count_holds();
         self.group_due = true;
@@ -1974,6 +2007,7 @@ impl Core for HostCore {
         for p in self.sessions.keys() {
             // The other half is for everything that can't wait.
             self.node.room(p, of(p) / 2);
+            self.mail.has_room(*p, of(p));
         }
     }
 
@@ -1986,6 +2020,7 @@ impl Core for HostCore {
             self.run_groups()?;
         }
         self.persist()?;
+        self.mail_is_stated()?;
         // Before anything goes out: what follows may no longer be for them.
         self.end_sessions();
         // Presence: right away for a change a session made, and every

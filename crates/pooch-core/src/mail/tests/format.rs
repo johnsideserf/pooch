@@ -5,7 +5,7 @@ use super::*;
 
 /// Hands `l` over for `to`, signed by `as_`.
 pub(super) fn give(c: &MemCommunity, as_: &str, l: Letter, to: &str) -> LetterId {
-    let (s, to) = (l.sign(&key(c, as_)), device(c, to));
+    let (s, to) = (l.sign(&key(c, as_), &SALT), device(c, to));
     hand_over(c, as_, to, seal_for(c, as_, &s, &to));
     s.id()
 }
@@ -15,8 +15,8 @@ pub(super) fn give(c: &MemCommunity, as_: &str, l: Letter, to: &str) -> LetterId
 fn an_unknown_kind_is_kept_and_says_that_it_needs_a_newer_pooch() {
     let (_d, mut c) = pack(60);
     let mut l = letter(&c, "bob", ["alice", "bob"], "");
-    let body = vec![1, 2, 3];
-    l.content = Content::Unknown { kind: 99, body };
+    let (kind, about, body) = (99, None, vec![1, 2, 3]);
+    l.content = Content::Unknown { kind, about, body };
     give(&c, "bob", l.clone(), "alice");
     steps(&mut c, 40);
     for again in [false, true] {
@@ -56,6 +56,16 @@ fn a_deleted_letter_stays_deleted() {
     steps(&mut c, 40);
     say(&mut c, "bob", "alice", "never mind");
     steps(&mut c, 40);
+    // He changes it, once before she deletes it and once after.
+    let edit = |n: u64| {
+        let mut l = l.clone();
+        l.n = 10 + n;
+        let text = format!("very embarrassing {n}");
+        l.content = Content::Edit { target: id, text };
+        l
+    };
+    give(&c, "bob", edit(1), "alice");
+    steps(&mut c, 40);
     let on_disk = |c: &MemCommunity| {
         let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
         has(&kept, b"very embarrassing")
@@ -63,8 +73,9 @@ fn a_deleted_letter_stays_deleted() {
     assert!(on_disk(&c));
     c.node("alice").unwrap().core.private_forget(&id).unwrap();
     assert!(!on_disk(&c));
-    for _ in 0..2 {
+    for n in 0..2 {
         give(&c, "bob", l.clone(), "alice");
+        give(&c, "bob", edit(n), "alice");
         steps(&mut c, 40);
         c.restart("alice").unwrap();
         steps(&mut c, 100);

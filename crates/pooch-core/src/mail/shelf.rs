@@ -18,92 +18,138 @@
 //!   came after that.
 //!
 //! ```text
-//! file   = "POOCHBX1"  run[400]  slot*
+//! file   = "POOCHBX2"  run[400]  slot*
 //! run    = run:16  last:u64  day:u32  day0:u32  check:16              48 bytes
-//! slot   = kind:u8 part:u8 parts:u8 0  for:32  id:32  day:u32  state:u32
-//!          check:16  data:2048                                      2140 bytes
-//! kind   = 0 free / 1 envelope / 2 state / 3 missed
+//! slot   = kind:u8 part:u8 parts:u8 0  for:32  id:32  day:u32  n:u32
+//!          check of these:8  check of all:16  data:2048             2148 bytes
+//! kind   = 0 free / 1 envelope / 2 record / 3 missed / 4 way
 //! ```
 //!
-//! - **state**: the community between two removals (of a person or a
-//!   device). `for` is empty, `state` its number, and `data` the heads of the
-//!   membership log at its end. An envelope names the state it came in, so
-//!   that its device can tell what was written before its author was put out
-//!   from what somebody sends in their name afterwards.
-//! - **missed**: how many envelopes for a device waited too long.
-//! - **run**: see [`Runs`]. `last` counts all envelopes together.
+//! - **record**: there is one ([`Record`]). `n` counts up; the highest is
+//!   it.
+//! - **missed**: how many envelopes for a device are gone. `for` can also be
+//!   a person who has no device at the moment.
+//! - **way**: the way from an envelope to the root of tree `n`
+//!   ([`pooch_wire::posted`]).
+//! - **run**: every run of the server in the last months, with the number of
+//!   envelopes it had written down by the end. A server that was put back
+//!   from a backup doesn't know the run, or has a lower number. That is how
+//!   it can tell from a receipt that something was lost.
+//!
+//! **Days** are counted here and not taken from the clock: a day has passed
+//! if the clock shows a later date and the server ran for 20 hours since the
+//! last one, or was started. A clock that is wrong can't delete anything by
+//! that. While the server is off, things only wait longer.
+//!
+//! **Trouble with the disk** ends nothing. What can't be written isn't
+//! taken. What can't be read is counted as missed. What can't be wiped is
+//! wiped later.
 //!
 //! Every slot has a checksum. One that was half written when the power went
 //! has a wrong one and is wiped at the next start; nobody was told that it
 //! had been taken.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use pooch_crypto::{PublicKey, hash_blake3, random_bytes};
+use pooch_crypto::{PublicKey, aead, hash_blake3, random_bytes};
 use pooch_store::StoreError;
 use pooch_store::files::{Privacy, write_atomic};
 use pooch_wire::codec::{Dec, Enc};
-use pooch_wire::{EntryId, Hash};
+use pooch_wire::posted::{Way, tree};
+use pooch_wire::{EntryId, Hash, WireError};
 
-use super::letter::{MAX_RUNS, Runs};
-use super::{EnvelopeId, KEEP_DAYS};
+use super::{EnvelopeId, KEEP_DAYS, Receipt, Run, sized};
 use crate::error::CoreError;
 
 /// File name in a host profile.
 pub(crate) const FILE: &str = "mailbox.slots";
 
-const MAGIC: &[u8; 8] = b"POOCHBX1";
+const MAGIC: &[u8; 8] = b"POOCHBX2";
 const RUN: usize = 48;
-const BASE: usize = MAGIC.len() + MAX_RUNS * RUN;
-const HEAD: usize = 92;
+/// The most runs that it remembers.
+const MAX_RUNS: usize = 400;
+pub(crate) const BASE: usize = MAGIC.len() + MAX_RUNS * RUN;
+pub(crate) const HEAD: usize = 100;
+const SAID: usize = 76;
 /// Bytes of an envelope in one slot.
 pub(crate) const DATA: usize = 2048;
-const SLOT: usize = HEAD + DATA;
+pub(crate) const SLOT: usize = HEAD + DATA;
 /// Slots in a new file.
 const FIRST: u32 = 64;
 
 const ENVELOPE: u8 = 1;
-const STATE: u8 = 2;
+const RECORD: u8 = 2;
 const MISSED: u8 = 3;
+const WAY: u8 = 4;
+
+/// More heads than this aren't noted: see [`Shelf::was_at`].
+const MAX_NOTED: usize = 40;
 
 /// One envelope that waits.
 #[derive(Clone, Debug)]
 struct Waits {
     slots: Vec<u32>,
     day: u32,
-    state: u32,
+    way: Option<u32>,
+}
+
+/// What the server has to remember besides envelopes.
+#[derive(Clone, Debug, Default)]
+struct Record {
+    /// The heads of the membership log that the mailbox knows. Empty: too
+    /// many to note.
+    heads: Option<Vec<EntryId>>,
+    /// How many trees there were.
+    trees: u32,
+    /// The root of the last one, until a statement carries it.
+    root: Option<Hash>,
+    /// Days counted, and the date by the clock when it last changed.
+    day: u32,
+    date: u32,
+    /// What receipts are sealed with. It is in a backup as well, with the
+    /// counts of that time.
+    key: [u8; 32],
 }
 
 /// The file, and what is in it.
 #[derive(Debug)]
 pub(crate) struct Shelf {
-    path: PathBuf,
     file: File,
     slots: u32,
     free: Vec<u32>,
+    /// To be wiped as soon as the disk lets us.
+    unwiped: Vec<u32>,
     waiting: BTreeMap<PublicKey, BTreeMap<EnvelopeId, Waits>>,
+    /// Slots of envelopes for each device, and altogether.
+    used: BTreeMap<PublicKey, usize>,
+    all: usize,
     /// How many, in which slot, and the name of the count.
     missed: BTreeMap<PublicKey, (u64, u32, Hash)>,
-    states: BTreeMap<u32, (Vec<EntryId>, u32)>,
-    state: u32,
+    record: Record,
+    /// Its number and slot.
+    record_at: (u32, Option<u32>),
     runs: BTreeMap<usize, RunRow>,
-    run: [u8; 16],
+    run: Run,
     taken: u64,
     dirty: bool,
+    /// Writes fail from now on, as on a full disk (tests).
+    #[cfg(test)]
+    pub(crate) disk_full: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct RunRow {
-    run: [u8; 16],
+    run: Run,
     last: u64,
     day: u32,
     since: u32,
 }
 
 /// What a slot's header says.
+#[derive(Clone, Copy)]
 struct Head {
     kind: u8,
     part: u8,
@@ -111,7 +157,7 @@ struct Head {
     to: PublicKey,
     id: Hash,
     day: u32,
-    state: u32,
+    n: u32,
 }
 
 fn check(bytes: &[&[u8]]) -> [u8; 16] {
@@ -132,30 +178,34 @@ fn slot_bytes(h: &Head, data: &[u8]) -> Vec<u8> {
     b.extend_from_slice(&h.to.0);
     b.extend_from_slice(&h.id.0);
     b.extend_from_slice(&h.day.to_le_bytes());
-    b.extend_from_slice(&h.state.to_le_bytes());
+    b.extend_from_slice(&h.n.to_le_bytes());
     let mut data = data.to_vec();
     data.resize(DATA, 0);
-    let sum = check(&[&b, &data]);
-    b.extend_from_slice(&sum);
+    let (said, all) = (check(&[&b]), check(&[&b, &data]));
+    b.extend_from_slice(&said[..HEAD - SAID - 16]);
+    b.extend_from_slice(&all);
     b.extend_from_slice(&data);
     b
 }
 
-fn read_slot(b: &[u8]) -> Option<(Head, &[u8])> {
+/// The header, if that is right, and the data, if that is too.
+fn read_slot(b: &[u8]) -> Option<(Head, Option<&[u8]>)> {
     let (head, data) = b.split_at(HEAD);
-    let (said, sum) = head.split_at(HEAD - 16);
-    (check(&[said, data]) == sum).then_some((
-        Head {
-            kind: said[0],
-            part: said[1],
-            parts: said[2],
-            to: PublicKey(array(&said[4..])),
-            id: Hash(array(&said[36..])),
-            day: u32::from_le_bytes(array(&said[68..])),
-            state: u32::from_le_bytes(array(&said[72..])),
-        },
-        data,
-    ))
+    let (said, sums) = head.split_at(SAID);
+    let (sum, all) = sums.split_at(HEAD - SAID - 16);
+    if check(&[said])[..sum.len()] != *sum {
+        return None;
+    }
+    let h = Head {
+        kind: said[0],
+        part: said[1],
+        parts: said[2],
+        to: PublicKey(array(&said[4..])),
+        id: Hash(array(&said[36..])),
+        day: u32::from_le_bytes(array(&said[68..])),
+        n: u32::from_le_bytes(array(&said[72..])),
+    };
+    Some((h, (check(&[said, data]) == all).then_some(data)))
 }
 
 impl RunRow {
@@ -180,9 +230,47 @@ impl RunRow {
     }
 }
 
+impl Record {
+    fn bytes(&self) -> Vec<u8> {
+        let mut e = Enc::new();
+        let heads = self.heads.as_ref();
+        e.array(6)
+            .opt(&heads, |e, heads| {
+                let some = heads.len() <= MAX_NOTED;
+                e.list(if some { heads } else { &[] }, |e, h| {
+                    e.hash(h);
+                });
+            })
+            .u64(self.trees.into())
+            .opt(&self.root, |e, r| {
+                e.hash(r);
+            })
+            .u64(self.day.into())
+            .u64(self.date.into())
+            .bytes(&self.key);
+        e.into_bytes()
+    }
+
+    fn read(b: &[u8]) -> Result<Record, WireError> {
+        let mut d = Dec::new(b);
+        d.array_of(6)?;
+        Ok(Record {
+            heads: d.opt(|d| d.list(|d| d.hash()))?,
+            trees: d.u32()?,
+            root: d.opt(|d| d.hash())?,
+            day: d.u32()?,
+            date: d.u32()?,
+            key: sized(&mut d)?,
+        })
+    }
+}
+
+fn random<const N: usize>() -> Result<[u8; N], CoreError> {
+    random_bytes().map_err(|_| CoreError::NoRandomness)
+}
+
 fn random_below(n: usize) -> Result<usize, CoreError> {
-    let r = random_bytes::<8>().map_err(|_| CoreError::NoRandomness)?;
-    Ok((u64::from_le_bytes(r) % (n.max(1) as u64)) as usize)
+    Ok((u64::from_le_bytes(random()?) % (n.max(1) as u64)) as usize)
 }
 
 impl Shelf {
@@ -214,20 +302,26 @@ impl Shelf {
         }
         let rows = head[MAGIC.len()..].chunks(RUN).enumerate();
         let runs = rows.filter_map(|(n, b)| Some((n, RunRow::read(b)?)));
-        let run = random_bytes().map_err(|_| CoreError::NoRandomness)?;
         let mut s = Shelf {
             slots: u32::try_from((len - BASE as u64) / SLOT as u64).unwrap_or(u32::MAX),
-            path: path.clone(),
             file,
             free: Vec::new(),
+            unwiped: Vec::new(),
             waiting: BTreeMap::new(),
+            used: BTreeMap::new(),
+            all: 0,
             missed: BTreeMap::new(),
-            states: BTreeMap::new(),
-            state: 0,
+            record: Record {
+                key: random()?,
+                ..Record::default()
+            },
+            record_at: (0, None),
             runs: runs.collect(),
-            run,
+            run: random()?,
             taken: 0,
             dirty: false,
+            #[cfg(test)]
+            disk_full: false,
         };
         s.look()?;
         Ok(s)
@@ -236,10 +330,16 @@ impl Shelf {
     /// Goes through all slots, and wipes what makes no sense.
     fn look(&mut self) -> Result<(), CoreError> {
         let mut bad = Vec::new();
-        let mut found: BTreeMap<(PublicKey, EnvelopeId), (u8, Waits)> = BTreeMap::new();
+        // Envelopes: how many parts, those found, and whether one of them
+        // was damaged.
+        let mut found: BTreeMap<(PublicKey, EnvelopeId), (Waits, bool)> = BTreeMap::new();
+        let mut ways: Vec<(Head, u32)> = Vec::new();
         let mut b = vec![0; SLOT];
         for n in 0..self.slots {
-            self.read_at(n, &mut b)?;
+            if self.read_at(n, &mut b).is_err() {
+                bad.push(n);
+                continue;
+            }
             if b.iter().all(|x| *x == 0) {
                 self.free.push(n);
                 continue;
@@ -248,100 +348,154 @@ impl Shelf {
                 bad.push(n);
                 continue;
             };
-            match h.kind {
-                ENVELOPE => {
-                    let of = found.entry((h.to, h.id)).or_insert((
-                        h.parts,
-                        Waits {
-                            slots: vec![u32::MAX; usize::from(h.parts)],
-                            day: h.day,
-                            state: h.state,
-                        },
-                    ));
-                    match of.1.slots.get_mut(usize::from(h.part)) {
-                        Some(place) if *place == u32::MAX && of.0 == h.parts => *place = n,
+            match (h.kind, data) {
+                (ENVELOPE, data) => {
+                    let of = found.entry((h.to, h.id)).or_insert_with(|| {
+                        let slots = vec![u32::MAX; usize::from(h.parts)];
+                        let (day, way) = (h.day, None);
+                        (Waits { slots, day, way }, false)
+                    });
+                    of.1 |= data.is_none();
+                    match of.0.slots.get_mut(usize::from(h.part)) {
+                        Some(place) if *place == u32::MAX => *place = n,
                         _ => bad.push(n),
                     }
                 }
-                STATE => {
-                    let mut d = Dec::new(data);
-                    match d.list(|d| d.hash()) {
-                        // Two with one number: it was being replaced.
-                        Ok(_) if self.states.contains_key(&h.state) => bad.push(n),
-                        Ok(heads) => {
-                            self.states.insert(h.state, (heads, n));
-                        }
-                        Err(_) => bad.push(n),
+                (WAY, Some(_)) => ways.push((h, n)),
+                (RECORD, Some(data)) => match Record::read(data) {
+                    Ok(r) if self.record_at.1.is_none() || h.n > self.record_at.0 => {
+                        bad.extend(self.record_at.1);
+                        self.record = r;
+                        self.record_at = (h.n, Some(n));
                     }
-                }
-                MISSED => {
+                    _ => bad.push(n),
+                },
+                (MISSED, Some(data)) => {
                     let count = u64::from_le_bytes(array(data));
-                    let old = self.missed.insert(h.to, (count, n, h.id));
-                    if let Some((_, old, _)) = old {
-                        bad.push(old);
+                    match self.missed.get(&h.to) {
+                        // It was being replaced by a higher count.
+                        Some((more, _, _)) if *more >= count => bad.push(n),
+                        old => {
+                            bad.extend(old.map(|o| o.1));
+                            self.missed.insert(h.to, (count, n, h.id));
+                        }
                     }
                 }
                 _ => bad.push(n),
             }
         }
-        for ((to, id), (_, w)) in found {
-            if w.slots.contains(&u32::MAX) {
-                bad.extend(w.slots.iter().filter(|n| **n != u32::MAX));
-            } else {
-                self.waiting.entry(to).or_default().insert(id, w);
+        let mut damaged = Vec::new();
+        for ((to, id), (w, broken)) in found {
+            let whole = !w.slots.contains(&u32::MAX);
+            if whole && !broken {
+                self.waits_now(to, id, w);
+                continue;
+            }
+            bad.extend(w.slots.iter().filter(|n| **n != u32::MAX));
+            if whole {
+                damaged.push(to);
             }
         }
-        self.state = self.states.keys().next_back().copied().unwrap_or(0);
-        self.wipe(&bad)?;
-        self.sync()
-    }
-
-    fn io(&self, doing: &'static str, source: std::io::Error) -> CoreError {
-        CoreError::Store(StoreError::Io {
-            path: self.path.clone(),
-            doing,
-            source,
-        })
-    }
-
-    fn seek(&mut self, slot: u32) -> Result<(), CoreError> {
-        let at = BASE as u64 + u64::from(slot) * SLOT as u64;
-        let done = self.file.seek(SeekFrom::Start(at));
-        done.map(|_| ()).map_err(|e| self.io("seek in", e))
-    }
-
-    fn read_at(&mut self, slot: u32, b: &mut [u8]) -> Result<(), CoreError> {
-        self.seek(slot)?;
-        self.file.read_exact(b).map_err(|e| self.io("read", e))
-    }
-
-    fn write_at(&mut self, slot: u32, b: &[u8]) -> Result<(), CoreError> {
-        self.seek(slot)?;
-        self.dirty = true;
-        self.file.write_all(b).map_err(|e| self.io("write", e))
-    }
-
-    fn wipe(&mut self, slots: &[u32]) -> Result<(), CoreError> {
-        for n in slots {
-            self.write_at(*n, &vec![0; SLOT])?;
-            self.free.push(*n);
+        for (h, n) in ways {
+            let w = self.waiting.get_mut(&h.to).and_then(|w| w.get_mut(&h.id));
+            match w {
+                // From a tree that never got into the record: the server
+                // stopped in between, and makes it anew.
+                Some(w) if h.n <= self.record.trees && w.way.is_none() => w.way = Some(n),
+                _ => bad.push(n),
+            }
+        }
+        self.wipe(&bad);
+        for to in damaged {
+            self.add_missed(&to, 1)?;
+        }
+        if self.record_at.1.is_none() {
+            self.save_record()?;
         }
         Ok(())
     }
 
-    /// A random free slot.
-    fn place(&mut self) -> Result<u32, CoreError> {
+    fn waits_now(&mut self, to: PublicKey, id: EnvelopeId, w: Waits) {
+        *self.used.entry(to).or_default() += w.slots.len();
+        self.all += w.slots.len();
+        self.waiting.entry(to).or_default().insert(id, w);
+    }
+
+    fn at(slot: u32) -> SeekFrom {
+        SeekFrom::Start(BASE as u64 + u64::from(slot) * SLOT as u64)
+    }
+
+    fn read_at(&mut self, slot: u32, b: &mut [u8]) -> std::io::Result<()> {
+        self.file.seek(Self::at(slot))?;
+        self.file.read_exact(b)
+    }
+
+    fn write(&mut self, at: SeekFrom, b: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.disk_full {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        self.dirty = true;
+        self.file.seek(at)?;
+        self.file.write_all(b)
+    }
+
+    fn wipe(&mut self, slots: &[u32]) {
+        for n in slots {
+            match self.write(Self::at(*n), &[0; SLOT]) {
+                Ok(()) => self.free.push(*n),
+                Err(_) => self.unwiped.push(*n),
+            }
+        }
+    }
+
+    /// Writes into a random free slot. `None` if the disk is full, or
+    /// doesn't work.
+    fn place(&mut self, h: &Head, data: &[u8]) -> Result<Option<u32>, CoreError> {
         if self.free.is_empty() {
             let more = self.slots.max(FIRST);
-            let all = self.slots + more;
+            let Some(all) = self.slots.checked_add(more) else {
+                return Ok(None);
+            };
             let len = BASE as u64 + u64::from(all) * SLOT as u64;
-            self.file.set_len(len).map_err(|e| self.io("extend", e))?;
+            if self.file.set_len(len).is_err() {
+                return Ok(None);
+            }
             self.free.extend(self.slots..all);
             self.slots = all;
             self.dirty = true;
         }
         let n = random_below(self.free.len())?;
-        Ok(self.free.swap_remove(n))
+        let n = self.free.swap_remove(n);
+        if self.write(Self::at(n), &slot_bytes(h, data)).is_err() {
+            self.unwiped.push(n);
+            return Ok(None);
+        }
+        Ok(Some(n))
+    }
+
+    /// Writes the record anew. The new one first: there is always one that
+    /// can be read. If the disk is full, it holds until the next start.
+    fn save_record(&mut self) -> Result<(), CoreError> {
+        let h = Head {
+            kind: RECORD,
+            part: 0,
+            parts: 1,
+            to: PublicKey([0; 32]),
+            id: Hash::ZERO,
+            day: 0,
+            n: self.record_at.0.wrapping_add(1),
+        };
+        let data = self.record.bytes();
+        if let Some(n) = self.place(&h, &data)? {
+            let old = std::mem::replace(&mut self.record_at, (h.n, Some(n)));
+            if self.sync() {
+                self.wipe(&old.1.into_iter().collect::<Vec<_>>());
+            } else {
+                self.unwiped.extend(old.1);
+            }
+        }
+        Ok(())
     }
 
     /// Whether [`Shelf::sync`] has something to do.
@@ -350,26 +504,26 @@ impl Shelf {
         self.dirty
     }
 
-    /// Everything so far is on the disk once this returns.
-    pub(crate) fn sync(&mut self) -> Result<(), CoreError> {
-        if std::mem::take(&mut self.dirty) {
-            self.file.sync_data().map_err(|e| self.io("flush", e))?;
+    /// Everything so far is on the disk if this returns true.
+    pub(crate) fn sync(&mut self) -> bool {
+        if self.dirty {
+            self.dirty = self.file.sync_data().is_err();
         }
-        Ok(())
+        !self.dirty
     }
 
     /// Takes an envelope. It may be confirmed after [`Shelf::sync`], with
-    /// the number that this returns.
+    /// the receipt that this returns. `None`: there is no room on the disk.
     pub(crate) fn put(
         &mut self,
         to: PublicKey,
         id: EnvelopeId,
         envelope: &[u8],
-        day: u32,
-    ) -> Result<u64, CoreError> {
+    ) -> Result<Option<Receipt>, CoreError> {
         if self.waiting.get(&to).is_some_and(|w| w.contains_key(&id)) {
-            return Ok(self.taken); // handed over twice
+            return self.receipt().map(Some); // handed over twice
         }
+        let day = self.record.day;
         let parts = envelope.chunks(DATA);
         let mut h = Head {
             kind: ENVELOPE,
@@ -378,24 +532,32 @@ impl Shelf {
             to,
             id,
             day,
-            state: self.state,
+            n: 0,
         };
         let mut slots = Vec::new();
         for data in parts {
-            let n = self.place()?;
-            self.write_at(n, &slot_bytes(&h, data))?;
-            slots.push(n);
+            match self.place(&h, data)? {
+                Some(n) => slots.push(n),
+                None => {
+                    self.wipe(&slots);
+                    return Ok(None);
+                }
+            }
             h.part += 1;
         }
-        let state = self.state;
-        let w = Waits { slots, day, state };
-        self.waiting.entry(to).or_default().insert(id, w);
         self.taken += 1;
-        self.note_run(day)?;
-        Ok(self.taken)
+        if self.note_run().is_err() {
+            self.taken -= 1;
+            self.wipe(&slots);
+            return Ok(None);
+        }
+        let way = None;
+        self.waits_now(to, id, Waits { slots, day, way });
+        self.receipt().map(Some)
     }
 
-    fn note_run(&mut self, day: u32) -> Result<(), CoreError> {
+    fn note_run(&mut self) -> std::io::Result<()> {
+        let day = self.record.day;
         let row = self.runs.iter().find(|(_, r)| r.run == self.run);
         let (n, since) = match row {
             Some((n, r)) => (*n, r.since),
@@ -412,26 +574,41 @@ impl Shelf {
             day,
             since,
         };
+        let at = SeekFrom::Start((MAGIC.len() + n * RUN) as u64);
+        self.write(at, &row.bytes())?;
         self.runs.insert(n, row);
-        let at = (MAGIC.len() + n * RUN) as u64;
-        self.dirty = true;
-        self.file
-            .seek(SeekFrom::Start(at))
-            .and_then(|_| self.file.write_all(&row.bytes()))
-            .map_err(|e| self.io("write", e))
+        Ok(())
     }
 
-    /// Its runs, this one last.
-    pub(crate) fn runs(&self) -> Runs {
-        let earlier = self.runs.values().filter(|r| r.run != self.run);
-        let mut all: Vec<_> = earlier.map(|r| (r.run, r.last)).collect();
-        all.truncate(MAX_RUNS - 1);
-        all.push((self.run, self.taken));
-        Runs(all)
+    /// A receipt for what was taken last. Every one looks different, and
+    /// they are all as long.
+    pub(crate) fn receipt(&self) -> Result<Receipt, CoreError> {
+        let nonce: [u8; 24] = random()?;
+        let mut said = self.run.to_vec();
+        said.extend_from_slice(&self.taken.to_le_bytes());
+        let sealed = aead::seal_x(&self.record.key, &nonce, b"", &said);
+        let mut out = [0; 64];
+        out[..24].copy_from_slice(&nonce);
+        // 16 + 8 bytes and the tag.
+        out[24..].copy_from_slice(&sealed.map_err(|_| CoreError::NoRandomness)?);
+        Ok(out)
+    }
+
+    /// Whether this file knows of what `receipt` was given for. If not, it
+    /// was put back from a backup since.
+    pub(crate) fn knows(&self, receipt: &Receipt) -> bool {
+        let (nonce, sealed) = receipt.split_at(24);
+        let Ok(said) = aead::open_x(&self.record.key, &array(nonce), b"", sealed) else {
+            return false;
+        };
+        let (run, n) = said.split_at(16);
+        let n = u64::from_le_bytes(array(n));
+        let mut runs = self.runs.values();
+        runs.any(|r| r.run == *run && n <= r.last)
     }
 
     /// This run.
-    pub(crate) fn run(&self) -> [u8; 16] {
+    pub(crate) fn run(&self) -> Run {
         self.run
     }
 
@@ -442,144 +619,205 @@ impl Shelf {
 
     /// Slots in use for `to`.
     pub(crate) fn used_by(&self, to: &PublicKey) -> usize {
-        let w = self.waiting.get(to).into_iter();
-        w.flat_map(|w| w.values()).map(|w| w.slots.len()).sum()
+        self.used.get(to).copied().unwrap_or(0)
     }
 
-    /// An envelope, and the heads at the end of the state it came in: `None`
-    /// if that is still the state now.
+    /// Slots in use for everybody.
+    pub(crate) fn used(&self) -> usize {
+        self.all
+    }
+
+    /// An envelope, and its way if it has one. One that can't be read any
+    /// more is wiped and counted as missed.
     #[allow(clippy::type_complexity)]
     pub(crate) fn get(
         &mut self,
         to: &PublicKey,
         id: &EnvelopeId,
-    ) -> Result<Option<(Vec<u8>, Option<Vec<EntryId>>)>, CoreError> {
+    ) -> Result<Option<(Vec<u8>, Option<Way>)>, CoreError> {
         let Some(w) = self.waiting.get(to).and_then(|w| w.get(id)).cloned() else {
             return Ok(None);
         };
         let mut all = Vec::with_capacity(w.slots.len() * DATA);
         let mut b = vec![0; SLOT];
         for n in &w.slots {
-            self.read_at(*n, &mut b)?;
-            all.extend_from_slice(&b[HEAD..]);
+            if self.read_at(*n, &mut b).is_ok() {
+                all.extend_from_slice(&b[HEAD..]);
+            }
         }
         if hash_blake3(&all) != *id {
-            return Err(CoreError::corrupt(&self.path, "an envelope changed"));
+            self.add_missed(to, 1)?;
+            self.remove(to, id);
+            return Ok(None);
         }
-        let past = self.states.get(&w.state).filter(|_| w.state != self.state);
-        Ok(Some((all, past.map(|(heads, _)| heads.clone()))))
+        let read = w.way.filter(|n| self.read_at(*n, &mut b).is_ok());
+        let data = read.and_then(|_| read_slot(&b)?.1);
+        let way = data.and_then(|d| Way::read(&mut Dec::new(d)).ok());
+        Ok(Some((all, way)))
     }
 
     /// Wipes an envelope. True if it was there.
-    pub(crate) fn remove(&mut self, to: &PublicKey, id: &EnvelopeId) -> Result<bool, CoreError> {
+    pub(crate) fn remove(&mut self, to: &PublicKey, id: &EnvelopeId) -> bool {
         let Some(all) = self.waiting.get_mut(to) else {
-            return Ok(false);
+            return false;
         };
         let Some(w) = all.remove(id) else {
-            return Ok(false);
+            return false;
         };
         if all.is_empty() {
             self.waiting.remove(to);
         }
-        self.wipe(&w.slots)?;
-        Ok(true)
+        let left = self.used_by(to) - w.slots.len();
+        self.used.insert(*to, left);
+        self.used.retain(|_, n| *n > 0);
+        self.all -= w.slots.len();
+        self.wipe(&w.slots);
+        self.wipe(&w.way.into_iter().collect::<Vec<_>>());
+        true
     }
 
-    /// The heads at the last [`Shelf::now_at`], if something waits.
+    /// The heads at the last [`Shelf::now_at`]. `Some` of nothing if there
+    /// were too many to note: then nobody can tell who was there.
     pub(crate) fn was_at(&self) -> Option<&[EntryId]> {
-        self.states.get(&self.state).map(|(h, _)| h.as_slice())
+        self.record.heads.as_deref()
+    }
+
+    /// The root that the next statement has to carry.
+    pub(crate) fn root(&self) -> Option<Hash> {
+        self.record.root
+    }
+
+    /// A statement carries it, and is on the disk.
+    pub(crate) fn root_is_stated(&mut self) -> Result<(), CoreError> {
+        self.record.root = None;
+        self.save_record()
     }
 
     /// The membership log has `heads` now. `lost`: somebody or some device
-    /// was put out since the last time, so a new state begins.
-    pub(crate) fn now_at(&mut self, heads: &[EntryId], lost: bool) -> Result<(), CoreError> {
-        if lost && self.states.contains_key(&self.state) {
-            self.state += 1;
-        }
-        let old = self.states.get(&self.state).map(|(_, n)| *n);
-        let mut e = Enc::new();
-        e.list(heads, |e, h| {
-            e.hash(h);
-        });
-        let data = e.into_bytes();
-        if data.len() > DATA {
-            // Too many loose ends to note. What comes now is judged by what
-            // holds when it is fetched.
-            return Ok(());
-        }
-        let h = Head {
-            kind: STATE,
-            part: 0,
-            parts: 1,
-            to: PublicKey([0; 32]),
-            id: Hash::ZERO,
-            day: 0,
-            state: self.state,
-        };
-        let n = self.place()?;
-        self.write_at(n, &slot_bytes(&h, &data))?;
-        self.states.insert(self.state, (heads.to_vec(), n));
-        // The new one first: there is always one that can be read.
-        self.sync()?;
-        self.wipe(&old.into_iter().collect::<Vec<_>>())
-    }
-
-    /// Wipes the mailboxes of devices that `is_in` doesn't know.
-    pub(crate) fn only(&mut self, is_in: impl Fn(&PublicKey) -> bool) -> Result<(), CoreError> {
-        let mut all: Vec<PublicKey> = self.waiting.keys().copied().collect();
-        all.extend(self.missed.keys());
-        for to in all.into_iter().filter(|d| !is_in(d)) {
-            let w = self.waiting.remove(&to).unwrap_or_default();
-            for w in w.values() {
-                self.wipe(&w.slots)?;
+    /// was put out since the last time. Then what waits, here and in memory
+    /// (`copies`), is put into a tree. Returns the ways of the copies.
+    ///
+    /// If the last root isn't stated yet, what came since has to wait for
+    /// the next tree: one statement can only carry one.
+    pub(crate) fn now_at(
+        &mut self,
+        heads: &[EntryId],
+        lost: bool,
+        copies: &[EnvelopeId],
+    ) -> Result<BTreeMap<EnvelopeId, Way>, CoreError> {
+        let mut out = BTreeMap::new();
+        if lost && self.record.root.is_none() {
+            let boxes = self.waiting.iter();
+            let new = boxes.flat_map(|(to, w)| {
+                let new = w.iter().filter(|(_, w)| w.way.is_none());
+                new.map(|(id, _)| (*to, *id))
+            });
+            let new: Vec<(PublicKey, EnvelopeId)> = new.collect();
+            let mut all: Vec<EnvelopeId> = new.iter().map(|(_, id)| *id).collect();
+            all.extend(copies);
+            if !all.is_empty() {
+                let n = self.record.trees + 1;
+                let (root, ways) = tree(&random()?, &all);
+                for (to, id) in new {
+                    let Some(way) = ways.get(&id) else { continue };
+                    let mut e = Enc::new();
+                    way.write(&mut e);
+                    let h = Head {
+                        kind: WAY,
+                        part: 0,
+                        parts: 1,
+                        to,
+                        id,
+                        day: 0,
+                        n,
+                    };
+                    let at = self.place(&h, &e.into_bytes())?;
+                    if let Some(w) = self.waiting.get_mut(&to).and_then(|w| w.get_mut(&id)) {
+                        w.way = at;
+                    }
+                }
+                self.record.trees = n;
+                self.record.root = Some(root);
+                out = ways;
             }
-            self.set_missed(&to, Hash::ZERO, 0, 0)?;
         }
-        Ok(())
+        self.record.heads = Some(heads.to_vec());
+        self.save_record()?;
+        Ok(out)
     }
 
-    /// Lets go of what has waited for too long, and counts it.
-    pub(crate) fn sweep(&mut self, today: u32) -> Result<(), CoreError> {
+    /// Every device, or person, for whom there is something.
+    pub(crate) fn boxes(&self) -> BTreeSet<PublicKey> {
+        let all = self.waiting.keys().chain(self.missed.keys());
+        all.copied().collect()
+    }
+
+    /// Wipes the mailbox of `to`. Returns how many it won't get, those it
+    /// wasn't told about yet included.
+    pub(crate) fn close(&mut self, to: &PublicKey) -> Result<u64, CoreError> {
+        let all: Vec<EnvelopeId> = self.waits(to).copied().collect();
+        let count = all.len() as u64 + self.missed(to).map_or(0, |m| m.1);
+        for id in all {
+            self.remove(to, &id);
+        }
+        self.set_missed(to, Hash::ZERO, 0)?;
+        Ok(count)
+    }
+
+    /// The date by the clock, when a day may have passed.
+    pub(crate) fn date_is(&mut self, date: u32) -> Result<(), CoreError> {
+        if date > self.record.date {
+            self.record.day += 1;
+        }
+        self.record.date = date;
+        self.save_record()
+    }
+
+    /// The date at the last [`Shelf::date_is`].
+    pub(crate) fn date(&self) -> u32 {
+        self.record.date
+    }
+
+    /// Lets go of what has waited for too long, and counts it. Wipes what
+    /// couldn't be wiped before.
+    pub(crate) fn sweep(&mut self) -> Result<(), CoreError> {
+        let unwiped = std::mem::take(&mut self.unwiped);
+        self.wipe(&unwiped);
+        let today = self.record.day;
         let late = |day: u32| today > day.saturating_add(KEEP_DAYS);
-        let all = self.waiting.iter().flat_map(|(to, w)| {
-            let old = w.iter().filter(|(_, w)| late(w.day));
-            old.map(|(id, _)| (*to, *id))
-        });
-        let mut gone: BTreeMap<PublicKey, u64> = BTreeMap::new();
-        for (to, id) in all.collect::<Vec<_>>() {
-            *gone.entry(to).or_default() += 1;
-            self.remove(&to, &id)?;
+        let mut gone: BTreeMap<PublicKey, Vec<EnvelopeId>> = BTreeMap::new();
+        for (to, w) in &self.waiting {
+            for (id, _) in w.iter().filter(|(_, w)| late(w.day)) {
+                gone.entry(*to).or_default().push(*id);
+            }
         }
-        for (to, count) in gone {
-            let (tally, before) = match self.missed(&to) {
-                Some(m) => m,
-                None => (
-                    Hash(random_bytes().map_err(|_| CoreError::NoRandomness)?),
-                    0,
-                ),
-            };
-            self.set_missed(&to, tally, before + count, today)?;
-        }
-        let used: std::collections::BTreeSet<u32> = self
-            .waiting
-            .values()
-            .flat_map(|w| w.values())
-            .map(|w| w.state)
-            .chain([self.state])
-            .collect();
-        let old: Vec<u32> = self.states.keys().copied().collect();
-        for s in old.into_iter().filter(|s| !used.contains(s)) {
-            if let Some((_, n)) = self.states.remove(&s) {
-                self.wipe(&[n])?;
+        for (to, ids) in gone {
+            // First: if it stops in between, some count twice, but none is
+            // gone without a word.
+            self.add_missed(&to, ids.len() as u64)?;
+            for id in ids {
+                self.remove(&to, &id);
             }
         }
         Ok(())
     }
 
-    /// How many envelopes for `to` waited too long, since it last said that
-    /// it knows, and the name of that count.
+    /// How many envelopes for `to` are gone, since it last said that it
+    /// knows, and the name of that count.
     pub(crate) fn missed(&self, to: &PublicKey) -> Option<(Hash, u64)> {
         self.missed.get(to).map(|(n, _, tally)| (*tally, *n))
+    }
+
+    /// `to` won't get `count` more.
+    pub(crate) fn add_missed(&mut self, to: &PublicKey, count: u64) -> Result<(), CoreError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let (tally, before) = match self.missed(to) {
+            Some(m) => m,
+            None => (Hash(random()?), 0),
+        };
+        self.set_missed(to, tally, before + count)
     }
 
     /// `to` has noted `count` of them. If it is more by now, it is told the
@@ -591,18 +829,12 @@ impl Shelf {
         count: u64,
     ) -> Result<(), CoreError> {
         match self.missed(to) {
-            Some(m) if m == (*tally, count) => self.set_missed(to, *tally, 0, 0),
+            Some(m) if m == (*tally, count) => self.set_missed(to, *tally, 0),
             _ => Ok(()),
         }
     }
 
-    fn set_missed(
-        &mut self,
-        to: &PublicKey,
-        tally: Hash,
-        count: u64,
-        day: u32,
-    ) -> Result<(), CoreError> {
+    fn set_missed(&mut self, to: &PublicKey, tally: Hash, count: u64) -> Result<(), CoreError> {
         let old = self.missed.remove(to).map(|(_, n, _)| n);
         if count > 0 {
             let h = Head {
@@ -611,14 +843,18 @@ impl Shelf {
                 parts: 1,
                 to: *to,
                 id: tally,
-                day,
-                state: 0,
+                day: self.record.day,
+                n: 0,
             };
-            let n = self.place()?;
-            self.write_at(n, &slot_bytes(&h, &count.to_le_bytes()))?;
-            self.missed.insert(*to, (count, n, tally));
+            // On a full disk it is at least remembered until the next start.
+            let n = self.place(&h, &count.to_le_bytes())?;
+            self.missed
+                .insert(*to, (count, n.unwrap_or(u32::MAX), tally));
+            self.sync();
         }
-        self.wipe(&old.into_iter().collect::<Vec<_>>())
+        let old = old.into_iter().filter(|n| *n != u32::MAX);
+        self.wipe(&old.collect::<Vec<_>>());
+        Ok(())
     }
 }
 
@@ -636,6 +872,22 @@ mod tests {
 
     const BOB: PublicKey = PublicKey([7; 32]);
 
+    fn days(s: &mut Shelf, n: u32) {
+        for _ in 0..n {
+            s.date_is(s.date() + 1).unwrap();
+        }
+        s.sweep().unwrap();
+    }
+
+    /// The kinds of all slots in use.
+    fn kinds(dir: &Path) -> Vec<u8> {
+        let b = std::fs::read(dir.join(FILE)).unwrap();
+        let mut k: Vec<u8> = b[BASE..].chunks(SLOT).map(|s| s[0]).collect();
+        k.retain(|k| *k != 0);
+        k.sort_unstable();
+        k
+    }
+
     #[test]
     fn what_was_put_is_there_after_a_restart_and_gone_once_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -643,23 +895,52 @@ mod tests {
         let all: Vec<_> = (0..100)
             .map(|n| envelope(n, super::super::SIZES[usize::from(n) % 5]))
             .collect();
+        let mut receipts = Vec::new();
         for (id, e) in &all {
-            s.put(BOB, *id, e, 20_000).unwrap();
-            s.put(BOB, *id, e, 20_000).unwrap();
+            receipts.push(s.put(BOB, *id, e).unwrap().unwrap());
+            s.put(BOB, *id, e).unwrap();
         }
-        s.sync().unwrap();
-        let run = s.run();
+        assert!(s.sync());
         drop(s);
         let mut s = Shelf::open(dir.path()).unwrap();
         assert_eq!(s.waits(&BOB).count(), 100);
-        assert!(s.runs().know(&run, 100) && !s.runs().know(&run, 101));
+        assert_eq!(s.used(), 20 * (1 + 2 + 4 + 8 + 14));
+        assert!(receipts.iter().all(|r| s.knows(r)));
         for (id, e) in &all {
             assert_eq!(s.get(&BOB, id).unwrap().unwrap().0, *e);
-            assert!(s.remove(&BOB, id).unwrap());
+            assert!(s.remove(&BOB, id));
         }
-        s.sync().unwrap();
+        s.sync();
+        assert_eq!((s.used(), s.used_by(&BOB)), (0, 0));
         let left = std::fs::read(dir.path().join(FILE)).unwrap();
-        assert!(left[BASE..].iter().all(|b| *b == 0), "nothing but zeros");
+        let used = left[BASE..].chunks(SLOT).filter(|s| s[0] != 0);
+        assert_eq!(used.count(), 1, "the record");
+        let zeros = left[BASE..].chunks(SLOT).filter(|s| s[0] == 0);
+        assert!(zeros.flatten().all(|b| *b == 0), "nothing but zeros");
+    }
+
+    /// A receipt says nothing to anybody but the server, and shows what is
+    /// missing after a backup was put back.
+    #[test]
+    fn a_receipt_shows_what_a_backup_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut s = Shelf::open(dir.path()).unwrap();
+        let (a, e) = envelope(1, 2048);
+        let first = s.put(BOB, a, &e).unwrap().unwrap();
+        s.sync();
+        let backup = std::fs::read(&path).unwrap();
+        let (b, e) = envelope(2, 2048);
+        let second = s.put(BOB, b, &e).unwrap().unwrap();
+        assert_ne!(s.receipt().unwrap(), second, "each looks different");
+        drop(s);
+        let s = Shelf::open(dir.path()).unwrap();
+        assert!(s.knows(&first) && s.knows(&second));
+        drop(s);
+        std::fs::write(&path, backup).unwrap();
+        let s = Shelf::open(dir.path()).unwrap();
+        assert!(s.knows(&first) && !s.knows(&second));
+        assert!(!s.knows(&[5; 64]));
     }
 
     /// Wherever the power goes while an envelope is written, it is there as
@@ -670,10 +951,10 @@ mod tests {
         let path = dir.path().join(FILE);
         let mut s = Shelf::open(dir.path()).unwrap();
         let (first, e) = envelope(1, 2048);
-        s.put(BOB, first, &e, 20_000).unwrap();
+        s.put(BOB, first, &e).unwrap();
         let before = std::fs::read(&path).unwrap();
         let (second, e) = envelope(2, 8192);
-        s.put(BOB, second, &e, 20_000).unwrap();
+        s.put(BOB, second, &e).unwrap();
         drop(s);
         let after = std::fs::read(&path).unwrap();
         assert_eq!(before.len(), after.len());
@@ -690,48 +971,177 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_envelope_is_counted_and_the_others_stay() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE);
+            let mut s = Shelf::open(dir.path()).unwrap();
+            let all: Vec<_> = (0..3).map(|n| envelope(n, 4096)).collect();
+            for (id, e) in &all {
+                s.put(BOB, *id, e).unwrap();
+            }
+            s.sync();
+            let at = s.waiting[&BOB][&all[1].0].slots[1] as usize;
+            let mut b = std::fs::read(&path).unwrap();
+            b[BASE + at * SLOT + 500] ^= 1;
+            std::fs::write(&path, b).unwrap();
+            if restart {
+                drop(s);
+                s = Shelf::open(dir.path()).unwrap();
+            }
+            let got = all.iter().map(|(id, _)| s.get(&BOB, id).unwrap().is_some());
+            assert_eq!(got.collect::<Vec<_>>(), [true, false, true]);
+            assert_eq!(s.missed(&BOB).unwrap().1, 1);
+            assert_eq!(s.used(), 4);
+        }
+    }
+
+    #[test]
+    fn a_full_disk_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Shelf::open(dir.path()).unwrap();
+        let (a, e1) = envelope(1, 2048);
+        s.put(BOB, a, &e1).unwrap().unwrap();
+        s.disk_full = true;
+        let (b, e2) = envelope(2, 8192);
+        assert_eq!(s.put(BOB, b, &e2).unwrap(), None);
+        s.now_at(&[Hash([1; 32])], true, &[]).unwrap();
+        s.date_is(5).unwrap();
+        s.sweep().unwrap();
+        assert!(s.remove(&BOB, &a));
+        assert_eq!(s.used(), 0);
+        s.disk_full = false;
+        s.sweep().unwrap();
+        assert!(s.unwiped.is_empty(), "wiped later");
+        assert!(s.put(BOB, b, &e2).unwrap().is_some());
+        s.sync();
+        drop(s);
+        let s = Shelf::open(dir.path()).unwrap();
+        assert_eq!(s.waits(&BOB).collect::<Vec<_>>(), [&b]);
+    }
+
+    #[test]
     fn what_waited_ninety_days_is_counted_and_gone() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Shelf::open(dir.path()).unwrap();
         for n in 0..3 {
             let (id, e) = envelope(n, 2048);
-            s.put(BOB, id, &e, 20_000 + u32::from(n)).unwrap();
+            s.put(BOB, id, &e).unwrap();
+            days(&mut s, 1);
         }
-        s.sweep(20_090).unwrap();
+        days(&mut s, 87);
         assert_eq!((s.waits(&BOB).count(), s.missed(&BOB)), (3, None));
-        s.sweep(20_091).unwrap();
-        s.sweep(20_092).unwrap();
+        days(&mut s, 2);
         assert_eq!(s.waits(&BOB).count(), 1);
         let (tally, n) = s.missed(&BOB).unwrap();
         assert_eq!(n, 2);
         drop(s);
         let mut s = Shelf::open(dir.path()).unwrap();
         assert_eq!(s.missed(&BOB), Some((tally, 2)));
-        s.sweep(20_093).unwrap();
+        days(&mut s, 1);
         s.told_missed(&BOB, &tally, 2).unwrap();
         assert_eq!(s.missed(&BOB), Some((tally, 3)), "one more meanwhile");
         s.told_missed(&BOB, &tally, 3).unwrap();
         assert_eq!(s.missed(&BOB), None);
     }
 
+    /// The date may be anything. A day is a day.
     #[test]
-    fn an_envelope_remembers_the_state_it_came_in() {
+    fn a_jump_of_the_clock_is_one_day_at_most() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Shelf::open(dir.path()).unwrap();
-        let (h1, h2, h3) = (Hash([1; 32]), Hash([2; 32]), Hash([3; 32]));
-        s.now_at(&[h1], false).unwrap();
+        s.date_is(20_000).unwrap();
         let (id, e) = envelope(1, 2048);
-        s.put(BOB, id, &e, 20_000).unwrap();
-        s.now_at(&[h2], false).unwrap();
-        assert_eq!(s.get(&BOB, &id).unwrap().unwrap().1, None);
-        s.now_at(&[h3], true).unwrap();
-        s.sync().unwrap();
+        s.put(BOB, id, &e).unwrap();
+        let day = s.record.day;
+        for (date, then) in [(20_400, 1), (0, 1), (20_000, 2), (19_999, 2), (20_000, 3)] {
+            s.date_is(date).unwrap();
+            s.sweep().unwrap();
+            assert_eq!(s.record.day, day + then);
+        }
+        assert_eq!(s.waits(&BOB).count(), 1);
+    }
+
+    #[test]
+    fn a_tree_is_made_when_somebody_is_put_out_and_only_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Shelf::open(dir.path()).unwrap();
+        let (h1, h2) = (Hash([1; 32]), Hash([2; 32]));
+        s.now_at(&[h1], false, &[]).unwrap();
+        let (a, e) = envelope(1, 28672);
+        s.put(BOB, a, &e).unwrap();
+        s.now_at(&[h2], false, &[]).unwrap();
+        assert_eq!(s.root(), None);
+        assert_eq!(s.get(&BOB, &a).unwrap().unwrap().1, None);
+        let copy = Hash([9; 32]);
+        let ways = s.now_at(&[h1], true, &[copy]).unwrap();
+        let root = s.root().unwrap();
+        assert_eq!(ways[&copy].root(&copy), root);
+        // One more removal before that was stated: what came since waits
+        // for the next tree.
+        let (b, e) = envelope(2, 2048);
+        s.put(BOB, b, &e).unwrap();
+        s.now_at(&[h2], true, &[]).unwrap();
+        assert_eq!(s.root(), Some(root));
         drop(s);
         let mut s = Shelf::open(dir.path()).unwrap();
-        assert_eq!(s.was_at(), Some(&[h3][..]));
-        assert_eq!(s.get(&BOB, &id).unwrap().unwrap().1, Some(vec![h2]));
-        s.remove(&BOB, &id).unwrap();
-        s.sweep(20_000).unwrap();
-        assert_eq!(s.states.len(), 1);
+        assert_eq!((s.root(), s.was_at()), (Some(root), Some(&[h2][..])));
+        let way = |s: &mut Shelf, id| s.get(&BOB, id).unwrap().unwrap().1;
+        assert_eq!(way(&mut s, &a).unwrap().root(&a), root);
+        assert_eq!(way(&mut s, &b), None);
+        s.root_is_stated().unwrap();
+        assert_eq!(s.root(), None);
+        s.now_at(&[h1], true, &[]).unwrap();
+        let second = s.root().unwrap();
+        assert_eq!(way(&mut s, &a).unwrap().root(&a), root, "it keeps its own");
+        assert_eq!(way(&mut s, &b).unwrap().root(&b), second);
+        for id in [a, b] {
+            s.remove(&BOB, &id);
+        }
+        assert_eq!(kinds(dir.path()), [RECORD]);
+    }
+
+    /// The server stops after the ways are written and before the root is.
+    #[test]
+    fn ways_without_a_root_are_made_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut s = Shelf::open(dir.path()).unwrap();
+        s.now_at(&[Hash([1; 32])], false, &[]).unwrap();
+        let (a, e) = envelope(1, 2048);
+        s.put(BOB, a, &e).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        s.now_at(&[Hash([2; 32])], true, &[]).unwrap();
+        drop(s);
+        let mut torn = std::fs::read(&path).unwrap();
+        for (n, slot) in before[BASE..].chunks(SLOT).enumerate() {
+            if slot[0] == RECORD {
+                torn[BASE + n * SLOT..][..SLOT].copy_from_slice(slot);
+            }
+        }
+        for slot in torn[BASE..].chunks_mut(SLOT) {
+            if slot[0] == RECORD && !before[BASE..].chunks(SLOT).any(|b| b == slot) {
+                slot.fill(0);
+            }
+        }
+        std::fs::write(&path, torn).unwrap();
+        let mut s = Shelf::open(dir.path()).unwrap();
+        assert_eq!(s.was_at(), Some(&[Hash([1; 32])][..]));
+        assert_eq!(s.get(&BOB, &a).unwrap().unwrap().1, None);
+        s.now_at(&[Hash([2; 32])], true, &[]).unwrap();
+        let root = s.root().unwrap();
+        assert_eq!(s.get(&BOB, &a).unwrap().unwrap().1.unwrap().root(&a), root);
+    }
+
+    #[test]
+    fn too_many_heads_are_noted_as_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Shelf::open(dir.path()).unwrap();
+        assert_eq!(s.was_at(), None);
+        let many: Vec<Hash> = (0..100).map(|n| Hash([n; 32])).collect();
+        s.now_at(&many, false, &[]).unwrap();
+        drop(s);
+        let s = Shelf::open(dir.path()).unwrap();
+        assert_eq!(s.was_at(), Some(&[][..]));
     }
 }

@@ -1,22 +1,28 @@
 //! What is inside an envelope, and how it is packed.
 //!
 //! ```text
-//! letter = [fields, signature]                      fields as a byte string
+//! letter = [fields, signature, body / null]         fields as a byte string
 //! fields = ["pooch private letter", version, community, conversation,
 //!           start / null, [person…], author, device, n, {parent…}, {head…},
-//!           devices, ts, kind, body]
+//!           devices, ts, kind, about / null, BLAKE3(body)]
+//! body   = salt:16  what it says
 //! id     = BLAKE3(fields)
 //! ```
 //!
-//! Everything up to `kind` means the same whatever the kind is. So an app
+//! Everything in `fields` means the same whatever the kind is. So an app
 //! that doesn't know a kind can still tell who wrote the letter and where it
 //! belongs, keeps it, and says that it needs a newer Pooch.
+//!
+//! The signature covers only a hash of the body. So what a letter said can
+//! go, and the rest still shows whose it was and that none is missing: one
+//! that was taken back is handed over **bare**. The salt keeps anybody from
+//! guessing a short text from its hash.
 
 use pooch_crypto::{PublicKey, SigAlg, Signature, SigningKey, derive_key, hash_blake3};
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
 use pooch_wire::{CommunityId, EntryId, Hash, IdentityId, WireError};
 
-use super::SIZES;
+use super::{SIZES, sized};
 
 /// The first thing in the signed bytes. No other signature of a device
 /// begins like that, and an entry in a log is a map and not a list: nobody
@@ -43,6 +49,12 @@ pub(crate) const MAX_HEADS: usize = 32;
 pub const MAX_TEXT: usize = 24 * 1024;
 
 const MESSAGE: u64 = 1;
+const EDIT: u64 = 2;
+const DELETE: u64 = 3;
+const REACTION: u64 = 4;
+
+/// The longest reaction, in bytes: one emoji, however it is put together.
+pub const MAX_EMOJI: usize = 64;
 
 /// A letter's ID: the hash of its signed bytes (without the signature).
 pub type LetterId = Hash;
@@ -78,49 +90,135 @@ fn sorted<T: Ord>(mut all: Vec<T>) -> Vec<T> {
     all
 }
 
-/// What a letter says.
+/// What a letter says. Who may do what is the same as in a channel; it is
+/// decided by whoever reads it (`bag.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     /// A message.
     Message {
         /// The text.
         text: String,
+        /// Which message it answers.
+        reply_to: Option<LetterId>,
+    },
+    /// A new text for one of the author's own messages.
+    Edit {
+        /// Which.
+        target: LetterId,
+        /// The text.
+        text: String,
+    },
+    /// Takes one of the author's own messages back.
+    Delete {
+        /// Which.
+        target: LetterId,
+    },
+    /// Puts a reaction on a message, or takes it away.
+    React {
+        /// Which message.
+        target: LetterId,
+        /// The emoji.
+        emoji: String,
+        /// Put on, or taken away.
+        on: bool,
     },
     /// Something that this version doesn't understand.
     Unknown {
         /// What kind it is.
         kind: u64,
+        /// The letter that it is about, if any.
+        about: Option<LetterId>,
         /// What came.
         body: Vec<u8>,
     },
 }
 
 impl Content {
-    fn encode(&self) -> (u64, Vec<u8>) {
+    /// The letter that this one is about.
+    pub(crate) fn target(&self) -> Option<&LetterId> {
+        match self {
+            Content::Message { reply_to, .. } => reply_to.as_ref(),
+            Content::Edit { target, .. }
+            | Content::Delete { target }
+            | Content::React { target, .. } => Some(target),
+            Content::Unknown { about, .. } => about.as_ref(),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> u64 {
+        match self {
+            Content::Message { .. } => MESSAGE,
+            Content::Edit { .. } => EDIT,
+            Content::Delete { .. } => DELETE,
+            Content::React { .. } => REACTION,
+            Content::Unknown { kind, .. } => *kind,
+        }
+    }
+
+    /// What it says, besides its kind and what it is about.
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        let kind = match self {
-            Content::Message { text } => {
-                e.array(1).str(text);
-                MESSAGE
-            }
-            Content::Unknown { kind, body } => return (*kind, body.clone()),
+        match self {
+            Content::Message { text, .. } | Content::Edit { text, .. } => e.array(1).str(text),
+            Content::Delete { .. } => e.array(0),
+            Content::React { emoji, on, .. } => e.array(2).str(emoji).bool(*on),
+            Content::Unknown { body, .. } => return body.clone(),
         };
-        (kind, e.into_bytes())
+        e.into_bytes()
     }
 
     /// What isn't as this version writes it is kept as it came.
-    fn decode(kind: u64, body: &[u8]) -> Content {
+    pub(crate) fn decode(kind: u64, about: Option<LetterId>, body: &[u8]) -> Content {
+        let target = || about.ok_or(WireError::Shape("about what?".into()));
         let read = |d: &mut Dec<'_>| match kind {
             MESSAGE => {
                 d.array_of(1)?;
-                Ok(Content::Message { text: d.str()? })
+                Ok(Content::Message {
+                    text: d.str()?,
+                    reply_to: about,
+                })
+            }
+            EDIT => {
+                d.array_of(1)?;
+                Ok(Content::Edit {
+                    target: target()?,
+                    text: d.str()?,
+                })
+            }
+            DELETE => {
+                d.array_of(0)?;
+                Ok(Content::Delete { target: target()? })
+            }
+            REACTION => {
+                d.array_of(2)?;
+                let (target, emoji, on) = (target()?, d.str()?, d.bool()?);
+                if emoji.is_empty() || emoji.len() > MAX_EMOJI {
+                    return Err(WireError::Shape("not one emoji".into()));
+                }
+                Ok(Content::React { target, emoji, on })
             }
             _ => Err(WireError::Shape("another kind".into())),
         };
-        decode_canonical(body, read, |c| c.encode().1).unwrap_or_else(|_| Content::Unknown {
+        decode_canonical(body, read, Content::encode).unwrap_or_else(|_| Content::Unknown {
             kind,
+            about,
             body: body.to_vec(),
         })
+    }
+
+    /// A bare letter. `None` for what can't be taken back.
+    fn bare(kind: u64, about: Option<LetterId>) -> Option<Content> {
+        let text = String::new();
+        match (kind, about) {
+            (MESSAGE, reply_to) => Some(Content::Message { text, reply_to }),
+            (EDIT, Some(target)) => Some(Content::Edit { target, text }),
+            (EDIT | DELETE | REACTION, _) => None,
+            _ => Some(Content::Unknown {
+                kind,
+                about,
+                body: Vec::new(),
+            }),
+        }
     }
 }
 
@@ -148,21 +246,27 @@ pub struct Letter {
     pub parents: Vec<LetterId>,
     /// The heads of the membership log that its author had.
     pub heads: Vec<EntryId>,
-    /// Which devices it was written to ([`devices_hash`]), the author's
-    /// own included.
+    /// Which devices it was written to: a hash of the sorted list, the
+    /// author's own included.
     pub devices: Hash,
     /// The author's clock (ms), only for display.
     pub ts: u64,
-    /// What it says.
+    /// What it says. Of a bare one: nothing, but what it was about.
     pub content: Content,
 }
+
+/// 16 random bytes in front of what a letter says.
+pub type Salt = [u8; 16];
 
 /// A letter with a signature that is right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
     letter: Letter,
     id: LetterId,
-    bytes: Vec<u8>,
+    fields: Vec<u8>,
+    sig: [u8; 64],
+    /// `None`: it is bare.
+    body: Option<Vec<u8>>,
 }
 
 /// Why something isn't a letter.
@@ -174,21 +278,24 @@ pub enum Unread {
     Junk,
 }
 
-fn wrap(fields: &[u8], sig: &[u8; 64]) -> Vec<u8> {
+type Parts = (Vec<u8>, [u8; 64], Option<Vec<u8>>);
+
+fn wrap((fields, sig, body): &Parts) -> Vec<u8> {
     let mut e = Enc::new();
-    e.array(2).bytes(fields).bytes(sig);
+    e.array(3).bytes(fields).bytes(sig).opt(body, |e, b| {
+        e.bytes(b);
+    });
     e.into_bytes()
 }
 
-fn unwrap(bytes: &[u8]) -> Result<(Vec<u8>, [u8; 64]), WireError> {
+fn unwrap(bytes: &[u8]) -> Result<Parts, WireError> {
     let read = |d: &mut Dec<'_>| {
-        d.array_of(2)?;
+        d.array_of(3)?;
         let fields = d.bytes()?.to_vec();
-        let sig = <[u8; 64]>::try_from(d.bytes()?)
-            .map_err(|_| WireError::Shape("signature must be 64 bytes".into()))?;
-        Ok((fields, sig))
+        let sig = sized(d)?;
+        Ok((fields, sig, d.opt(|d| Ok(d.bytes()?.to_vec()))?))
     };
-    decode_canonical(bytes, read, |(fields, sig)| wrap(fields, sig))
+    decode_canonical(bytes, read, wrap)
 }
 
 /// The version that `fields` begins with, if it is a letter at all.
@@ -199,27 +306,33 @@ fn version(fields: &[u8]) -> Option<u64> {
 }
 
 impl Letter {
-    /// Signs it with `key`, which becomes its device.
-    pub fn sign(mut self, key: &SigningKey) -> Signed {
+    /// Signs it with `key`, which becomes its device. The salt has to be new
+    /// and random for each letter.
+    pub fn sign(mut self, key: &SigningKey, salt: &Salt) -> Signed {
         self.device = key.public();
         self.people = sorted(self.people);
         self.talk = conversation(&self.community, &self.people, self.start.as_ref());
         self.parents = sorted(self.parents);
         self.heads = sorted(self.heads);
-        let fields = self.fields();
-        let sig = key.sign(&fields);
+        self.sign_as_it_is(key, salt)
+    }
+
+    fn sign_as_it_is(self, key: &SigningKey, salt: &Salt) -> Signed {
+        let body = [&salt[..], &self.content.encode()].concat();
+        let fields = self.fields(&hash_blake3(&body));
         Signed {
             id: hash_blake3(&fields),
             letter: self,
-            bytes: wrap(&fields, &sig.0),
+            sig: key.sign(&fields).0,
+            fields,
+            body: Some(body),
         }
     }
 
-    /// The bytes that are signed.
-    pub(crate) fn fields(&self) -> Vec<u8> {
-        let (kind, body) = self.content.encode();
+    /// The bytes that are signed. `said` is the hash of the body.
+    fn fields(&self, said: &Hash) -> Vec<u8> {
         let mut e = Enc::new();
-        e.array(15)
+        e.array(16)
             .str(CONTEXT)
             .u64(VERSION)
             .hash(&self.community)
@@ -235,25 +348,25 @@ impl Letter {
             .hash_set(&self.heads)
             .hash(&self.devices)
             .u64(self.ts)
-            .u64(kind)
-            .bytes(&body);
+            .u64(self.content.kind())
+            .opt(&self.content.target().copied(), |e, t| {
+                e.hash(t);
+            })
+            .hash(said);
         e.into_bytes()
     }
 
-    pub(crate) fn read(fields: &[u8]) -> Result<Letter, WireError> {
+    fn read(fields: &[u8], body: Option<&[u8]>) -> Result<Letter, WireError> {
         let shape = |what: &str| WireError::Shape(what.into());
         let read = |d: &mut Dec<'_>| {
-            d.array_of(15)?;
+            d.array_of(16)?;
             if d.str()? != CONTEXT || d.u64()? != VERSION {
                 return Err(shape("not a letter"));
             }
-            Ok(Letter {
+            let l = Letter {
                 community: d.hash()?,
                 talk: d.hash()?,
-                start: d.opt(|d| {
-                    let s = Start::try_from(d.bytes()?);
-                    s.map_err(|_| WireError::Shape("a start has 16 bytes".into()))
-                })?,
+                start: d.opt(sized)?,
                 people: d.hash_set()?,
                 author: d.hash()?,
                 device: d.key()?,
@@ -263,12 +376,22 @@ impl Letter {
                 devices: d.hash()?,
                 ts: d.u64()?,
                 content: {
-                    let kind = d.u64()?;
-                    Content::decode(kind, d.bytes()?)
+                    let (kind, about) = (d.u64()?, d.opt(|d| d.hash())?);
+                    let content = match body {
+                        Some(b) => b
+                            .get(size_of::<Salt>()..)
+                            .map(|b| Content::decode(kind, about, b)),
+                        None => Content::bare(kind, about),
+                    };
+                    content.ok_or(shape("nothing in it"))?
                 },
-            })
+            };
+            Ok((l, d.hash()?))
         };
-        let l = decode_canonical(fields, read, Letter::fields)?;
+        let (l, said) = decode_canonical(fields, read, |(l, said)| l.fields(said))?;
+        if body.is_some_and(|b| hash_blake3(b) != said) {
+            return Err(shape("another body"));
+        }
         let many = l.people.len();
         if !(2..=MAX_PEOPLE).contains(&many) || !l.people.contains(&l.author) {
             return Err(shape("whose letter is it?"));
@@ -293,26 +416,43 @@ impl Signed {
     /// device that is.
     pub fn decode(bytes: &[u8]) -> Result<Signed, Unread> {
         let s = Signed::restore(bytes)?;
-        let (fields, sig) = unwrap(bytes).map_err(|_| Unread::Junk)?;
         let by = s.letter.device;
-        by.verify(SigAlg::Ed25519, &fields, &Signature(sig))
+        by.verify(SigAlg::Ed25519, &s.fields, &Signature(s.sig))
             .map_err(|_| Unread::Junk)?;
         Ok(s)
     }
 
     /// One that was checked before and kept on this device.
     pub(crate) fn restore(bytes: &[u8]) -> Result<Signed, Unread> {
-        let (fields, _) = unwrap(bytes).map_err(|_| Unread::Junk)?;
+        let (fields, sig, body) = unwrap(bytes).map_err(|_| Unread::Junk)?;
         match version(&fields) {
             Some(VERSION) => {}
             Some(v) if v > VERSION => return Err(Unread::Newer),
             _ => return Err(Unread::Junk),
         }
         Ok(Signed {
-            letter: Letter::read(&fields).map_err(|_| Unread::Junk)?,
+            letter: Letter::read(&fields, body.as_deref()).map_err(|_| Unread::Junk)?,
             id: hash_blake3(&fields),
-            bytes: bytes.to_vec(),
+            fields,
+            sig,
+            body,
         })
+    }
+
+    /// Whether what it said is gone.
+    pub fn is_bare(&self) -> bool {
+        self.body.is_none()
+    }
+
+    /// Lets go of what it said. True if there was something, and it is of a
+    /// kind that can be taken back.
+    pub(crate) fn strip(&mut self) -> bool {
+        let c = &self.letter.content;
+        let Some(content) = Content::bare(c.kind(), c.target().copied()) else {
+            return false;
+        };
+        self.letter.content = content;
+        self.body.take().is_some()
     }
 
     /// The letter.
@@ -326,12 +466,8 @@ impl Signed {
     }
 
     /// The bytes, signature included.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(crate) fn into_parts(self) -> (LetterId, Letter, Vec<u8>) {
-        (self.id, self.letter, self.bytes)
+    pub fn bytes(&self) -> Vec<u8> {
+        wrap(&(self.fields.clone(), self.sig, self.body.clone()))
     }
 }
 
@@ -375,31 +511,6 @@ pub(crate) fn split(envelope: &[u8]) -> Option<(&[u8], &[u8])> {
     envelope.split_at_checked(KEM)
 }
 
-/// The most runs that a server remembers.
-pub const MAX_RUNS: usize = 400;
-
-/// Every run of the server (from one start to the next) in the last months,
-/// oldest first, with the number of envelopes it had written down by the
-/// end. The last one is now.
-///
-/// A server that was put back from a backup knows less than it said: the
-/// run is missing, or its number is lower. That is how apps find out, each
-/// from its own notes, which envelopes were lost.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Runs(pub Vec<([u8; 16], u64)>);
-
-impl Runs {
-    /// Whether envelope `n` of `run` is known to it.
-    pub fn know(&self, run: &[u8; 16], n: u64) -> bool {
-        self.0.iter().any(|(r, last)| r == run && n <= *last)
-    }
-
-    /// The run it is in.
-    pub fn now(&self) -> Option<[u8; 16]> {
-        self.0.last().map(|(r, _)| *r)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -419,9 +530,14 @@ mod tests {
             heads: vec![Hash([7; 32])],
             devices: Hash([6; 32]),
             ts: 1_800_000_000_000,
-            content: Content::Message { text: text.into() },
+            content: Content::Message {
+                text: text.into(),
+                reply_to: None,
+            },
         }
     }
+
+    const SALT: Salt = [5; 16];
 
     fn key() -> SigningKey {
         SigningKey::from_seed([7; 32])
@@ -429,28 +545,74 @@ mod tests {
 
     #[test]
     fn a_letter_comes_back_as_it_was() {
-        let s = letter("hi").sign(&key());
-        let back = Signed::decode(s.bytes()).unwrap();
+        let s = letter("hi").sign(&key(), &SALT);
+        let back = Signed::decode(&s.bytes()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.letter().device, key().public());
         // Nothing in it can be changed.
         for i in 0..s.bytes().len() {
-            let mut b = s.bytes().to_vec();
+            let mut b = s.bytes();
             b[i] ^= 1;
             assert!(Signed::decode(&b).is_err(), "byte {i}");
         }
-        assert!(pooch_wire::SignedEntry::decode(s.bytes()).is_err());
+        assert!(pooch_wire::SignedEntry::decode(&s.bytes()).is_err());
+    }
+
+    /// Without what it said it is still the same letter.
+    #[test]
+    fn a_bare_letter_is_still_signed() {
+        let target = Hash([4; 32]);
+        let text = || "secret".to_string();
+        let edit = Content::Edit {
+            target,
+            text: text(),
+        };
+        let unknown = Content::Unknown {
+            kind: 99,
+            about: Some(target),
+            body: text().into_bytes(),
+        };
+        for content in [letter("secret").content, edit, unknown] {
+            let mut l = letter("");
+            l.content = content.clone();
+            let mut s = l.sign(&key(), &SALT);
+            let id = s.id();
+            assert!(!s.is_bare() && s.strip() && !s.strip());
+            let b = s.bytes();
+            assert!(!b.windows(6).any(|w| w == b"secret"));
+            let back = Signed::decode(&b).unwrap();
+            assert_eq!((back.id(), back.is_bare(), &back), (id, true, &s));
+            assert_eq!(back.letter().content.target(), content.target());
+        }
+        // Nothing else can be.
+        let delete = Content::Delete { target };
+        let react = Content::React {
+            target,
+            emoji: "x".into(),
+            on: true,
+        };
+        for content in [delete, react] {
+            let mut l = letter("");
+            l.content = content.clone();
+            let mut s = l.sign(&key(), &SALT);
+            assert!(!s.strip() && !s.is_bare());
+            assert_eq!(s.letter().content, content);
+            s.body = None;
+            assert_eq!(Signed::decode(&s.bytes()), Err(Unread::Junk));
+        }
+        // The hash of a short text says nothing.
+        let other = letter("hi").sign(&key(), &[6; 16]);
+        assert_ne!(other.id(), letter("hi").sign(&key(), &SALT).id());
     }
 
     /// Signs `l` as it is, also if it makes no sense.
     fn as_it_is(l: &Letter) -> Result<Signed, Unread> {
-        let fields = l.fields();
-        Signed::decode(&wrap(&fields, &key().sign(&fields).0))
+        Signed::decode(&l.clone().sign_as_it_is(&key(), &SALT).bytes())
     }
 
     #[test]
     fn what_makes_no_sense_isnt_a_letter() {
-        let good = letter("hi").sign(&key()).letter().clone();
+        let good = letter("hi").sign(&key(), &SALT).letter().clone();
         assert!(as_it_is(&good).is_ok());
         let changes: [fn(&mut Letter); 11] = [
             |l| l.n = 0,
@@ -481,24 +643,28 @@ mod tests {
     #[test]
     fn a_later_kind_and_a_later_version_are_told_apart_from_junk() {
         let mut l = letter("hi");
-        let body = vec![1, 2, 3];
-        l.content = Content::Unknown { kind: 99, body };
-        let s = l.clone().sign(&key());
-        let back = Signed::decode(s.bytes()).unwrap();
+        let unknown = |kind, body| Content::Unknown {
+            kind,
+            about: None,
+            body,
+        };
+        l.content = unknown(99, vec![1, 2, 3]);
+        let s = l.clone().sign(&key(), &SALT);
+        let back = Signed::decode(&s.bytes()).unwrap();
         assert_eq!(back.letter().content, l.content);
         assert_eq!(back.letter().author, Hash([2; 32]));
         // A message with something more in it is one too.
         let mut e = Enc::new();
         e.array(2).str("hi").u64(5);
-        let body = e.into_bytes();
-        l.content = Content::Unknown { kind: 1, body };
-        let back = Signed::decode(l.clone().sign(&key()).bytes()).unwrap();
+        l.content = unknown(1, e.into_bytes());
+        let back = Signed::decode(&l.clone().sign(&key(), &SALT).bytes()).unwrap();
         assert_eq!(back.letter().content, l.content);
         // And one whose every other field may have changed.
         let mut e = Enc::new();
         e.array(3).str(CONTEXT).u64(2).str("who knows");
         let fields = e.into_bytes();
-        let later = wrap(&fields, &key().sign(&fields).0);
+        let sig = key().sign(&fields).0;
+        let later = wrap(&(fields, sig, None));
         assert_eq!(Signed::decode(&later), Err(Unread::Newer));
     }
 
@@ -529,15 +695,15 @@ mod tests {
         assert!(pad(&vec![7; 27_533]).is_none());
         // A short message takes the smallest one, and the longest text with
         // the most of everything around it still fits.
-        let short = letter(&"x".repeat(200)).sign(&key());
-        assert_eq!(pad(short.bytes()).unwrap().len() + KEM + TAG, SIZES[0]);
+        let short = letter(&"x".repeat(200)).sign(&key(), &SALT);
+        assert_eq!(pad(&short.bytes()).unwrap().len() + KEM + TAG, SIZES[0]);
         let mut l = letter(&"x".repeat(MAX_TEXT));
         l.people = (1..=MAX_PEOPLE as u8).map(|n| Hash([n; 32])).collect();
         l.start = Some([1; 16]);
         l.parents = (0..MAX_PARENTS as u8).map(|n| Hash([n; 32])).collect();
         l.heads = (0..MAX_HEADS as u8).map(|n| Hash([n; 32])).collect();
-        let s = l.sign(&key());
-        assert!(pad(s.bytes()).is_some());
-        assert_eq!(Signed::decode(s.bytes()), Ok(s));
+        let s = l.sign(&key(), &SALT);
+        assert!(pad(&s.bytes()).is_some());
+        assert_eq!(Signed::decode(&s.bytes()), Ok(s));
     }
 }
