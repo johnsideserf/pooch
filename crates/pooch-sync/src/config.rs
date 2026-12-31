@@ -78,7 +78,7 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GivenBack {
     /// The membership log. Everybody goes through all of it again with each
-    /// change, for good (up to 0.1 s for 20,000 entries).
+    /// change, for good (up to 0.2 s for 20,000 entries).
     pub membership: u64,
     /// Messages and what goes with them.
     pub content: u64,
