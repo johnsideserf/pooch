@@ -348,6 +348,43 @@ fn edits_reactions_and_replies_to_queued_messages() {
     assert!(first.edited && first.text == "first!");
 }
 
+/// The server's process dies after it has followed a Commit of its own and
+/// saved the keys, but before the log is saved. Nobody else has that Commit.
+/// The server must not wait for it, or nobody can join until the app of the
+/// owner or an admin makes the next one.
+#[test]
+fn a_crash_before_the_log_is_saved_does_not_stop_the_server() {
+    let (_d, mut c, general) = community(73);
+    let link = c.invite(None).unwrap();
+    c.join("carl", &link, None).unwrap();
+    c.settle(2000).unwrap();
+    let carl = c.identity("carl").unwrap();
+    let owner = &mut c.node("owner").unwrap().core;
+    owner.ban_member(carl, Default::default()).unwrap();
+    c.host.groups_mut().kill_at(Some(Kill::BeforeLogSave));
+    let mut crashed = false;
+    for _ in 0..2000 {
+        if let Err(e) = c.step() {
+            assert_eq!(e.code(), "test.crash", "{e}");
+            crashed = true;
+            break;
+        }
+    }
+    assert!(crashed, "the kill point was reached");
+    // Nobody is there who could make the next Commit in its place.
+    c.go_offline("owner").unwrap();
+    c.restart_host().unwrap();
+    let link = c.invite(None).unwrap();
+    c.join("dora", &link, None).unwrap();
+    c.wait_can_post("dora", &general, 3000).unwrap();
+    queue(&mut c, "dora", general, "hello from dora").unwrap();
+    c.run_until(3000, |c| outbox_empty(c, "dora")).unwrap();
+    for _ in 0..200 {
+        c.step().unwrap();
+    }
+    assert!(texts(&mut c, "bob", &general).contains(&"hello from dora".to_string()));
+}
+
 #[test]
 fn a_crash_after_saving_mls_state_republishes_the_same_commit() {
     let (_d, mut c, _general) = community(71);

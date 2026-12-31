@@ -1597,6 +1597,7 @@ impl Sim {
         self.tick += 1;
         self.net.advance();
         let now = self.tick;
+        let server = self.peer_of("server");
         for i in 0..self.nodes.len() {
             if !self.nodes[i].up {
                 continue;
@@ -1672,7 +1673,14 @@ impl Sim {
                 }
             }
             let ts = T0 + now * 1000 + self.clock_skip;
-            run_engine(node, ts.saturating_add_signed(node.ahead));
+            let ts = ts.saturating_add_signed(node.ahead);
+            // As the apps do. (A backup server signs too few statements to
+            // know what it lost.)
+            let whole = node.views.first().is_some_and(|v| match node.kind {
+                NodeKind::Server => !v.lost_something(),
+                _ => !self.backups.contains(&node.name) && v.caught_up_with(&server),
+            });
+            run_engine(node, whole, ts);
         }
     }
 
@@ -1949,8 +1957,8 @@ impl Sim {
 
 /// MLS mode: runs a node's engine until it has nothing more to say this
 /// tick, inserting the key-log entries it returns, then sends what the
-/// outbox can seal now.
-fn run_engine(node: &mut SimNode, ts: u64) {
+/// outbox can seal now. `whole`: see [`Engine::nothing_missing`].
+fn run_engine(node: &mut SimNode, whole: bool, ts: u64) {
     if node.views.len() != 1 {
         return;
     }
@@ -1961,6 +1969,7 @@ fn run_engine(node: &mut SimNode, ts: u64) {
     ) else {
         return;
     };
+    engine.nothing_missing(whole, ts);
     for _ in 0..6 {
         let bodies = engine.step(view.store(), author.key(), ts);
         if bodies.is_empty() {

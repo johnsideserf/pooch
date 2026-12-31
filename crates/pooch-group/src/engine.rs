@@ -77,6 +77,9 @@ const REPOST_WINDOW_MS: u64 = 28 * 24 * 3_600_000;
 /// group) an old state of the community is worked out in one step.
 const NEW_LOOKS: usize = 8;
 
+/// See [`Engine::nothing_missing`].
+const WHOLE_AFTER_MS: u64 = 10_000;
+
 /// Default wait per priority step before a sequencer or committer acts.
 pub const DEFAULT_DELAY_MS: u64 = 5_000;
 
@@ -257,7 +260,7 @@ pub struct Engine {
     pub(crate) heads: BTreeMap<GroupRef, Vec<EntryId>>,
     pub(crate) first_seen: BTreeMap<Slot, u64>,
     pub(crate) need_since: BTreeMap<GroupRef, u64>,
-    /// Since when the key log has all that a server stated (this run).
+    /// Since when the log here lacks nothing (this run).
     pub(crate) whole_since: Option<u64>,
     pub(crate) ordered: BTreeSet<(EntryId, Option<IdentityId>)>,
     pub(crate) kp_emitted: bool,
@@ -699,7 +702,9 @@ impl Engine {
             }
         }
         let my_place = servers.iter().position(|s| *s == self.me);
-        let whole = my_place.is_none() && self.has_all_of_a_server(store, &servers, now);
+        let whole = self
+            .whole_since
+            .is_some_and(|since| my_place.is_some() || now >= since.saturating_add(WHOLE_AFTER_MS));
         let mut kinds: BTreeSet<GroupKind> = specs.keys().copied().collect();
         kinds.extend(self.groups.values().map(|l| l.kind));
         for kind in kinds {
@@ -723,32 +728,22 @@ impl Engine {
         out
     }
 
-    /// Whether the key log here has had everything in a server's newest
-    /// statement for ten seconds. (The first moments after a connection
-    /// don't count: an older statement may be here before the newest is.)
-    fn has_all_of_a_server(
-        &mut self,
-        store: &CommunityStore,
-        servers: &[IdentityId],
-        now: u64,
-    ) -> bool {
-        let mut newest = BTreeMap::new();
-        for s in store.statements().filter(|s| servers.contains(&s.signer)) {
-            let n = newest.entry(s.device).or_insert(s);
-            if s.seq > n.seq {
-                *n = s;
-            }
-        }
-        let has_all = newest.values().any(|s| {
-            let heads = s.heads_of(&store.key_log());
-            !heads.is_empty() && heads.iter().all(|h| store.get(h).is_some())
-        });
-        if !has_all {
+    /// Whether the log here lacks nothing, to be said before each
+    /// [`Engine::step`]. A Commit that this device followed and that isn't
+    /// in it is given up then: it was made without a connection, or right
+    /// before a crash, and then lost, and nobody else has it.
+    ///
+    /// - A member's app: it has all that the server has stated on *this*
+    ///   connection. The first ten seconds don't count, since the statement
+    ///   may be from before the server got the Commit.
+    /// - A server: it has all that it ever stated itself. Nothing leaves it
+    ///   before it is saved.
+    pub fn nothing_missing(&mut self, yes: bool, now: u64) {
+        if yes {
+            self.whole_since.get_or_insert(now);
+        } else {
             self.whole_since = None;
-            return false;
         }
-        let since = *self.whole_since.get_or_insert(now);
-        now >= since.saturating_add(10_000)
     }
 
     // ------------------------------------------------------------------
@@ -806,8 +801,8 @@ impl Engine {
             // Commit, so ours can still merge if it turns up ranked higher.
             //
             // If this store has all that a server has and the Commit isn't
-            // in it, nobody may have it any more: it was made without a
-            // connection, and then the log was lost.
+            // in it, nobody has it any more
+            // ([`Engine::nothing_missing`]).
             if ranked.is_empty() {
                 if whole
                     && let Pos::Ahead(next) = self.position(&g, &chain)

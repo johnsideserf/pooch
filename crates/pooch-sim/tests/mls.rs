@@ -1181,6 +1181,45 @@ fn whoever_may_not_read_a_channel_commits_nothing_there() {
     }
 }
 
+/// An app doesn't give up a Commit that it followed before it has lacked
+/// nothing for ten seconds in a row: the server may have got it just before
+/// the connection went, and not have said so yet.
+#[test]
+fn a_commit_is_given_up_after_ten_seconds_and_not_before() {
+    let mut sim = SimBuilder::new(44)
+        .mls()
+        .member("alice", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    // A store without the owner's next Commit, and an engine with it.
+    let store = sim.store("owner").unwrap().clone();
+    sim.partition(&[&["server", "alice"], &["owner"]]).unwrap();
+    sim.set_clock_ahead("owner", 8 * 24 * 3_600_000).unwrap();
+    sim.run(60);
+    let before = sim.engine("server").unwrap().chain(g).len() as u64;
+    assert_eq!(open_epoch(&sim, "owner"), Some(before + 1));
+    let saved = sim.saved_engine("owner").unwrap();
+    let mut e = sim.load_engine(&saved).unwrap();
+    let key = sim.author("owner").unwrap().key();
+    let start = pooch_sim::T0 + sim.now() * 1000;
+    // (Second, whether nothing is missing, and whether it is given up.)
+    for (at, whole, gone) in [
+        (0, true, false),
+        (9, true, false),
+        (10, false, false),
+        (11, true, false),
+        (20, true, false),
+        (21, true, true),
+    ] {
+        let now = start + at * 1000;
+        e.nothing_missing(whole, now);
+        e.step(&store, key, now);
+        let epoch = if gone { before } else { before + 1 };
+        assert_eq!(e.epoch(g), Some(epoch), "second {at}");
+    }
+}
+
 /// Random churn (bans, re-adds, joins, role changes), partitions, faults
 /// and crashes with real MLS; after healing, every group has one chain
 /// that every wanted honest device is on, and every member reads every

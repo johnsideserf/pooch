@@ -222,6 +222,76 @@ fn an_old_copy_for_rolling_back_is_gone_from_the_disk() {
     assert_eq!(on_disk(), 0);
 }
 
+/// How far the owner's clock is ahead (ms), in the next test.
+static ALONE: AtomicU64 = AtomicU64::new(0);
+
+fn alone_clock() -> u64 {
+    pooch_core::entries::now_ms() + ALONE.load(Ordering::Relaxed)
+}
+
+/// The owner bans Carl without a connection, and the app takes him out of
+/// the group by itself. Then the end of the app's log can't be read for a
+/// while. Without a connection the app can't know if anybody has that end:
+/// it must not give up its own Commit, which it could never follow again.
+#[test]
+fn a_damaged_log_without_a_connection_loses_no_commit() {
+    let (_d, mut c, general) = community(108);
+    let link = c.invite(None).unwrap();
+    c.join("carl", &link, None).unwrap();
+    c.settle(2000).unwrap();
+    let carl = c.identity("carl").unwrap();
+    let dir = c.node("owner").unwrap().dir.clone();
+    let log_files = |dir: &std::path::Path| {
+        let mut files = all_files(dir);
+        files.retain(|f, _| f.extension().is_some_and(|x| x == "log"));
+        files
+    };
+    c.cut("owner").unwrap();
+    let start = |c: &mut MemCommunity| {
+        c.node("owner").unwrap().core.set_clock(alone_clock);
+    };
+    start(&mut c);
+    let before = log_files(&dir);
+    assert!(!before.is_empty(), "{:?}", all_files(&dir).keys());
+    let owner = &mut c.node("owner").unwrap().core;
+    owner.ban_member(carl, Default::default()).unwrap();
+    let later = |c: &mut MemCommunity, ms: u64| {
+        for _ in 0..4 {
+            ALONE.fetch_add(ms / 4, Ordering::Relaxed);
+            for _ in 0..40 {
+                c.step().unwrap();
+            }
+        }
+    };
+    later(&mut c, 60_000);
+    let group = pooch_group::GroupKind::Channel(general);
+    let leaves = |c: &mut MemCommunity| {
+        let groups = c.node("owner").unwrap().core.groups();
+        groups.engine().leaves(group).len()
+    };
+    assert_eq!(leaves(&mut c), 3, "server, owner and bob");
+    let write = |files: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>| {
+        for (f, data) in files {
+            std::fs::write(f, data).unwrap();
+        }
+    };
+    c.go_offline("owner").unwrap();
+    let after = log_files(&dir);
+    assert_ne!(before, after);
+    write(&before);
+    c.come_back("owner").unwrap();
+    c.cut("owner").unwrap();
+    start(&mut c);
+    later(&mut c, 60_000);
+    c.go_offline("owner").unwrap();
+    write(&after);
+    c.come_back("owner").unwrap();
+    start(&mut c);
+    c.reconnect("owner");
+    c.settle(3000).unwrap();
+    say_and_check(&mut c, "owner", general, "all there again");
+}
+
 /// A crash while the file was written anew left the half of it, with keys
 /// that are deleted later. It goes when the app starts the next time.
 #[test]
