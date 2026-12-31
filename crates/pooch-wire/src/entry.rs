@@ -36,6 +36,8 @@
 //! genesis has `community = log = author = 0`, and an identity genesis has
 //! `author = 0`. [`Entry::author_identity`] resolves the sentinel.
 
+use std::sync::Arc;
+
 use pooch_crypto::{
     AeadAlg, AlgIds, Hash, HashAlg, PublicKey, SigAlg, Signature, SigningKey, hash_blake3,
 };
@@ -98,9 +100,12 @@ pub struct Entry {
 ///
 /// Values of this type are only made by [`Entry::sign`] or
 /// [`SignedEntry::decode`], so holding one means the encoding is canonical
-/// and the signature verified against `device`.
+/// and the signature verified against `device`. A copy shares all of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedEntry {
+pub struct SignedEntry(Arc<Signed>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Signed {
     entry: Entry,
     sig: Signature,
     bytes: Vec<u8>,
@@ -138,12 +143,12 @@ impl Entry {
         let sig = key.sign(&unsigned);
         let bytes = encode_signed(&self, &sig);
         let id = hash_blake3(&bytes);
-        SignedEntry {
+        SignedEntry(Arc::new(Signed {
             entry: self,
             sig,
             bytes,
             id,
-        }
+        }))
     }
 
     /// The bytes the signature covers.
@@ -211,37 +216,37 @@ impl SignedEntry {
             .verify(entry.alg.sig, &signed, &sig)
             .map_err(WireError::Signature)?;
 
-        Ok(SignedEntry {
+        Ok(SignedEntry(Arc::new(Signed {
             id: hash_blake3(bytes),
             bytes: bytes.to_vec(),
             entry,
             sig,
-        })
+        })))
     }
 
     /// The entry fields.
     pub fn entry(&self) -> &Entry {
-        &self.entry
+        &self.0.entry
     }
 
     /// The entry ID (BLAKE3 of [`SignedEntry::bytes`]).
     pub fn id(&self) -> EntryId {
-        self.id
+        self.0.id
     }
 
     /// The exact encoded bytes.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.0.bytes
     }
 
     /// The signature.
     pub fn sig(&self) -> &Signature {
-        &self.sig
+        &self.0.sig
     }
 
     /// The author's identity ID (see [`Entry::author_identity`]).
     pub fn author_identity(&self) -> IdentityId {
-        self.entry.author_identity(self.id)
+        self.0.entry.author_identity(self.0.id)
     }
 }
 

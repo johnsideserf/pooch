@@ -34,8 +34,12 @@ impl MembershipView {
         device: &PublicKey,
         heads: &[EntryId],
     ) -> bool {
-        let set = self.graph().closure_of_ids(heads);
-        if !self.identities().device_valid_in(identity, device, &set) {
+        let graph = self.graph();
+        let set = graph.closure_of_ids(heads);
+        if !self
+            .identities()
+            .device_valid_in(graph, identity, device, &set)
+        {
             return false;
         }
         let state = self.state_in(&set);

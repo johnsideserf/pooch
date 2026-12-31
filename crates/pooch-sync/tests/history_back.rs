@@ -201,10 +201,9 @@ fn nor_of_the_membership() {
     assert!(b.large(&mut lost, log) > 0);
 }
 
-/// By default that share is what somebody may add at once anyway. More of it
-/// would cost everybody for good: with 20,000 names in the log each change
-/// to the community takes seconds on every device
-/// (`what_a_change_costs_with_junk_in_the_log`).
+/// By default that share is what somebody may add at once anyway: whatever is
+/// in that log stays there for good, and every device goes through it with
+/// each change to the community (`what_a_change_costs_with_junk_in_the_log`).
 #[test]
 fn the_share_of_the_membership_stays_quick_to_work_out() {
     let mut b = Bringer::new();

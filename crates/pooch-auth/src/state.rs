@@ -33,15 +33,23 @@
 //! Because each value depends only on the set of effective entries in the
 //! frontier and on the causal order between them, the fold gives the same
 //! result whatever order the entries were received in.
+//!
+//! ## One register at a time
+//!
+//! Which entries can write a register is read from their bodies once
+//! ([`Registers`]). So a rule that asks for the role of one person looks at
+//! what was written about them ([`Seen`]), and not at the whole log: that
+//! happens for every entry, each time the log changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
-use pooch_wire::body::{AgentCaps, AgentCert, Role};
-use pooch_wire::dag::{BitSet, CausalGraph};
-use pooch_wire::label::Labelling;
+use pooch_wire::body::{AgentCaps, AgentCert, Body, Role};
+use pooch_wire::dag::{BitSet, CausalGraph, NodeList, Nodes};
 use pooch_wire::{ChannelId, EntryId, IdentityId};
 
-use crate::rules::{Effect, Facts, MemberValue, Reason};
+use crate::rules::{Effect, Facts, MemberValue, TargetKey, structural_target};
 
 /// A member's status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,376 +199,557 @@ impl CommunityState {
     }
 }
 
+/// What the permission table asks about the community.
+pub(crate) trait Standing {
+    /// The community's owner.
+    fn owner(&self) -> IdentityId;
+    /// The role of a current member; `None` if not a member or banned.
+    fn role(&self, id: &IdentityId) -> Option<Role>;
+    /// True if `id` is banned.
+    fn is_banned(&self, id: &IdentityId) -> bool;
+    /// True if a ban against `id` awaits owner review.
+    fn has_pending(&self, id: &IdentityId) -> bool;
+    /// True for an agent that is paused or muted.
+    fn is_stopped(&self, id: &IdentityId) -> bool;
+    /// True if the channel exists.
+    fn has_channel(&self, id: &ChannelId) -> bool;
+    /// The community's level.
+    fn level(&self) -> u32;
+}
+
+impl Standing for CommunityState {
+    fn owner(&self) -> IdentityId {
+        self.owner
+    }
+    fn role(&self, id: &IdentityId) -> Option<Role> {
+        CommunityState::role(self, id)
+    }
+    fn is_banned(&self, id: &IdentityId) -> bool {
+        CommunityState::is_banned(self, id)
+    }
+    fn has_pending(&self, id: &IdentityId) -> bool {
+        CommunityState::has_pending(self, id)
+    }
+    fn is_stopped(&self, id: &IdentityId) -> bool {
+        self.paused.contains(id) || self.muted.contains(id)
+    }
+    fn has_channel(&self, id: &ChannelId) -> bool {
+        self.channels.contains_key(id)
+    }
+    fn level(&self) -> u32 {
+        self.level
+    }
+}
+
+/// From how many entries on a list is a long one.
+pub(crate) const MANY: usize = if cfg!(test) { 3 } else { 32 };
+
+/// The entries that can write each register, by their bodies alone, whether
+/// they count or not.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Registers {
+    members: HashMap<IdentityId, NodeList>,
+    names: HashMap<ChannelId, NodeList>,
+    topics: HashMap<ChannelId, NodeList>,
+    readers: HashMap<ChannelId, NodeList>,
+    certs: HashMap<IdentityId, NodeList>,
+    caps: HashMap<IdentityId, NodeList>,
+    profiles: HashMap<IdentityId, NodeList>,
+    paused: HashMap<IdentityId, NodeList>,
+    muted: HashMap<IdentityId, NodeList>,
+    servers: NodeList,
+    levels: NodeList,
+    channels: Vec<(usize, ChannelId)>,
+    dms: Vec<usize>,
+    /// What says if somebody is a member, or stops them.
+    about: HashMap<IdentityId, NodeList>,
+}
+
+impl Registers {
+    /// Adds the entry at `n`, by `author`.
+    pub(crate) fn push(&mut self, n: usize, id: EntryId, author: IdentityId, body: &Body) {
+        fn put<K: Eq + std::hash::Hash>(map: &mut HashMap<K, NodeList>, key: K, n: usize) {
+            map.entry(key).or_default().push(n, MANY);
+        }
+        match body {
+            Body::ChannelCreate(_) => {
+                self.channels.push((n, id));
+                put(&mut self.names, id, n);
+                put(&mut self.topics, id, n);
+            }
+            Body::ChannelSet(b) => {
+                if b.name.is_some() {
+                    put(&mut self.names, b.channel, n);
+                }
+                if b.topic.is_some() {
+                    put(&mut self.topics, b.channel, n);
+                }
+            }
+            Body::ChannelMembers(b) => put(&mut self.readers, b.channel, n),
+            Body::DmOpen(_) => self.dms.push(n),
+            Body::ServerList(_) => self.servers.push(n, MANY),
+            Body::ProtocolLevel(_) => self.levels.push(n, MANY),
+            Body::AgentCert(b) => put(&mut self.certs, b.agent, n),
+            Body::ProfileSet(_) => put(&mut self.profiles, author, n),
+            Body::AgentPause(b) => {
+                put(&mut self.paused, b.agent, n);
+                put(&mut self.about, b.agent, n);
+            }
+            Body::AgentMute(b) => {
+                put(&mut self.muted, b.agent, n);
+                put(&mut self.about, b.agent, n);
+            }
+            body => match structural_target(body) {
+                Some(TargetKey::Member(t)) => {
+                    put(&mut self.members, t, n);
+                    put(&mut self.about, t, n);
+                }
+                Some(TargetKey::AgentCap(a)) => put(&mut self.caps, a, n),
+                None => {}
+            },
+        }
+    }
+
+    /// The entries that say whether `who` is a member and as what, or that
+    /// stop them.
+    pub(crate) fn about(&self, who: &IdentityId) -> Option<&NodeList> {
+        self.about.get(who)
+    }
+
+    /// The entries that raise the community's level.
+    pub(crate) fn levels(&self) -> &NodeList {
+        &self.levels
+    }
+}
+
 /// Read access to effective entries, during and after resolution.
 pub(crate) trait Effective {
     /// For an effective node: its facts, and whether it is contested.
     fn effective(&self, node: usize) -> Option<(&Facts, bool)>;
+
+    /// All of them.
+    fn counts(&self) -> &BitSet;
+
+    /// Them by what they write.
+    fn written(&self) -> &Written;
 }
 
-impl Effective for Labelling<Facts, Reason> {
-    fn effective(&self, node: usize) -> Option<(&Facts, bool)> {
-        use pooch_wire::label::Label;
-        match self.label(node)? {
-            Label::In => self.facts(node).map(|f| (f, false)),
-            Label::Contested => self.facts(node).map(|f| (f, true)),
-            Label::Out(_) => None,
+/// Effective entries by what they write about somebody.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Written {
+    /// By how restrictive the value is.
+    values: [BitSet; 8],
+    /// Of those, the ones about somebody who was in.
+    was_in: BitSet,
+    /// What stops an agent.
+    on: BitSet,
+}
+
+/// Every value, the most restrictive first.
+const VALUES: [MemberValue; 8] = [
+    MemberValue::Banned,
+    MemberValue::NotMember,
+    MemberValue::PendingBan,
+    MemberValue::PendingRemove,
+    MemberValue::Member(Role::Member),
+    MemberValue::Member(Role::Mod),
+    MemberValue::Member(Role::Admin),
+    MemberValue::Member(Role::Owner),
+];
+
+impl Written {
+    /// Notes that the entry at `n` takes effect.
+    pub(crate) fn push(&mut self, n: usize, facts: &Facts, contested: bool) {
+        if let Some(v) = value_of(facts, contested) {
+            self.values[v.restrictiveness() as usize].insert(n);
+            if !facts.was_out {
+                self.was_in.insert(n);
+            }
+        }
+        if matches!(facts.effect, Effect::AgentFlag { on: true, .. }) {
+            self.on.insert(n);
         }
     }
 }
 
-/// Keeps the causally latest writes of one register. `writes` are in index
-/// order, so nothing comes before one that it builds on.
-///
-/// From the last one backwards, noting what those that are kept have seen:
-/// this runs for every entry of the log, and comparing every write with
-/// every other let one person who renamed themselves a thousand times cost
-/// everybody seconds per entry.
-fn latest(graph: &CausalGraph, writes: &[usize]) -> Vec<usize> {
-    let mut seen = BitSet::default();
-    let mut out = Vec::new();
-    for &w in writes.iter().rev() {
-        if !seen.contains(w) {
-            seen.union_with(graph.past(w));
-            out.push(w);
-        }
+/// What an effective entry writes about a member.
+fn value_of(facts: &Facts, contested: bool) -> Option<MemberValue> {
+    match facts.effect {
+        Effect::Member { value, .. } => Some(match value {
+            MemberValue::Banned if contested => MemberValue::PendingBan,
+            // `removal_of` tells a `member_remove` from an `unban`,
+            // which writes the same value but removes nobody.
+            MemberValue::NotMember if contested && facts.removal_of.is_some() => {
+                MemberValue::PendingRemove
+            }
+            v => v,
+        }),
+        _ => None,
     }
-    out.reverse();
-    out
 }
 
-/// Folds the effective entries in `set` into a state.
-pub(crate) fn fold(
-    graph: &CausalGraph,
-    owner: IdentityId,
-    src: &dyn Effective,
-    set: &BitSet,
-) -> CommunityState {
-    let mut member_w: BTreeMap<IdentityId, Vec<usize>> = BTreeMap::new();
-    let mut name_w: BTreeMap<ChannelId, Vec<usize>> = BTreeMap::new();
-    let mut topic_w: BTreeMap<ChannelId, Vec<usize>> = BTreeMap::new();
-    let mut cert_w: BTreeMap<IdentityId, Vec<usize>> = BTreeMap::new();
-    let mut cap_w: BTreeMap<IdentityId, Vec<usize>> = BTreeMap::new();
-    let mut created: BTreeMap<ChannelId, ()> = BTreeMap::new();
-    let mut servers_w: Vec<usize> = Vec::new();
-    let mut readers_w: BTreeMap<ChannelId, Vec<usize>> = BTreeMap::new();
-    let mut dms: BTreeMap<ChannelId, Vec<IdentityId>> = BTreeMap::new();
-    let mut profile_w: BTreeMap<IdentityId, Vec<usize>> = BTreeMap::new();
-    let mut pause_w: BTreeMap<IdentityId, Vec<usize>> = BTreeMap::new();
-    let mut mute_w: BTreeMap<IdentityId, Vec<usize>> = BTreeMap::new();
-    let mut level = pooch_wire::FIRST_LEVEL;
+/// The causally latest writes of one register.
+enum Top {
+    /// The highest first.
+    Few(Vec<usize>),
+    /// Of a long list that somebody wrote side by side.
+    Many(Rc<BitSet>),
+}
 
-    for n in set.iter() {
-        let Some((facts, _)) = src.effective(n) else {
-            continue;
+impl Top {
+    fn any(&self, set: &BitSet) -> bool {
+        match self {
+            Top::Few(all) => all.iter().any(|&n| set.contains(n)),
+            Top::Many(all) => all.last_with(&[set]).is_some(),
+        }
+    }
+
+    fn nodes(&self) -> Vec<usize> {
+        match self {
+            Top::Few(all) => all.clone(),
+            Top::Many(all) => all.iter().collect(),
+        }
+    }
+}
+
+/// Which register of somebody's.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Of {
+    Member,
+    Paused,
+    Muted,
+}
+
+/// While entries are judged one after the other: the [`Top::Many`] of each
+/// register for the last few entries that asked, to go on from there. The
+/// next entry in a line has seen one or two writes more.
+#[derive(Default)]
+pub(crate) struct Kept(RefCell<HashMap<(Of, IdentityId), Vec<KeptTop>>>);
+
+/// The entry that asked, and what it was told.
+type KeptTop = (usize, Rc<BitSet>);
+
+/// So many lines side by side are followed.
+const LINES: usize = 8;
+
+impl Kept {
+    /// What is known for the past of `n`, or the most that is known for one
+    /// that `n` has seen.
+    fn take(&self, graph: &CausalGraph, key: (Of, IdentityId), n: usize) -> Option<KeptTop> {
+        let mut all = self.0.borrow_mut();
+        let all = all.get_mut(&key)?;
+        let fits = |(_, (m, _)): &(usize, &KeptTop)| *m == n || graph.before(*m, n);
+        let best = all.iter().enumerate().filter(fits);
+        let best = best.max_by_key(|(_, (m, _))| *m).map(|(at, _)| at)?;
+        Some(all.remove(best))
+    }
+
+    fn keep(&self, key: (Of, IdentityId), top: KeptTop) {
+        let mut all = self.0.borrow_mut();
+        let all = all.entry(key).or_default();
+        if all.len() == LINES {
+            all.remove(0);
+        }
+        all.push(top);
+    }
+}
+
+/// The community as the effective entries in a causal closure have it, one
+/// register at a time.
+pub(crate) struct Seen<'a, S, P> {
+    pub(crate) graph: &'a CausalGraph,
+    pub(crate) owner: IdentityId,
+    pub(crate) registers: &'a Registers,
+    pub(crate) src: &'a S,
+    pub(crate) past: &'a P,
+    /// Only while no verdict on what was asked about can change any more.
+    pub(crate) kept: Option<&'a Kept>,
+}
+
+impl<S: Effective, P: Nodes> Seen<'_, S, P> {
+    /// The causally latest writes of one register, in index order.
+    fn latest(&self, writes: Option<&NodeList>) -> Vec<usize> {
+        let Some(writes) = writes else {
+            return Vec::new();
         };
-        match &facts.effect {
-            Effect::Member { target, .. } => member_w.entry(*target).or_default().push(n),
-            Effect::ChannelCreate { channel, .. } => {
-                created.insert(*channel, ());
-                name_w.entry(*channel).or_default().push(n);
-                topic_w.entry(*channel).or_default().push(n);
-            }
-            Effect::ChannelSet {
-                channel,
-                name,
-                topic,
-            } => {
-                if name.is_some() {
-                    name_w.entry(*channel).or_default().push(n);
-                }
-                if topic.is_some() {
-                    topic_w.entry(*channel).or_default().push(n);
-                }
-            }
-            Effect::AgentCert { agent, .. } => cert_w.entry(*agent).or_default().push(n),
-            Effect::AgentCap { agent, .. } => cap_w.entry(*agent).or_default().push(n),
-            Effect::ServerList { .. } => servers_w.push(n),
-            Effect::ChannelMembers { channel, .. } => {
-                readers_w.entry(*channel).or_default().push(n);
-            }
-            Effect::DmOpen { dm, members } => {
-                dms.insert(*dm, members.clone());
-            }
-            Effect::Level { level: l } => level = level.max(*l),
-            Effect::Profile { who, .. } => profile_w.entry(*who).or_default().push(n),
-            Effect::AgentFlag { agent, mute, .. } => {
-                let w = if *mute { &mut mute_w } else { &mut pause_w };
-                w.entry(*agent).or_default().push(n);
-            }
-        }
+        let mut top = writes.latest(self.graph, self.past, self.src.counts());
+        top.reverse();
+        top
     }
 
-    let value_of = |n: usize| -> Option<MemberValue> {
-        let (facts, contested) = src.effective(n)?;
-        match facts.effect {
-            Effect::Member { value, .. } => Some(match value {
-                MemberValue::Banned if contested => MemberValue::PendingBan,
-                // `removal_of` tells a `member_remove` from an `unban`,
-                // which writes the same value but removes nobody.
-                MemberValue::NotMember if contested && facts.removal_of.is_some() => {
-                    MemberValue::PendingRemove
-                }
-                v => v,
-            }),
-            _ => None,
+    /// The same for one of somebody's.
+    fn top(&self, of: Of, who: &IdentityId) -> Top {
+        let regs = self.registers;
+        let writes = match of {
+            Of::Member => regs.members.get(who),
+            Of::Paused => regs.paused.get(who),
+            Of::Muted => regs.muted.get(who),
+        };
+        let (graph, counts) = (self.graph, self.src.counts());
+        let Some(writes) = writes else {
+            return Top::Few(Vec::new());
+        };
+        if writes.bits().is_none() {
+            return Top::Few(writes.latest(graph, self.past, counts));
         }
-    };
-
-    let mut state = CommunityState {
-        owner,
-        members: BTreeMap::new(),
-        channels: BTreeMap::new(),
-        agents: BTreeMap::new(),
-        agent_caps: BTreeMap::new(),
-        pending: Vec::new(),
-        servers: Vec::new(),
-        dms,
-        profiles: BTreeMap::new(),
-        paused: BTreeSet::new(),
-        muted: BTreeSet::new(),
-        level,
-    };
-
-    for (target, writes) in &member_w {
-        let top = latest(graph, writes);
-        let winner = top
-            .iter()
-            .copied()
-            .filter_map(|n| value_of(n).map(|v| (n, v)))
-            .max_by(|(na, va), (nb, vb)| {
-                va.restrictiveness()
-                    .cmp(&vb.restrictiveness())
-                    // Lowest entry ID wins among equals: reverse for max_by.
-                    .then_with(|| graph.id(*nb).cmp(&graph.id(*na)))
-            });
-        match winner.map(|(_, v)| v) {
-            Some(MemberValue::Member(r)) => {
-                state.members.insert(*target, MemberStatus::Member(r));
+        // Nearly always the last one has seen all the others.
+        match writes.last_in(self.past, counts) {
+            None => return Top::Few(Vec::new()),
+            Some(last) if writes.saw_all(graph, last, counts) => return Top::Few(vec![last]),
+            Some(_) => {}
+        }
+        let (Some(kept), Some(n)) = (self.kept, self.past.node()) else {
+            return Top::Many(writes.latest_set(graph, self.past, counts, None).into());
+        };
+        let key = (of, *who);
+        let top = match kept.take(graph, key, n) {
+            Some((m, top)) if m == n => top,
+            earlier => {
+                let own = |t: Rc<BitSet>| Rc::try_unwrap(t).unwrap_or_else(|t| (*t).clone());
+                let earlier = earlier.map(|(m, top)| (m, own(top)));
+                Rc::new(writes.latest_set(graph, self.past, counts, earlier))
             }
+        };
+        kept.keep(key, (n, top.clone()));
+        Top::Many(top)
+    }
+
+    /// Last writer wins: highest entry ID among the causally latest writes.
+    fn last_writer(&self, writes: Option<&NodeList>) -> Option<&Effect> {
+        let top = self.latest(writes).into_iter();
+        let last = top.max_by_key(|&n| self.graph.id(n))?;
+        self.effect(last)
+    }
+
+    fn effect(&self, n: usize) -> Option<&Effect> {
+        self.src.effective(n).map(|(f, _)| &f.effect)
+    }
+
+    fn value_of(&self, n: usize) -> Option<MemberValue> {
+        let (facts, contested) = self.src.effective(n)?;
+        value_of(facts, contested)
+    }
+
+    /// Somebody's status, by the latest writes about them: the most
+    /// restrictive one wins. (Two that say the same are the same.)
+    fn status(&self, top: &Top) -> Option<MemberStatus> {
+        let written = self.src.written();
+        let is = |v: &MemberValue| top.any(&written.values[v.restrictiveness() as usize]);
+        match VALUES.into_iter().find(is)? {
+            MemberValue::Member(r) => Some(MemberStatus::Member(r)),
             // They stay, if anything says they were in: a held ban of
             // someone who was out already doesn't let them in (spike 10).
-            Some(MemberValue::PendingBan | MemberValue::PendingRemove) => {
-                let was_in = |n: &usize| src.effective(*n).is_some_and(|(f, _)| !f.was_out);
-                if top.iter().any(was_in) {
-                    state
-                        .members
-                        .insert(*target, MemberStatus::Member(Role::Member));
-                }
+            MemberValue::PendingBan | MemberValue::PendingRemove => {
+                let in_ = top.any(&written.was_in);
+                in_.then_some(MemberStatus::Member(Role::Member))
             }
-            Some(MemberValue::Banned) => {
-                state.members.insert(*target, MemberStatus::Banned);
-            }
-            Some(MemberValue::NotMember) | None => {}
+            MemberValue::Banned => Some(MemberStatus::Banned),
+            MemberValue::NotMember => None,
         }
-        // Once for each who did it, however often they signed it:
-        // a ban rather than a removal, then the lowest ID.
+    }
+
+    /// Whose register it is, as what they stand there.
+    fn member(&self, id: &IdentityId) -> Option<MemberStatus> {
+        // The owner role always exists (§5.4 rule 6).
+        if *id == self.owner {
+            return Some(MemberStatus::Member(Role::Owner));
+        }
+        self.status(&self.top(Of::Member, id))
+    }
+
+    /// Pause and mute: one that is on wins among the causally latest writes,
+    /// so a concurrent resume never silently undoes a stop.
+    fn flag_on(&self, of: Of, agent: &IdentityId) -> bool {
+        self.top(of, agent).any(&self.src.written().on)
+    }
+
+    /// Whether [`Seen::held`] has any.
+    fn any_held(&self, top: &Top) -> bool {
+        let waits = [MemberValue::PendingBan, MemberValue::PendingRemove];
+        let written = self.src.written();
+        let any = |v: MemberValue| top.any(&written.values[v.restrictiveness() as usize]);
+        waits.into_iter().any(any)
+    }
+
+    /// Bans and removals that wait for the owner: once for each who did it,
+    /// however often they signed it: a ban rather than a removal, then the
+    /// lowest ID.
+    fn held(&self, target: IdentityId, top: &[usize]) -> impl Iterator<Item = PendingBan> {
         let mut by: BTreeMap<IdentityId, (bool, EntryId)> = BTreeMap::new();
-        for &n in &top {
-            let remove = match value_of(n) {
+        for &n in top {
+            let remove = match self.value_of(n) {
                 Some(MemberValue::PendingBan) => false,
                 Some(MemberValue::PendingRemove) => true,
                 _ => continue,
             };
-            if let Some((facts, _)) = src.effective(n) {
-                let this = (remove, graph.id(n));
+            if let Some((facts, _)) = self.src.effective(n) {
+                let this = (remove, self.graph.id(n));
                 let first = by.entry(facts.author).or_insert(this);
                 *first = this.min(*first);
             }
         }
-        let held = by.into_iter().map(|(by, (remove, ban))| PendingBan {
+        by.into_iter().map(move |(by, (remove, ban))| PendingBan {
             ban,
             by,
-            target: *target,
+            target,
             remove,
-        });
-        state.pending.extend(held);
+        })
     }
-    // The owner role always exists (§5.4 rule 6).
-    state
-        .members
-        .insert(owner, MemberStatus::Member(Role::Owner));
-    state.pending.sort_by_key(|p| p.ban);
 
-    // Last writer wins: highest entry ID among the causally latest writes.
-    let lww = |writes: &[usize]| -> Option<usize> {
-        latest(graph, writes)
-            .into_iter()
-            .max_by_key(|&n| graph.id(n))
-    };
-    for channel in created.keys() {
-        let pick = |writes: Option<&Vec<usize>>, field: fn(&Effect) -> Option<&String>| {
-            writes
-                .and_then(|w| lww(w))
-                .and_then(|n| src.effective(n))
-                .and_then(|(f, _)| field(&f.effect).cloned())
-                .unwrap_or_default()
+    /// All of it.
+    pub(crate) fn fold(&self) -> CommunityState {
+        let mut state = CommunityState {
+            owner: self.owner,
+            members: BTreeMap::new(),
+            channels: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            agent_caps: BTreeMap::new(),
+            pending: Vec::new(),
+            servers: Vec::new(),
+            dms: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            paused: BTreeSet::new(),
+            muted: BTreeSet::new(),
+            level: Standing::level(self),
         };
-        let name = pick(name_w.get(channel), |e| match e {
-            Effect::ChannelCreate { name, .. } => Some(name),
-            Effect::ChannelSet { name, .. } => name.as_ref(),
-            _ => None,
-        });
-        let topic = pick(topic_w.get(channel), |e| match e {
-            Effect::ChannelCreate { topic, .. } => Some(topic),
-            Effect::ChannelSet { topic, .. } => topic.as_ref(),
-            _ => None,
-        });
-        let members = readers_w
-            .get(channel)
-            .and_then(|w| lww(w))
-            .and_then(|n| src.effective(n))
-            .and_then(|(f, _)| match &f.effect {
-                Effect::ChannelMembers { members, .. } => members.clone(),
+        let regs = self.registers;
+        for target in regs.members.keys() {
+            let top = self.top(Of::Member, target);
+            if let Some(status) = self.status(&top) {
+                state.members.insert(*target, status);
+            }
+            if self.any_held(&top) {
+                state.pending.extend(self.held(*target, &top.nodes()));
+            }
+        }
+        // The owner role always exists (§5.4 rule 6).
+        let owner = MemberStatus::Member(Role::Owner);
+        state.members.insert(self.owner, owner);
+        state.pending.sort_by_key(|p| p.ban);
+
+        for (n, channel) in &regs.channels {
+            if !self.past.has(*n) || !self.src.counts().contains(*n) {
+                continue;
+            }
+            let name = match self.last_writer(regs.names.get(channel)) {
+                Some(Effect::ChannelCreate { name, .. }) => name.clone(),
+                Some(Effect::ChannelSet { name, .. }) => name.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            let topic = match self.last_writer(regs.topics.get(channel)) {
+                Some(Effect::ChannelCreate { topic, .. }) => topic.clone(),
+                Some(Effect::ChannelSet { topic, .. }) => topic.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            let members = match self.last_writer(regs.readers.get(channel)) {
+                Some(Effect::ChannelMembers { members, .. }) => members.clone(),
                 _ => None,
-            });
-        state.channels.insert(
-            *channel,
-            ChannelInfo {
+            };
+            let info = ChannelInfo {
                 name,
                 topic,
                 members,
-            },
-        );
-    }
-    if let Some(n) = lww(&servers_w)
-        && let Some((
-            Facts {
-                effect: Effect::ServerList { servers },
-                ..
-            },
-            _,
-        )) = src.effective(n)
-    {
-        state.servers = servers.clone();
-    }
+            };
+            state.channels.insert(*channel, info);
+        }
+        for &n in &regs.dms {
+            if self.past.has(n)
+                && let Some(Effect::DmOpen { dm, members }) = self.effect(n)
+            {
+                state.dms.insert(*dm, members.clone());
+            }
+        }
+        if let Some(Effect::ServerList { servers }) = self.last_writer(Some(&regs.servers)) {
+            state.servers = servers.clone();
+        }
 
-    for (agent, writes) in &cert_w {
-        if let Some(n) = lww(writes)
-            && let Some((
-                Facts {
-                    effect: Effect::AgentCert { owner, cert, .. },
-                    ..
-                },
-                _,
-            )) = src.effective(n)
-        {
-            state.agents.insert(
-                *agent,
-                AgentInfo {
+        for (agent, writes) in &regs.certs {
+            let top = self.latest(Some(writes)).into_iter();
+            if let Some(n) = top.max_by_key(|&n| self.graph.id(n))
+                && let Some(Effect::AgentCert { owner, cert, .. }) = self.effect(n)
+            {
+                let info = AgentInfo {
                     owner: *owner,
                     cert: (**cert).clone(),
-                    cert_entry: graph.id(n),
-                },
-            );
+                    cert_entry: self.graph.id(n),
+                };
+                state.agents.insert(*agent, info);
+            }
         }
-    }
-
-    for (agent, writes) in &cap_w {
-        let caps = latest(graph, writes)
-            .into_iter()
-            .filter_map(|n| match src.effective(n) {
-                Some((
-                    Facts {
-                        effect: Effect::AgentCap { caps, .. },
-                        ..
-                    },
-                    _,
-                )) => Some(caps.clone()),
-                _ => None,
-            })
-            .reduce(|a, b| a.intersect(&b));
-        if let Some(caps) = caps {
-            state.agent_caps.insert(*agent, caps);
+        for (agent, writes) in &regs.caps {
+            let caps = self
+                .latest(Some(writes))
+                .into_iter()
+                .filter_map(|n| match self.effect(n) {
+                    Some(Effect::AgentCap { caps, .. }) => Some(caps.clone()),
+                    _ => None,
+                })
+                .reduce(|a, b| a.intersect(&b));
+            if let Some(caps) = caps {
+                state.agent_caps.insert(*agent, caps);
+            }
         }
-    }
-
-    for (who, writes) in &profile_w {
-        if let Some(n) = lww(writes)
-            && let Some((
-                Facts {
-                    effect: Effect::Profile { name, avatar, .. },
-                    ..
-                },
-                _,
-            )) = src.effective(n)
-            && !name.is_empty()
-        {
-            state.profiles.insert(
-                *who,
-                Profile {
+        for (who, writes) in &regs.profiles {
+            let top = self.latest(Some(writes)).into_iter();
+            if let Some(n) = top.max_by_key(|&n| self.graph.id(n))
+                && let Some(Effect::Profile { name, avatar, .. }) = self.effect(n)
+                && !name.is_empty()
+            {
+                let profile = Profile {
                     name: name.clone(),
                     avatar: avatar.clone(),
-                    entry: graph.id(n),
-                },
-            );
+                    entry: self.graph.id(n),
+                };
+                state.profiles.insert(*who, profile);
+            }
         }
+        let on = |of: Of, all: &HashMap<IdentityId, NodeList>| {
+            let on = all.keys().filter(|agent| self.flag_on(of, agent));
+            on.copied().collect()
+        };
+        state.paused = on(Of::Paused, &regs.paused);
+        state.muted = on(Of::Muted, &regs.muted);
+        state
     }
-
-    // Pause and mute: among the causally latest writes, any "on" wins, so
-    // a concurrent resume never silently undoes a stop.
-    let flag_on = |writes: &[usize]| {
-        latest(graph, writes).into_iter().any(|n| {
-            matches!(
-                src.effective(n),
-                Some((
-                    Facts {
-                        effect: Effect::AgentFlag { on: true, .. },
-                        ..
-                    },
-                    _
-                ))
-            )
-        })
-    };
-    for (agent, writes) in &pause_w {
-        if flag_on(writes) {
-            state.paused.insert(*agent);
-        }
-    }
-    for (agent, writes) in &mute_w {
-        if flag_on(writes) {
-            state.muted.insert(*agent);
-        }
-    }
-
-    state
 }
 
-#[cfg(test)]
-mod tests {
-    use pooch_wire::Hash;
-    use proptest::prelude::*;
-
-    use super::*;
-
-    /// What [`latest`] was at first: slow, and plainly right.
-    fn compare_all(graph: &CausalGraph, writes: &[usize]) -> Vec<usize> {
-        let later = |w: usize| writes.iter().any(|&o| graph.before(w, o));
-        writes.iter().copied().filter(|&w| !later(w)).collect()
+impl<S: Effective, P: Nodes> Standing for Seen<'_, S, P> {
+    fn owner(&self) -> IdentityId {
+        self.owner
     }
 
-    proptest! {
-        #[test]
-        fn latest_is_the_same_as_comparing_every_pair(
-            nodes in proptest::collection::vec(
-                (proptest::collection::vec(any::<usize>(), 0..4), any::<bool>()),
-                1..60,
-            ),
-        ) {
-            let mut graph = CausalGraph::new();
-            let mut writes = Vec::new();
-            for (n, (on, writes_it)) in nodes.iter().enumerate() {
-                let mut on: Vec<usize> = on.iter().filter(|_| n > 0).map(|p| p % n).collect();
-                on.sort_unstable();
-                on.dedup();
-                let parents: Vec<EntryId> = on.into_iter().map(|p| graph.id(p)).collect();
-                let id = Hash([u8::try_from(n + 1).expect("few"); 32]);
-                graph.insert(id, &parents).expect("all there");
-                if *writes_it {
-                    writes.push(n);
-                }
-            }
-            prop_assert_eq!(latest(&graph, &writes), compare_all(&graph, &writes));
+    fn role(&self, id: &IdentityId) -> Option<Role> {
+        match self.member(id)? {
+            MemberStatus::Member(r) => Some(r),
+            MemberStatus::Banned => None,
         }
+    }
+
+    fn is_banned(&self, id: &IdentityId) -> bool {
+        self.member(id) == Some(MemberStatus::Banned)
+    }
+
+    fn has_pending(&self, id: &IdentityId) -> bool {
+        self.any_held(&self.top(Of::Member, id))
+    }
+
+    fn is_stopped(&self, id: &IdentityId) -> bool {
+        self.flag_on(Of::Paused, id) || self.flag_on(Of::Muted, id)
+    }
+
+    fn has_channel(&self, id: &ChannelId) -> bool {
+        self.graph.idx(id).is_some_and(|n| {
+            self.past.has(n) && matches!(self.effect(n), Some(Effect::ChannelCreate { .. }))
+        })
+    }
+
+    fn level(&self) -> u32 {
+        // Each that counts is higher than all it had seen.
+        let top = self.latest(Some(&self.registers.levels)).into_iter();
+        let levels = top.filter_map(|n| match self.effect(n) {
+            Some(Effect::Level { level }) => Some(*level),
+            _ => None,
+        });
+        levels.max().unwrap_or(0).max(pooch_wire::FIRST_LEVEL)
     }
 }

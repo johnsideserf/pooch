@@ -1085,8 +1085,7 @@ impl CommunityStore {
         {
             return pairs;
         }
-        let mut at_y = graph.past(y).clone();
-        at_y.insert(y);
+        let at_y = graph.closure(&[y]);
         let mut pairs = Vec::new();
         'all: for signer in pooch_auth::sequencers(view, &view.state_in(&at_y)) {
             for (chain, _) in book.chains.range(of_signer(&signer)) {
@@ -1103,7 +1102,7 @@ impl CommunityStore {
                 };
                 let signed_at = graph.closure_of_ids(a.heads_of(&community));
                 let ids = view.identities();
-                if ids.device_valid_in(&chain.0, &chain.1, &signed_at) {
+                if ids.device_valid_in(graph, &chain.0, &chain.1, &signed_at) {
                     pairs.push(Some((b.map(HeadsStatement::id), a.id())));
                 }
             }

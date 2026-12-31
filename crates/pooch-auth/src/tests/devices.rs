@@ -41,7 +41,7 @@ fn everything(view: &MembershipView) -> BitSet {
 
 fn is_device(view: &MembershipView, who: &Who, set: &BitSet) -> bool {
     view.identities()
-        .device_valid_in(&who.id, &who.key.public(), set)
+        .device_valid_in(view.graph(), &who.id, &who.key.public(), set)
 }
 
 /// What a device that ends up out had done: what the remover had seen
@@ -264,7 +264,8 @@ proptest! {
         let a = log.view();
         let b = MembershipView::build(shuffled(&log.entries, &prio)).expect("builds");
         let devices = |v: &MembershipView, heads: &[EntryId]| {
-            v.identities().devices_in(&alice, &v.graph().closure_of_ids(heads))
+            let set = v.graph().closure_of_ids(heads);
+            v.identities().devices_in(v.graph(), &alice, &set)
         };
         prop_assert_eq!(devices(&a, &a.heads()), devices(&b, &b.heads()));
         prop_assert_eq!(a.state(), b.state());
@@ -289,16 +290,19 @@ proptest! {
             // Judged by a view that holds nothing but the signer's past.
             let then = view.as_of(&e.entry().parents).expect("builds");
             let had = everything(&then);
-            let was = |d: &PublicKey| then.identities().device_valid_in(&alice, d, &had);
+            let valid = |v: &MembershipView, d: &PublicKey, set: &BitSet| {
+                v.identities().device_valid_in(v.graph(), &alice, d, set)
+            };
+            let was = |d: &PublicKey| valid(&then, d, &had);
             let allowed = was(&e.entry().device) && was(&gone);
             prop_assert_eq!(view.is_effective(&e.id()), allowed);
             if allowed {
-                prop_assert!(!view.identities().device_valid_in(&alice, &gone, &all));
+                prop_assert!(!valid(&view, &gone, &all));
                 let n = view.graph().idx(&e.id()).expect("in the graph");
                 for later in &log.entries {
                     let set = view.closure(&[later.id()]);
                     if set.contains(n) {
-                        prop_assert!(!view.identities().device_valid_in(&alice, &gone, &set));
+                        prop_assert!(!valid(&view, &gone, &set));
                     }
                 }
             }
