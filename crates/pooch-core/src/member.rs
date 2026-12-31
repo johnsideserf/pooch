@@ -700,6 +700,11 @@ impl MemberCore {
         Ok(m)
     }
 
+    /// The key of this device.
+    pub fn device(&self) -> PublicKey {
+        self.profile.device.public()
+    }
+
     /// The group engine.
     pub fn groups(&self) -> &Groups {
         &self.groups
@@ -716,7 +721,9 @@ impl MemberCore {
     /// Runs the group engine (after sync and on ticks).
     fn run_groups(&mut self) -> Result<(), CoreError> {
         let now = (self.clock)();
-        self.groups.step(&mut self.node, &mut self.profile, now)?;
+        let whole = self.caught_up();
+        self.groups
+            .step(&mut self.node, &mut self.profile, whole, now)?;
         self.keys_seen = self.node.store().len();
         Ok(())
     }
@@ -1026,16 +1033,7 @@ impl MemberCore {
     /// don't count. The outbox sends only in this state, so it never seals
     /// without a membership change the server already announced.
     pub fn caught_up(&self) -> bool {
-        if self.auth != AuthState::Ready || !self.node.heard_statement_from(&self.server.peer) {
-            return false;
-        }
-        let Some(latest) = self.node.statements().max_by_key(|s| s.seq) else {
-            return false;
-        };
-        latest
-            .logs
-            .iter()
-            .all(|l| l.heads.iter().all(|h| self.node.store().contains(h)))
+        self.auth == AuthState::Ready && self.node.caught_up_with(&self.server.peer)
     }
 
     /// True when the server's latest statement covers every head we hold:
