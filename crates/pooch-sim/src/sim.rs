@@ -549,7 +549,7 @@ impl SimBuilder {
             mls: self.mls,
             group_cfg: pooch_group::Config {
                 delay_ms: self.delay_ms,
-                history: None,
+                ..pooch_group::Config::default()
             },
             history_policy: self.history,
             backups: self
