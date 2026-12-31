@@ -274,6 +274,17 @@ struct Line {
 
 impl Line {
     fn new(on: &mut SyncNode, n: u8, who: IdentityId, key: &SigningKey, tick: u64) -> Line {
+        Line::from(on, n, Role::Member, who, key, tick)
+    }
+
+    fn from(
+        on: &mut SyncNode,
+        n: u8,
+        role: Role,
+        who: IdentityId,
+        key: &SigningKey,
+        tick: u64,
+    ) -> Line {
         let peer = PeerId([n; 32]);
         let community = on.store().community();
         on.handle_event(TransportEvent::PeerUp {
@@ -286,7 +297,7 @@ impl Line {
             on,
             &Message::Hello {
                 community,
-                role: Role::Member,
+                role,
                 direct: false,
             },
         );
@@ -387,6 +398,43 @@ fn what_names_a_message_as_its_log_doesnt_wait() {
     let why = on.take_in(late.bytes());
     let not_a_log = InsertError::NotALog(first.id());
     assert_eq!(why, Err(LocalError::Insert(not_a_log)));
+}
+
+/// A later version may have a new kind of entry that makes a log. An app that
+/// doesn't know it can't show what is in there, but it mustn't take its
+/// server for a liar and cut itself off. Nor does it ask again and again.
+#[test]
+fn a_log_made_by_an_unknown_kind_doesnt_cost_the_connection() {
+    let mut b = Bringer::new();
+    let mut from = b.server(false, 0);
+    let c = b.genesis.id();
+    let mut new = b.message(&from, c).entry().clone();
+    new.kind = pooch_wire::Kind(1001);
+    new.auth_heads = Vec::new();
+    let new = new.sign(&b.key);
+    from.take_in(new.bytes()).unwrap();
+    // The message comes before what makes its log, and after it.
+    for early in [true, false] {
+        let server = PeerId([50; 32]);
+        let cfg = NodeConfig::member(server, SigningKey::from_seed([2; 32]).public());
+        let mut on = SyncNode::new(cfg, b.genesis.bytes()).unwrap();
+        let mut inside = b.message(&from, new.id()).entry().clone();
+        inside.parents = Vec::new();
+        inside.auth_heads = vec![c];
+        let inside = inside.sign(&b.key);
+        let (key, who) = (b.key.duplicate(), b.who);
+        let mut line = Line::from(&mut on, 50, Role::Server, who, &key, 0);
+        if early {
+            line.hand(&mut on, new.id(), std::slice::from_ref(&inside));
+            assert_eq!(on.parked_count(), 1);
+        }
+        line.hand(&mut on, c, std::slice::from_ref(&new));
+        line.hand(&mut on, new.id(), std::slice::from_ref(&inside));
+        assert!(on.store().contains(&new.id()));
+        assert!(!on.store().contains(&inside.id()));
+        assert!(on.rejected().is_empty(), "{:?}", on.rejected());
+        assert_eq!((on.parked_count(), on.missing_count()), (0, 0));
+    }
 }
 
 /// What can't be stored yet because its log isn't here costs nothing

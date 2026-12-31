@@ -2488,6 +2488,11 @@ impl SyncNode {
                 }
                 Inserted::Parked
             }
+            Err(InsertError::UnknownLog(_)) => {
+                // Until this app is a newer one: that starts afresh.
+                self.turn_away(id);
+                Inserted::Known
+            }
             Err(err) => Inserted::Invalid(err),
         }
     }
