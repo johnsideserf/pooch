@@ -146,8 +146,9 @@ pub struct MembershipView {
     parsed: Vec<Parsed>,
     /// Every entry, as a set.
     all: BitSet,
-    identities: Identities,
-    resolution: Resolution,
+    // (On the heap: a view is moved about by value.)
+    identities: Box<Identities>,
+    resolution: Box<Resolution>,
     level: u32,
     memo: Memo,
 }
@@ -194,8 +195,8 @@ impl MembershipView {
             entries: Vec::with_capacity(entries.len()),
             parsed: Vec::with_capacity(entries.len()),
             all: BitSet::default(),
-            identities: Identities::default(),
-            resolution: Resolution::default(),
+            identities: Box::default(),
+            resolution: Box::default(),
             level: pooch_wire::FIRST_LEVEL,
             memo: Memo::default(),
         };
@@ -234,14 +235,14 @@ impl MembershipView {
             entries: self.entries.clone(),
             parsed: self.parsed.clone(),
             all: self.all.clone(),
-            identities: Identities::default(),
-            resolution: Resolution::default(),
+            identities: Box::default(),
+            resolution: Box::default(),
             level: self.level,
             memo: Memo::default(),
         };
         v.read([e.clone()])?;
         v.all = v.graph.closure_of_ids(&[e.id()]);
-        v.identities = self.identities.within(&v.graph, &v.entries, &v.all);
+        *v.identities = self.identities.within(&v.graph, &v.entries, &v.all);
         let input = Input {
             graph: &v.graph,
             entries: &v.entries,
@@ -249,7 +250,7 @@ impl MembershipView {
             identities: &v.identities,
             owner: v.community,
         };
-        v.resolution = self.resolution.within(&input, &v.all);
+        *v.resolution = self.resolution.within(&input, &v.all);
         Ok(v.judged())
     }
 

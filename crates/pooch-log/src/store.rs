@@ -152,7 +152,7 @@ impl std::fmt::Debug for OldAnswers {
 
 /// A membership view that is out of date, to go on from.
 #[derive(Default)]
-struct Earlier(Mutex<Option<MembershipView>>);
+struct Earlier(Mutex<Option<Box<MembershipView>>>);
 
 impl Clone for Earlier {
     fn clone(&self) -> Self {
@@ -475,7 +475,7 @@ impl CommunityStore {
             LogRef::Membership => {
                 self.membership.push(e.clone());
                 if let Some(view) = self.view.take() {
-                    self.earlier = Earlier(Mutex::new(Some(view)));
+                    self.earlier = Earlier(Mutex::new(Some(Box::new(view))));
                 }
                 if kind == Kind::CHANNEL_CREATE || kind == Kind::DM_OPEN {
                     self.channels.insert(id);
