@@ -762,6 +762,9 @@ impl Engine {
         }
         if l.applied == chain && l.group.is_active() {
             Pos::At
+        } else if l.applied.is_empty() {
+            // Made here, but somebody else's first Commit counts.
+            Pos::Absent
         } else if !l.group.is_active() && chain.starts_with(&l.applied) {
             // Put out, and what is here is only the way back.
             Pos::Absent
@@ -847,14 +850,16 @@ impl Engine {
                     }
                 }
                 // A group's first Commit can only be checked by its
-                // creator (who holds it as pending); a competing creator
-                // whose Commit lost drops its group.
+                // creator (who holds it as pending). A competing creator
+                // whose Commit lost goes into the other group if it can.
                 if e == 0
                     && let Some(l) = self.groups.get(&g)
                     && l.applied.is_empty()
                     && !l.pending_is(log.commits.get(&c).map(|r| &r.commit))
                 {
-                    self.drop_group(&g, now);
+                    self.try_join(view, log, kind, &g, &chain, c, now);
+                    picked = Some(c);
+                    break;
                 }
                 match self.position(&g, &chain) {
                     Pos::At => match self.apply(view, log, &g, c, now) {
@@ -947,14 +952,6 @@ impl Engine {
         self.orphan(g, &orphan, now);
         self.dirty = true;
         true
-    }
-
-    fn drop_group(&mut self, g: &GroupRef, now: u64) {
-        if let Some(l) = self.groups.remove(g) {
-            let orphan = l.applied.clone();
-            self.orphan(g, &orphan, now);
-            self.dirty = true;
-        }
     }
 
     fn orphan(&mut self, g: &GroupRef, branches: &[EntryId], now: u64) {
@@ -1217,8 +1214,22 @@ impl Engine {
         let mut applied = chain.to_vec();
         applied.push(c);
         let joined_at = applied.len();
-        // Let in again: the way back is still the one from before.
-        let before = self.groups.remove(g);
+        // Let in again: the way back is still the one from before. The same
+        // for a group made here: its first Commit lost to this one, but may
+        // win after all, and nobody else can let its maker in there.
+        let snapshots = match self.groups.remove(g) {
+            None => BTreeMap::new(),
+            Some(l) if l.applied.is_empty() => {
+                let made = Snap {
+                    map: l.storage.snapshot(),
+                    taken_at: now,
+                    pending: l.pending,
+                    saved: false,
+                };
+                BTreeMap::from([(0, made)])
+            }
+            Some(l) => l.snapshots,
+        };
         self.groups.insert(
             *g,
             Local {
@@ -1227,7 +1238,7 @@ impl Engine {
                 group,
                 applied,
                 joined_at,
-                snapshots: before.map(|l| l.snapshots).unwrap_or_default(),
+                snapshots,
                 pending: None,
             },
         );
@@ -1480,7 +1491,7 @@ impl Engine {
                 }
                 let staged = l.group.pending_commit();
                 let right = staged.is_some_and(|s| fits(&self.community, &l.group, s, spec));
-                if creating || right {
+                if right {
                     return Some(p.bodies(g));
                 }
             }
@@ -1558,7 +1569,7 @@ impl Engine {
                     storage,
                     group,
                     applied: Vec::new(),
-                    joined_at: 1,
+                    joined_at: 0,
                     snapshots: BTreeMap::new(),
                     pending: None,
                 },
@@ -2291,10 +2302,11 @@ impl Engine {
         self.member_of(&g).map(|l| l.group.epoch().as_u64())
     }
 
-    /// The group's state here, if this device is in it (and not just kept
-    /// from before it was put out).
+    /// The group's state here, if this device is in it (and it isn't just
+    /// kept from before it was put out, or made here and not in use).
     fn member_of(&self, g: &GroupRef) -> Option<&Local> {
-        self.groups.get(g).filter(|l| l.group.is_active())
+        let l = self.groups.get(g)?;
+        (l.group.is_active() && !l.applied.is_empty()).then_some(l)
     }
 
     /// The group's chain as last followed.

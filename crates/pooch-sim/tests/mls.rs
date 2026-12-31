@@ -15,7 +15,7 @@ use pooch_log::EntryStatus;
 use pooch_sim::{SeedGuard, Sim, SimBuilder, SimError, seeds};
 use pooch_transport_mem::{Faults, SimRng};
 use pooch_wire::body::{
-    AgentCap, AgentCaps, Ban, Body, ChannelScope, Message, MlsCommit, MlsOrder, Role,
+    AgentCap, AgentCaps, Ban, Body, ChannelCreate, ChannelScope, Message, MlsCommit, MlsOrder, Role,
 };
 use pooch_wire::{EntryId, LogId, SignedEntry};
 
@@ -1217,6 +1217,95 @@ fn a_commit_is_given_up_after_ten_seconds_and_not_before() {
         e.step(&store, key, now);
         let epoch = if gone { before } else { before + 1 };
         assert_eq!(e.epoch(g), Some(epoch), "second {at}");
+    }
+}
+
+/// Alice's app opens a group message and makes the first Commit for it
+/// without a connection. Then her log is lost, but not her keys, and Dora
+/// is banned. The old Commit lets Dora in, so nobody takes it any more: the
+/// app has to make another, or Alice is alone in the group for good.
+#[test]
+fn a_first_commit_that_no_longer_fits_is_made_anew() {
+    let mut sim = SimBuilder::new(45)
+        .mls()
+        .member("alice", Role::Member)
+        .member("carl", Role::Member)
+        .member("dora", Role::Member)
+        .build();
+    settle(&mut sim);
+    let apart: [&[&str]; 3] = [&["alice"], &["carl"], &["server", "owner", "dora"]];
+    sim.partition(&apart).unwrap();
+    let dm = sim.open_dm("alice", &["carl", "dora"]).unwrap();
+    let kind = GroupKind::Dm(dm);
+    let opened = sim.store("alice").unwrap().get(&dm).unwrap().clone();
+    let commits = |sim: &Sim| {
+        let log = KeyLog::read(sim.store("alice").unwrap());
+        let g = kind.group_ref(&sim.community());
+        log.commits.values().filter(|c| c.group == g).count()
+    };
+    while commits(&sim) == 0 {
+        sim.step();
+    }
+    sim.crash("alice", false).unwrap();
+    sim.inject("server", &opened).unwrap();
+    sim.ban("owner", "dora").unwrap();
+    sim.run(20);
+    sim.restart("alice").unwrap();
+    sim.partition(&[&["carl"], &["alice", "server", "owner", "dora"]])
+        .unwrap();
+    sim.run(100);
+    sim.heal();
+    settle(&mut sim);
+    post_in(&mut sim, "alice", dm, "hello carl");
+    settle(&mut sim);
+    assert_eq!(sim.texts("carl", &dm).unwrap(), ["hello carl"]);
+}
+
+/// The apps of the owner and of Bob set up the same new channel, each
+/// without the other. When those two meet, the owner's Commit counts, and
+/// Bob's app goes into the owner's group. But the server heard of Bob's
+/// first, from Alice, and orders that. So Bob's app has to go back to the
+/// group that it made itself: nobody else can let it in there.
+#[test]
+fn whoever_made_a_group_finds_back_to_it() {
+    let mut sim = SimBuilder::new(46)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .build();
+    settle(&mut sim);
+    sim.crash("server", true).unwrap();
+    sim.partition(&[&["owner"], &["bob", "alice"], &["server"]])
+        .unwrap();
+    let create = Body::ChannelCreate(ChannelCreate {
+        name: "new".into(),
+        topic: String::new(),
+    });
+    let new = sim.act("owner", create).unwrap();
+    let e = sim.store("owner").unwrap().get(&new).unwrap().clone();
+    sim.inject("bob", &e).unwrap();
+    sim.run(60);
+    let g = GroupKind::Channel(new);
+    let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);
+    let bobs = chain(&sim, "bob");
+    assert_eq!((bobs.len(), chain(&sim, "owner").len()), (1, 1));
+    assert_eq!(chain(&sim, "alice"), bobs);
+    sim.partition(&[&["owner", "bob"], &["alice", "server"]])
+        .unwrap();
+    sim.run(60);
+    assert_eq!(chain(&sim, "bob"), chain(&sim, "owner"));
+    assert_ne!(chain(&sim, "bob"), bobs);
+    sim.restart("server").unwrap();
+    sim.run(60);
+    assert_eq!(chain(&sim, "server")[0], bobs[0]);
+    sim.heal();
+    settle(&mut sim);
+    for who in ["owner", "bob", "alice"] {
+        post_in(&mut sim, who, new, &format!("{who} is here"));
+    }
+    settle(&mut sim);
+    for who in ["server", "owner", "bob", "alice"] {
+        assert_eq!(sim.texts(who, &new).unwrap().len(), 3, "{who}");
     }
 }
 
