@@ -295,6 +295,22 @@ impl KvStore {
         Ok(())
     }
 
+    /// Like [`KvStore::commit`], but writes the file anew with only what is
+    /// live afterwards: for when a secret was deleted, because `commit`
+    /// leaves the old value in the file. There is no moment in which the
+    /// deletion is on disk and the old value still in the file.
+    pub fn commit_and_compact(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
+        let mut map = self.map.clone();
+        apply(&mut map, ops);
+        let before = std::mem::replace(&mut self.map, map);
+        if let Err(e) = self.compact() {
+            self.map = before;
+            return Err(e);
+        }
+        self.live = self.map.iter().map(|(k, v)| size(k, v)).sum();
+        Ok(())
+    }
+
     /// Rewrites the file with only the live data (atomically).
     pub fn compact(&mut self) -> Result<(), StoreError> {
         let mut out = MAGIC.to_vec();
@@ -480,6 +496,32 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1, "no temporary files left: {names:?}");
+    }
+
+    #[test]
+    fn a_deleted_secret_is_gone_from_the_file() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        let there = |what: &str| {
+            let data = std::fs::read(&p).unwrap();
+            data.windows(what.len()).any(|w| w == what.as_bytes())
+        };
+        kv.commit(vec![put("old", "first secret"), put("b", "1")])
+            .unwrap();
+        kv.commit(vec![put("old", "second secret")]).unwrap();
+        assert!(there("first secret") && there("second secret"));
+        kv.commit_and_compact(vec![KvOp::Delete(b"old".to_vec()), put("b", "2")])
+            .unwrap();
+        assert!(!there("first secret") && !there("second secret"));
+        // And it goes on from there.
+        kv.commit(vec![put("c", "3")]).unwrap();
+        let live = kv.map().clone();
+        assert_eq!(live.len(), 2);
+        drop(kv);
+        let (kv, r) = KvStore::open(&p).unwrap();
+        assert!(r.is_none());
+        assert_eq!(kv.map(), &live);
+        assert_eq!(kv.get(b"b"), Some(&b"2"[..]));
     }
 
     #[cfg(unix)]

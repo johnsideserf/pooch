@@ -622,6 +622,7 @@ impl SimBuilder {
                 engine: None,
                 saved_engine: None,
                 outbox: VecDeque::new(),
+                ahead: 0,
             });
         }
         sim
@@ -659,6 +660,8 @@ pub struct SimNode {
     saved_engine: Option<Vec<u8>>,
     /// MLS mode: messages waiting until they can be sealed.
     outbox: VecDeque<(LogId, Body)>,
+    /// How far its clock is ahead of everybody else's (ms).
+    ahead: i64,
 }
 
 impl SimNode {
@@ -851,6 +854,7 @@ impl Sim {
             engine,
             saved_engine: None,
             outbox: VecDeque::new(),
+            ahead: 0,
         });
     }
 
@@ -974,6 +978,15 @@ impl Sim {
         self.clock_skip += ms;
     }
 
+    /// Makes `name`'s clock wrong: ahead of everybody else's by `ms`, or
+    /// behind if that is negative. 0 puts it right.
+    pub fn set_clock_ahead(&mut self, name: &str, ms: i64) -> Result<(), SimError> {
+        let i = self.idx(name)?;
+        self.trace.push(format!("{} clock {name} {ms}", self.tick));
+        self.nodes[i].ahead = ms;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Acting
     // ------------------------------------------------------------------
@@ -1031,6 +1044,7 @@ impl Sim {
         if !node.up {
             return Err(SimError::Down(name.into()));
         }
+        let ts = ts.saturating_add_signed(node.ahead);
         let author = node
             .author
             .as_mut()
@@ -1080,6 +1094,7 @@ impl Sim {
         if !node.up {
             return Err(SimError::Down(name.into()));
         }
+        let ts = ts.saturating_add_signed(node.ahead);
         let (Some(author), Some(engine), Some(view)) = (
             node.author.as_mut(),
             node.engine.as_ref(),
@@ -1087,7 +1102,13 @@ impl Sim {
         ) else {
             return Err(SimError::NoAuthor(name.into()));
         };
-        let refused = |b: Blocked| matches!(b, Blocked::NotAllowed | Blocked::UnknownLog);
+        let refused = |b: Blocked| {
+            // (An agent's tools refuse at the limit as well.)
+            matches!(
+                b,
+                Blocked::NotAllowed | Blocked::UnknownLog | Blocked::AgentsInARow
+            )
+        };
         if let Err(b) = engine.sendable(view.store(), &log)
             && refused(b)
         {
@@ -1524,6 +1545,24 @@ impl Sim {
         Ok(())
     }
 
+    /// The server that [`Sim::fork_server`] split is one again, with the
+    /// first group's view: honest, but it has contradicted itself.
+    pub fn unfork_server(&mut self) -> Result<(), SimError> {
+        let s = self.idx("server")?;
+        self.trace.push(format!("{} unfork_server", self.tick));
+        let node = &mut self.nodes[s];
+        node.views.truncate(1);
+        node.view_of.clear();
+        node.censor.clear();
+        node.connected.clear();
+        node.last_dial.clear();
+        // Everybody connects anew.
+        let peer = node.peer;
+        self.net.crash(peer);
+        self.net.restart(peer);
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Running
     // ------------------------------------------------------------------
@@ -1632,7 +1671,8 @@ impl Sim {
                     }
                 }
             }
-            run_engine(node, T0 + now * 1000 + self.clock_skip);
+            let ts = T0 + now * 1000 + self.clock_skip;
+            run_engine(node, ts.saturating_add_signed(node.ahead));
         }
     }
 
@@ -1945,8 +1985,10 @@ fn run_engine(node: &mut SimNode, ts: u64) {
                 node.outbox.pop_front();
             }
             // No longer a reader (removed meanwhile): drop it, like a
-            // client that tells its user the message can't be sent.
-            Err(Blocked::NotAllowed | Blocked::UnknownLog) => {
+            // client that tells its user the message can't be sent. The same
+            // for an agent at the loop limit: it would wait for a person who
+            // may never write, and nothing would come to rest.
+            Err(Blocked::NotAllowed | Blocked::UnknownLog | Blocked::AgentsInARow) => {
                 node.outbox.pop_front();
             }
             Err(_) => break,

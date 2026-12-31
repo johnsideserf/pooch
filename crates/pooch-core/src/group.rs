@@ -64,6 +64,18 @@ fn group_err(e: pooch_group::GroupError) -> CoreError {
 
 /// Opens the profile's state store.
 fn open_store(profile: &Profile) -> Result<KvStore, CoreError> {
+    // Written anew, the file is a second one for a moment. If Pooch was
+    // stopped in just that moment, that one is still there, with keys that
+    // are deleted since. (Nobody else is writing one: the profile is
+    // locked.)
+    let half = format!(".{STATE_FILE}.tmp-");
+    for f in std::fs::read_dir(profile.dir()).into_iter().flatten() {
+        if let Ok(f) = f
+            && f.file_name().to_string_lossy().starts_with(&half)
+        {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
     let (kv, _repair) = KvStore::open(&profile.dir().join(STATE_FILE))?;
     Ok(kv)
 }
@@ -75,6 +87,7 @@ pub fn write_enrolled_state(profile: &Profile, encoded: &[u8]) -> Result<(), Cor
     let mut g = Groups {
         engine,
         kv: open_store(profile)?,
+        compact: false,
         kill: None,
     };
     g.save()
@@ -85,6 +98,8 @@ pub fn write_enrolled_state(profile: &Profile, encoded: &[u8]) -> Result<(), Cor
 pub struct Groups {
     engine: Engine,
     kv: KvStore,
+    /// A private key was deleted, and the file may still hold it.
+    compact: bool,
     kill: Option<Kill>,
 }
 
@@ -104,6 +119,7 @@ impl Groups {
         Ok(Groups {
             engine,
             kv,
+            compact: false,
             kill: None,
         })
     }
@@ -138,16 +154,24 @@ impl Groups {
         Ok(())
     }
 
-    /// Commits what changed in the engine, as one transaction.
+    /// Commits what changed in the engine, as one transaction. If that
+    /// deletes a private key, nothing of it stays in the file.
     fn save(&mut self) -> Result<(), CoreError> {
         let ops = self.engine.take_changes();
+        self.compact |= self.engine.take_forgot_key();
         if ops.is_empty() {
             return Ok(());
         }
-        if let Err(e) = self.kv.commit(ops) {
+        let saved = if self.compact {
+            self.kv.commit_and_compact(ops)
+        } else {
+            self.kv.commit(ops)
+        };
+        if let Err(e) = saved {
             self.engine.save_failed();
             return Err(e.into());
         }
+        self.compact = false;
         Ok(())
     }
 
@@ -340,6 +364,9 @@ pub fn not_ready(b: Blocked) -> CoreError {
         }
         Blocked::NeedsUpdate => {
             "This community needs a newer version of Pooch. Update it, and what you wrote goes out."
+        }
+        Blocked::AgentsInARow => {
+            "Agents have written several times in a row here. The next one can go out once a person has written."
         }
     };
     if matches!(b, Blocked::UnknownLog | Blocked::NotAllowed) {

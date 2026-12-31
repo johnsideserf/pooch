@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pooch_core::memnet::MemCommunity;
 use pooch_wire::LogId;
@@ -103,18 +104,138 @@ fn a_torn_write_is_cut_off_and_the_group_still_works() {
     say_and_check(&mut c, "bob", general, "after a torn write");
 }
 
-/// Every file under `dir` with what is in it.
+/// Every file under `dir` with what is in it. But for the lock files, which
+/// are empty: on Windows nobody can read one while Pooch holds it.
 fn all_files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     for f in std::fs::read_dir(dir).unwrap() {
         let p = f.unwrap().path();
         if p.is_dir() {
             out.extend(all_files(&p));
+        } else if p.ends_with("lock") {
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), 0);
         } else {
             out.insert(p.clone(), std::fs::read(&p).unwrap());
         }
     }
     out
+}
+
+/// How far Bob's clock is ahead (ms).
+static AHEAD: AtomicU64 = AtomicU64::new(0);
+
+fn bobs_clock() -> u64 {
+    pooch_core::entries::now_ms() + AHEAD.load(Ordering::Relaxed)
+}
+
+/// Whether `data` has the key `private`, as it is or the way openmls's
+/// values are stored (JSON: a list of numbers).
+fn has_key(data: &[u8], private: &[u8]) -> bool {
+    let list: Vec<String> = private.iter().map(u8::to_string).collect();
+    let list = list.join(",").into_bytes();
+    let has = |x: &[u8]| data.windows(x.len()).any(|w| w == x);
+    has(private) || has(&list)
+}
+
+/// The private key of a key package that was replaced long ago is nowhere in
+/// the person's folder any more, not even in what a file no longer uses.
+#[test]
+fn an_old_private_key_is_gone_from_the_disk() {
+    let (d, mut c, general) = community(105);
+    let dir = c.node("bob").unwrap().dir.clone();
+    let private = {
+        let records = c.node("bob").unwrap().core.groups().engine().records();
+        let mut r = pooch_wire::codec::Dec::new(&records[&b"p"[..]]);
+        assert!(r.array_any().unwrap() > 0);
+        r.array_of(4).unwrap();
+        r.bytes().unwrap();
+        r.bytes().unwrap().to_vec()
+    };
+    let holding = |private: &[u8]| {
+        let mut files = all_files(d.path());
+        files.retain(|_, data| has_key(data, private));
+        files.into_keys().collect::<Vec<_>>()
+    };
+    assert_eq!(holding(&private), [dir.join("mls.kv")]);
+    c.node("bob").unwrap().core.set_clock(bobs_clock);
+    let mut gone_after = 0;
+    for round in 1..=20 {
+        AHEAD.fetch_add(10 * 24 * 3_600_000, Ordering::Relaxed);
+        for _ in 0..40 {
+            c.step().unwrap();
+        }
+        c.settle(2000).unwrap();
+        let records = c.node("bob").unwrap().core.groups().engine().records();
+        if gone_after == 0 && !has_key(&records[&b"p"[..]], &private) {
+            // At once, not when the file happens to be written anew.
+            gone_after = round;
+            assert!(holding(&private).is_empty(), "{:?}", holding(&private));
+        }
+    }
+    assert_eq!(gone_after, 12);
+    let kept = |c: &mut MemCommunity| {
+        let groups = c.node("bob").unwrap().core.groups();
+        groups.engine().key_packages_kept()
+    };
+    assert!(holding(&private).is_empty(), "{:?}", holding(&private));
+    let before = kept(&mut c);
+    assert!((4..=5).contains(&before), "{before}");
+    // And what is left is whole.
+    c.restart("bob").unwrap();
+    c.node("bob").unwrap().core.set_clock(bobs_clock);
+    assert_eq!(kept(&mut c), before);
+    say_and_check(&mut c, "bob", general, "still here");
+}
+
+/// How far the owner's clock is ahead (ms), in the next test.
+static OWNERS: AtomicU64 = AtomicU64::new(0);
+
+fn owners_clock() -> u64 {
+    pooch_core::entries::now_ms() + OWNERS.load(Ordering::Relaxed)
+}
+
+/// What was kept for rolling back is gone from the file after 72 hours, not
+/// just marked as deleted in it.
+#[test]
+fn an_old_copy_for_rolling_back_is_gone_from_the_disk() {
+    let (d, mut c, _general) = community(107);
+    let owner = &mut c.node("owner").unwrap().core;
+    owner.set_clock(owners_clock);
+    let records = owner.groups().engine().records();
+    let copies: Vec<Vec<u8>> = records
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(b"g/") && k[34..].starts_with(b"/n/"))
+        .map(|(_, v)| v)
+        .collect();
+    let on_disk = || {
+        let files = all_files(d.path());
+        let has = |x: &[u8]| {
+            let mut all = files.values();
+            all.any(|f| f.windows(x.len()).any(|w| w == x))
+        };
+        copies.iter().filter(|x| has(x)).count()
+    };
+    assert!(!copies.is_empty());
+    assert_eq!(on_disk(), copies.len());
+    OWNERS.store(4 * 24 * 3_600_000, Ordering::Relaxed);
+    for _ in 0..40 {
+        c.step().unwrap();
+    }
+    c.settle(2000).unwrap();
+    assert_eq!(on_disk(), 0);
+}
+
+/// A crash while the file was written anew left the half of it, with keys
+/// that are deleted later. It goes when the app starts the next time.
+#[test]
+fn half_a_state_file_is_gone_after_a_start() {
+    let (_d, mut c, general) = community(106);
+    let dir = c.node("bob").unwrap().dir.clone();
+    let half = dir.join(".mls.kv.tmp-0123456789ab");
+    std::fs::write(&half, b"keys").unwrap();
+    c.restart("bob").unwrap();
+    assert!(!half.exists());
+    say_and_check(&mut c, "bob", general, "after that");
 }
 
 /// A member's and a host's folder from another version: refused in plain
