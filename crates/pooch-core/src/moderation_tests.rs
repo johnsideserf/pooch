@@ -29,6 +29,8 @@ use crate::profile::Settings;
 use crate::recovery::Undo;
 use crate::send::{Draft, Target};
 
+mod voids;
+
 const MAX: u32 = 4000;
 
 struct Town {

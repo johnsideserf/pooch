@@ -45,7 +45,7 @@ use openmls::prelude::{
     LeafNodeIndex, MlsGroup, ProcessedMessageContent, Proposal, Sender, StagedCommit,
 };
 use openmls_libcrux_crypto::CryptoProvider;
-use pooch_auth::{CommunityState, MembershipView, Readers};
+use pooch_auth::{CommunityState, MembershipView, Readers, Then};
 use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey};
 use pooch_log::{AGENT_LOOP_LIMIT, CommunityStore, LogStatus, Opened};
 use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
@@ -1699,7 +1699,10 @@ impl Engine {
     /// though they were a member. (A channel restricted, then opened
     /// again: they come back like someone joining it now, keeping only
     /// what they already had.) The same goes for what was written while
-    /// they were removed from the community, if they came back (spike 10).
+    /// they were removed from the community, if they came back (spike 10),
+    /// however they came back: a ban that counts for nothing any more did
+    /// keep them out while it counted. So this goes by what was known when
+    /// an entry was written as well as by what is known now.
     /// A key opens its whole period, so one such entry withholds the key,
     /// the current-period key included.
     fn shut_out_keys(
@@ -1713,9 +1716,20 @@ impl Engine {
         let GroupKind::Channel(channel) = kind else {
             return Vec::new();
         };
+        let shut_out = |then: &CommunityState, was_in: &dyn Fn() -> bool| {
+            if !then.is_member(identity) {
+                // Not in yet (a newcomer), or put out?
+                return was_in();
+            }
+            matches!(
+                then.readers(&channel),
+                Some(Readers::Restricted(list)) if !list.contains(identity)
+            )
+        };
         let mut at: BTreeMap<Vec<EntryId>, bool> = BTreeMap::new();
         let mut keys: Vec<[u8; 32]> = Vec::new();
         let adds = adds_of(view, identity);
+        let mut known = Then::new(view);
         for l in store.content_logs() {
             let log = l.id(store.community());
             if group_of(store, state, &log) != Some(kind) {
@@ -1725,16 +1739,14 @@ impl Engine {
                 let Some(e) = store.get(&id) else { continue };
                 let heads = &e.entry().auth_heads;
                 let out = *at.entry(heads.clone()).or_insert_with(|| {
-                    let then = view.state_at(heads);
-                    if !then.is_member(identity) {
-                        // Not in yet (a newcomer), or put out?
+                    let was_in = || {
                         let past = view.closure(heads);
-                        return adds.iter().any(|a| past.contains(*a));
-                    }
-                    matches!(
-                        then.readers(&channel),
-                        Some(Readers::Restricted(list)) if !list.contains(identity)
-                    )
+                        adds.iter().any(|a| past.contains(*a))
+                    };
+                    shut_out(&view.state_at(heads), &was_in)
+                        || known.otherwise(heads).is_some_and(|then| {
+                            shut_out(&then.state(), &|| !adds_of(then, identity).is_empty())
+                        })
                 });
                 if out
                     && let Some(k) = self.key_for(store, e)

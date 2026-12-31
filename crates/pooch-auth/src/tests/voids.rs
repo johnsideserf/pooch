@@ -475,6 +475,33 @@ fn whoever_hasnt_seen_the_void_is_judged_without_it() {
     assert!(view.counted_when_signed(&seen));
 }
 
+/// What people knew at each point, asked for one after the other as they
+/// come, is what somebody has who holds just that. And where nothing else
+/// than today's answer is given, there is none.
+#[test]
+fn what_was_known_then_is_what_somebody_had() {
+    let mut said = [0, 0];
+    for seed in first_case()..first_case() + cases() / 10 {
+        let log = history_with_voids(seed);
+        let view = log.view();
+        let mut then = Then::new(&view);
+        for e in &log.entries {
+            let heads = [e.id()];
+            let real = view.as_of(&heads).expect("all there");
+            let other = then.otherwise(&heads);
+            said[usize::from(other.is_some())] += 1;
+            let state = other.map_or_else(|| view.state_at(&heads), MembershipView::state);
+            assert_eq!(state, real.state(), "history {seed}");
+            if let Some(other) = other {
+                for e in real.entries() {
+                    assert_eq!(other.verdict(&e.id()), real.verdict(&e.id()));
+                }
+            }
+        }
+    }
+    assert!(said.iter().all(|n| *n > 100), "{said:?}");
+}
+
 /// Random histories with voids, by the owner and by others: the same answer
 /// as the slow way, in any order and however they come in, and to a server
 /// about what somebody knew.

@@ -43,6 +43,7 @@ mod resolver;
 mod rules;
 mod sequencers;
 mod state;
+mod then;
 mod view;
 
 pub use agent::{MessageRef, TrustInput, TrustTag, trust_tag};
@@ -59,6 +60,7 @@ pub use sequencers::{seniority, sequencers};
 pub use state::{
     AgentInfo, ChannelInfo, CommunityState, MemberStatus, PendingBan, Profile, Readers,
 };
+pub use then::Then;
 pub use view::{DeviceFate, MembershipView, Verdict, ViewError};
 
 #[cfg(test)]
