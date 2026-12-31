@@ -949,6 +949,23 @@ impl CommunityStore {
         }
     }
 
+    /// How many entries by agents a new entry in `log` would follow in a
+    /// row, counted as the loop limit counts them: along the parents, the
+    /// longest row there is, so that a person who wrote at the same time
+    /// doesn't end it. An agent whose app sees [`crate::AGENT_LOOP_LIMIT`]
+    /// here has to wait for a person: what it signed would count for
+    /// nobody.
+    pub fn agents_in_a_row(&self, log: &LogId) -> usize {
+        let Some(content) = self.content.get(log) else {
+            return 0;
+        };
+        let heads = content.graph.heads();
+        let runs = heads.iter().filter_map(|h| content.graph.idx(h));
+        runs.map(|n| self.agent_run(content, n, crate::AGENT_LOOP_LIMIT))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// How many agent entries in a row end at `node` in its log, following
     /// parents (the longest such run through any parent), counting at most
     /// `budget`. A person's entry ends a run.

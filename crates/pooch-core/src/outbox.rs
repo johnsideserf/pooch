@@ -106,6 +106,8 @@ pub enum Waiting {
     Uploading,
     /// We were removed or banned (spike 10). It goes out if we come back.
     Out,
+    /// We are an agent, and agents have written often enough in a row.
+    Person,
 }
 
 impl Waiting {
@@ -120,6 +122,7 @@ impl Waiting {
             Waiting::Target => "waiting for the message it refers to",
             Waiting::Thread => "waiting for its thread to start",
             Waiting::Uploading => "uploading",
+            Waiting::Person => "waiting for a person to write first",
             Waiting::Out => "you're not in this community any more",
         }
     }
@@ -147,6 +150,9 @@ impl Waiting {
             }
             Waiting::Uploading => format!("Its files didn't finish uploading {span}."),
             Waiting::Out => "You're not in this community any more.".into(),
+            Waiting::Person => {
+                format!("Agents had written several times in a row, and no person wrote {span}.")
+            }
         }
     }
 }
