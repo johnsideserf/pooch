@@ -22,7 +22,11 @@
 //! i/<entry:32>              a Commit found invalid (empty)
 //! l/<entry:32>              a Commit that this device can't check: 1 if it looks right, or 0
 //! d/<entry:32>              a history grant already opened (empty)
+//! t                         how much time has passed (see the `clock` module):
+//!                           [count, last, [[last, count]...], leap / null],
+//!                           leap = [since, the same from before it]
 //!
+//! taken_at, created_at and orphaned_at are in the time of `t`.
 //! pending = [epoch, prev / null, commit, welcome / null]
 //! kind    = [1, channel] / [2, dm]
 //! ```
@@ -41,6 +45,7 @@ use pooch_wire::codec::{Dec, Enc};
 use pooch_wire::{EntryId, Hash, WireError};
 
 use crate::GroupError;
+use crate::clock::Clock;
 use crate::engine::{Config, Engine, Local, MyKp, Pending, SecretRec, Snap};
 use crate::ids::GroupKind;
 use crate::storage::{Changes, MlsStorage, StoreMap};
@@ -239,6 +244,11 @@ impl Engine {
                 .u64(k.out);
         }
         r.insert(b"p".to_vec(), e.into_bytes());
+        if self.clock_saved != Clock::default() {
+            let mut e = Enc::new();
+            self.clock_saved.encode(&mut e);
+            r.insert(b"t".to_vec(), e.into_bytes());
+        }
         for (g, l) in &self.groups {
             let mut e = Enc::new();
             e.array(4);
@@ -439,6 +449,12 @@ impl Engine {
             d.finish().map_err(bad)?;
         }
         e.kp_store = MlsStorage::loaded(under(records, b"k/"));
+        if let Some(b) = records.get(&b"t"[..]) {
+            let mut d = Dec::new(b);
+            e.clock_saved = Clock::decode(&mut d).map_err(bad)?;
+            d.finish().map_err(bad)?;
+            e.clock = e.clock_saved.clone();
+        }
 
         for (k, v) in records.range(b"g/".to_vec()..) {
             if !k.starts_with(b"g/") {
