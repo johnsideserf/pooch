@@ -34,6 +34,8 @@ pub enum InsertError {
     WrongLogForKind(Kind),
     /// A parent that is in a different log.
     ParentInOtherLog(EntryId),
+    /// The log it names is an entry that is here and makes no log.
+    NotALog(EntryId),
     /// A membership entry with no parents (only the genesis has none).
     NoParents,
     /// A membership entry must not cite `auth_heads`.

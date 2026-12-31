@@ -15,9 +15,10 @@ type Labels = Vec<Option<Label<IdReason>>>;
 /// [`Identities::resolve`] as it was in spike 15: for every removal, all
 /// geneses and additions before it are judged again.
 fn the_old_way(graph: &CausalGraph, entries: &[SignedEntry]) -> Labels {
-    let ops = Ops::new(entries);
+    let mut ops = Ops::default();
+    entries.iter().for_each(|e| ops.push(parse_op(e)));
     let mut labels: Labels = ops
-        .ops
+        .parsed()
         .iter()
         .map(|op| match op {
             Some(Err(r)) => Some(Label::Out(r.clone())),
@@ -28,27 +29,30 @@ fn the_old_way(graph: &CausalGraph, entries: &[SignedEntry]) -> Labels {
         Ok(()) => Label::In,
         Err(r) => Label::Out(r),
     };
-    let mut counts = vec![false; entries.len()];
-    for nodes in ops.groups() {
-        for (i, &n) in nodes.iter().enumerate() {
-            if !matches!(ops.get(n), Some(IdOp::Remove { .. })) {
-                continue;
-            }
-            ops.judge(graph, &nodes[..i], Some(graph.past(n)), &mut counts);
-            let verdict = ops.check(graph, &|i| counts[i], n);
-            counts[n] = verdict.is_ok();
-            labels[n] = Some(label(verdict));
+    let (mut counts, mut gone) = (BitSet::default(), BitSet::default());
+    let everything: BitSet = (0..graph.len()).collect();
+    let (_, nodes) = ops.groups(&everything, |_| false);
+    for (i, &n) in nodes.iter().enumerate() {
+        if !ops.is_removal(n) {
+            continue;
         }
-        for (n, verdict) in ops.judge(graph, &nodes, None, &mut counts) {
-            labels[n] = Some(label(verdict));
-        }
-        for &n in &nodes {
-            if matches!(ops.get(n), Some(IdOp::Remove { .. }))
-                && counts[n]
-                && ops.meanwhile(graph, n).any(|r| counts[r])
-            {
-                labels[n] = Some(Label::Contested);
-            }
+        let past = graph.past(n);
+        let mut held = gone.clone();
+        past.keep_in(&mut held);
+        let before = nodes[..i].iter().copied().filter(|&m| past.contains(m));
+        ops.judge(graph, before, &held, &mut counts, |_, _| {});
+        let verdict = ops.check(graph, &counts, n);
+        put(&mut counts, n, verdict.is_ok());
+        put(&mut gone, n, verdict.is_ok());
+        labels[n] = Some(label(verdict));
+    }
+    let all = nodes.iter().copied();
+    ops.judge(graph, all, &gone, &mut counts, |n, verdict| {
+        labels[n] = Some(label(verdict));
+    });
+    for n in gone.iter() {
+        if ops.meanwhile(graph, n, &gone).is_some() {
+            labels[n] = Some(Label::Contested);
         }
     }
     labels
@@ -137,11 +141,10 @@ fn random_histories_have_the_same_answers_as_before() {
         for (n, (a, b)) in new.iter().zip(&old).enumerate() {
             assert_eq!(a, b, "seed {seed}, entry {n}");
         }
-        let ops = Ops::new(&log.entries);
+        let removes = |n: usize| matches!(parse_op(&log.entries[n]), Some(Ok(IdOp::Remove { .. })));
         for (n, l) in new.iter().enumerate() {
-            let removes = matches!(ops.get(n), Some(IdOp::Remove { .. }));
             match l {
-                Some(Label::In) if removes => stands += 1,
+                Some(Label::In) if removes(n) => stands += 1,
                 Some(Label::In) => valid += 1,
                 Some(Label::Contested) => mutual += 1,
                 Some(Label::Out(IdReason::ConcurrentRevocation)) => void += 1,

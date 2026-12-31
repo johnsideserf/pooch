@@ -48,7 +48,7 @@ pub struct GroupSpec {
 /// Every group's desired leaves under `state`.
 pub fn desired(view: &MembershipView, state: &CommunityState) -> BTreeMap<GroupKind, GroupSpec> {
     let set = view.graph().closure_of_ids(&view.heads());
-    let devices = |id: &IdentityId| view.identities().devices_in(id, &set);
+    let devices = |id: &IdentityId| view.identities().devices_in(view.graph(), id, &set);
     let is_agent = |id: &IdentityId| view.identities().agent_of(view.graph(), id).is_some();
     let mut out: BTreeMap<GroupKind, GroupSpec> = BTreeMap::new();
     let mut put = |g: GroupKind, id: &IdentityId, history: bool| {

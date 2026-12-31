@@ -11,7 +11,7 @@ use pooch_wire::body::{Body, Role};
 use pooch_wire::{EntryId, IdentityId};
 
 use crate::rules::{Effect, MemberValue};
-use crate::state::Effective;
+use crate::state::{Effective, Standing};
 use crate::view::MembershipView;
 
 /// What a moderator did.
@@ -99,7 +99,7 @@ impl MembershipView {
                 ),
                 (Body::RoleSet(b), _) => {
                     let from = self
-                        .state_in(graph.past(n))
+                        .seen(&graph.past(n))
                         .role(&b.target)
                         .unwrap_or(Role::Member);
                     if from == b.role {

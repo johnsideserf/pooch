@@ -67,10 +67,7 @@ impl MembershipView {
                 out.push(n);
             }
             if wanted[n] || below[n] {
-                let parents = self.entries()[n].entry().parents.iter();
-                for p in parents.filter_map(|p| graph.idx(p)) {
-                    below[p] = true;
-                }
+                graph.parents(n).for_each(|p| below[p] = true);
             }
         }
         out
