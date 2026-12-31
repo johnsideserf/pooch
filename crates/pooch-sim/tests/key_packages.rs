@@ -261,6 +261,103 @@ fn a_published_key_package_is_checked_once() {
     assert!(reads(&sim, "bob", log, "hello bob"));
 }
 
+/// Alice writes 50 Commits for the direct message of Bob and Carl, each as
+/// if she knew another state of the community. Whoever orders for it, the
+/// server and the owner's app, may work each state out once, not at every
+/// step.
+#[test]
+fn junk_for_a_dm_is_looked_at_once() {
+    let (mut sim, dm) = junk_in_a_dm(50, 0);
+    settle(&mut sim);
+    sim.run(200);
+    let states = |sim: &Sim, who: &str| sim.engine(who).unwrap().states_worked_out();
+    for who in ["server", "owner"] {
+        let before = states(&sim, who);
+        sim.run(5);
+        assert_eq!(states(&sim, who) - before, 0, "{who}");
+    }
+    // After a start it is spread over some steps.
+    let saved = sim.saved_engine("server").unwrap();
+    let mut e = sim.load_engine(&saved).unwrap();
+    let store = sim.store("server").unwrap();
+    let key = sim.author("server").unwrap().key();
+    let now = pooch_sim::T0 + sim.now() * 1000;
+    e.step(store, key, now);
+    assert!(e.states_worked_out() <= 8, "{}", e.states_worked_out());
+    // Nor does it keep anybody out of anything.
+    post(&mut sim, "bob", dm, "hello carl");
+    settle(&mut sim);
+    assert!(reads(&sim, "carl", dm, "hello carl"));
+}
+
+/// A direct message of Bob and Carl with `junk` Commits by Alice for its
+/// next slot, each citing another state of the membership log, after `more`
+/// entries that make that log longer.
+fn junk_in_a_dm(junk: usize, more: usize) -> (Sim, LogId) {
+    let mut sim = SimBuilder::new(9019)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .member("carl", Role::Member)
+        .build();
+    settle(&mut sim);
+    let dm = sim.open_dm("bob", &["carl"]).unwrap();
+    settle(&mut sim);
+    let kind = sim.group_of("bob", &dm).unwrap();
+    let mut heads = Vec::new();
+    for i in 0..more + junk {
+        let name = format!("general {i}");
+        heads.push(sim.rename("owner", "general", &name).unwrap());
+        if i % 50 == 49 {
+            settle(&mut sim);
+        }
+    }
+    settle(&mut sim);
+    // One that would be good if it were Bob's.
+    let body = sim.rogue_commit("bob", kind, &[], None).unwrap();
+    let (c, keys) = (sim.community(), sim.store("alice").unwrap().key_log());
+    for h in &heads[more..] {
+        let parents = sim.store("alice").unwrap().heads(&keys);
+        let alice = sim.author_mut("alice").unwrap();
+        let e = alice.sign(c, keys, &body, &parents, &[*h], pooch_sim::T0);
+        sim.inject("alice", &e).unwrap();
+    }
+    (sim, dm)
+}
+
+/// How long one step of the server's engine takes with 100 junk Commits in
+/// a direct message, and with a longer membership log.
+/// `cargo test -p pooch-sim --release --test key_packages -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn time_of_a_step_with_junk() {
+    // (The server takes some 500 at once from one person.)
+    for more in [0, 350] {
+        let (mut sim, _) = junk_in_a_dm(100, more);
+        settle(&mut sim);
+        let mut e = sim
+            .load_engine(&sim.saved_engine("server").unwrap())
+            .unwrap();
+        let store = sim.store("server").unwrap();
+        let key = sim.author("server").unwrap().key();
+        let now = pooch_sim::T0 + sim.now() * 1000;
+        let mut took = Vec::new();
+        for _ in 0..60 {
+            let t = std::time::Instant::now();
+            e.step(store, key, now);
+            took.push(t.elapsed());
+        }
+        let first: std::time::Duration = took.iter().take(30).sum();
+        let worst = took.iter().max().unwrap();
+        let mut late = took[30..].to_vec();
+        late.sort();
+        println!(
+            "{more} entries more: the first 30 steps {first:.1?}, the slowest {worst:.1?}, later {:.2?} each",
+            late[15]
+        );
+    }
+}
+
 /// How long one step of the server's engine takes with 20 devices in 5
 /// channels, each with 1 and with 14 key packages.
 /// `cargo test -p pooch-sim --release --test key_packages -- --ignored --nocapture`

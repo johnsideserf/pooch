@@ -14,8 +14,10 @@ use pooch_group::{FORK_WINDOW_MS, GroupKind, HistoryPolicy};
 use pooch_log::EntryStatus;
 use pooch_sim::{SeedGuard, Sim, SimBuilder, SimError, seeds};
 use pooch_transport_mem::{Faults, SimRng};
-use pooch_wire::body::{AgentCap, AgentCaps, Ban, Body, ChannelScope, Role};
-use pooch_wire::{EntryId, SignedEntry};
+use pooch_wire::body::{
+    AgentCap, AgentCaps, Ban, Body, ChannelScope, Message, MlsCommit, MlsOrder, Role,
+};
+use pooch_wire::{EntryId, LogId, SignedEntry};
 
 const SETTLE: u64 = 4000;
 
@@ -983,6 +985,119 @@ fn a_commit_by_somebody_who_was_out_does_not_count() {
     settle(&mut sim);
     for who in ["server", "owner", "alice"] {
         assert_eq!(sim.engine(who).unwrap().leaves(g).len(), 3, "{who}");
+    }
+}
+
+/// Bob, an admin who isn't in the direct message, orders a Commit of his
+/// own for its next slot. The server isn't in it either, but it can see
+/// that he has no say there. It must not follow him, or it never orders the
+/// real one.
+#[test]
+fn an_admin_outside_a_dm_cannot_block_it() {
+    nobody_outside_blocks_a_dm(39, Role::Admin);
+}
+
+/// Nor can anybody else, with Commits that nobody will ever order: those in
+/// the direct message don't wait for them.
+#[test]
+fn a_member_outside_a_dm_cannot_block_it() {
+    nobody_outside_blocks_a_dm(41, Role::Member);
+}
+
+fn nobody_outside_blocks_a_dm(seed: u64, bob: Role) {
+    let mut sim = SimBuilder::new(seed)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", bob)
+        .member("carl", Role::Member)
+        .device("carl2", "carl")
+        .build();
+    settle(&mut sim);
+    let block = |sim: &mut Sim, dm: LogId, bytes: MlsCommit, prev: Option<EntryId>| {
+        let group = GroupKind::Dm(dm).group_ref(&sim.community());
+        let epoch = bytes.epoch;
+        let junk = Body::MlsCommit(MlsCommit {
+            group,
+            prev,
+            ..bytes
+        });
+        let commit = sim.key_entry("bob", &junk).unwrap();
+        let order = MlsOrder {
+            group,
+            epoch,
+            commit,
+        };
+        sim.key_entry("bob", &Body::MlsOrder(order)).unwrap();
+    };
+    // One that is open already: it goes on after a device is gone. What he
+    // orders would be right if it were Alice's.
+    let dm = sim.open_dm("alice", &["carl"]).unwrap();
+    settle(&mut sim);
+    let kind = GroupKind::Dm(dm);
+    let Ok(Body::MlsCommit(good)) = sim.rogue_commit("alice", kind, &[], None) else {
+        unreachable!()
+    };
+    let chain = sim.engine("alice").unwrap().chain(kind);
+    block(&mut sim, dm, good.clone(), chain.last().copied());
+    sim.run(50);
+    assert_eq!(sim.engine("server").unwrap().chain(kind), chain);
+    sim.revoke_device("carl", "carl2").unwrap();
+    settle(&mut sim);
+    post_in(&mut sim, "alice", dm, "without the old phone");
+    settle(&mut sim);
+    let there = sim.texts("carl", &dm).unwrap();
+    assert_eq!(there, ["without the old phone"]);
+    // And a new one, before anybody's first Commit.
+    let dm = sim.open_dm("alice", &["owner"]).unwrap();
+    while sim.store("bob").unwrap().get(&dm).is_none() {
+        sim.step();
+    }
+    block(&mut sim, dm, MlsCommit { epoch: 0, ..good }, None);
+    settle(&mut sim);
+    post_in(&mut sim, "alice", dm, "hello owner");
+    settle(&mut sim);
+    assert_eq!(sim.texts("owner", &dm).unwrap(), ["hello owner"]);
+}
+
+fn post_in(sim: &mut Sim, who: &str, log: LogId, text: &str) {
+    let body = Body::Message(Message {
+        text: text.into(),
+        ..Message::default()
+    });
+    match sim.post_body(who, log, body) {
+        Ok(_) | Err(SimError::Queued(_)) => {}
+        Err(e) => panic!("{who} could not post: {e}"),
+    }
+}
+
+/// The channel is closed to Alice, who is still in the group for a moment.
+/// What she commits then, knowing that, is refused by those in the group as
+/// well, not only by those who can't check it.
+#[test]
+fn whoever_may_not_read_a_channel_commits_nothing_there() {
+    let mut sim = SimBuilder::new(40)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let body = sim.rogue_commit("alice", g, &[], None).unwrap();
+    let shut = sim
+        .restrict("owner", "general", Some(&["owner", "bob"]))
+        .unwrap();
+    // Both reach the server at the same moment.
+    let shut = sim.store("owner").unwrap().get(&shut).unwrap().clone();
+    sim.inject("alice", &shut).unwrap();
+    let hers = signed_citing(&mut sim, "alice", &body, &[shut.id()]);
+    for e in [&shut, &hers] {
+        sim.inject("server", e).unwrap();
+    }
+    settle(&mut sim);
+    for who in ["server", "owner", "bob"] {
+        let e = sim.engine(who).unwrap();
+        assert!(!e.chain(g).contains(&hers.id()), "{who}");
+        assert_eq!(e.leaves(g).len(), 3, "{who}");
     }
 }
 

@@ -72,6 +72,10 @@ pub const FORK_WINDOW_MS: u64 = 72 * 3_600_000;
 /// messages of this device's that it couldn't seal again yet.
 const REPOST_WINDOW_MS: u64 = 28 * 24 * 3_600_000;
 
+/// For how many Commits that this device can't check (it isn't in the
+/// group) an old state of the community is worked out in one step.
+const NEW_LOOKS: usize = 8;
+
 /// Default wait per priority step before a sequencer or committer acts.
 pub const DEFAULT_DELAY_MS: u64 = 5_000;
 
@@ -277,6 +281,13 @@ pub struct Engine {
     packages: BTreeMap<EntryId, Option<Package>>,
     /// How often it has checked a published key package. Not persisted.
     checked: u64,
+    /// How often it has worked out an old state of the community. Not
+    /// persisted.
+    worked_out: u64,
+    /// What [`Engine::looks_right`] said of each Commit, and how many were
+    /// new to it in this step.
+    looks: BTreeMap<EntryId, bool>,
+    new_looks: usize,
     /// Private keys were deleted since [`Engine::take_forgot_key`].
     forgot_key: bool,
     /// What is on disk, for incremental saves (see `persist`).
@@ -415,6 +426,9 @@ impl Engine {
             keys_changed: 0,
             packages: BTreeMap::new(),
             checked: 0,
+            worked_out: 0,
+            looks: BTreeMap::new(),
+            new_looks: 0,
             forgot_key: false,
             disk: crate::persist::DiskState::default(),
         })
@@ -574,11 +588,14 @@ impl Engine {
         }
     }
 
-    /// Remembers no more key packages than the log has.
-    fn forget_packages(&mut self, log: &KeyLog) {
+    /// Remembers no more key packages and Commits than the log has.
+    fn forget_what_is_gone(&mut self, log: &KeyLog) {
         if self.packages.len() > log.kps.values().map(Vec::len).sum() {
             let there: BTreeSet<EntryId> = log.kps.values().flatten().map(|r| r.entry).collect();
             self.packages.retain(|id, _| there.contains(id));
+        }
+        if self.looks.len() > log.commits.len() {
+            self.looks.retain(|id, _| log.commits.contains_key(id));
         }
     }
 
@@ -639,7 +656,8 @@ impl Engine {
         let seqs = sequencers(view, &state);
 
         self.renew_key_package(store, &state.servers, &log, key, now);
-        self.forget_packages(&log);
+        self.forget_what_is_gone(&log);
+        self.new_looks = 0;
         let published = log.kps.get(&self.device).is_some_and(|v| {
             let newest = self.kps.last().map(|k| &k.bytes);
             v.iter().any(|r| Some(&r.bytes) == newest)
@@ -670,7 +688,9 @@ impl Engine {
         for kind in kinds {
             let g = kind.group_ref(&self.community);
             let spec = specs.get(&kind).cloned().unwrap_or_default();
-            self.follow(view, &log, whole, &seqs, kind, g, now);
+            if !self.follow(view, &log, &by_server, whole, &seqs, kind, g, now) {
+                continue;
+            }
             if let Some(place) = my_place {
                 out.extend(self.confirm(view, &log, &by_server, place, kind, g));
             }
@@ -738,17 +758,20 @@ impl Engine {
         }
     }
 
+    /// Works out a group's chain and applies what is new in it. `false` if
+    /// it isn't through yet: nothing may be ordered or proposed until then.
     #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
         view: &MembershipView,
         log: &KeyLog,
+        by_server: &BTreeMap<EntryId, usize>,
         whole: bool,
         seqs: &[IdentityId],
         kind: GroupKind,
         g: GroupRef,
         now: u64,
-    ) {
+    ) -> bool {
         let mut chain: Vec<EntryId> = Vec::new();
         loop {
             let e = chain.len();
@@ -780,6 +803,27 @@ impl Engine {
             }
             let mut picked = None;
             for c in ranked {
+                // In a direct message the server can't check a Commit, nor
+                // can any other device that isn't in the group. But some it
+                // can tell are wrong, and everybody in the group refuses
+                // those: if it followed one that an admin ordered, it would
+                // never order the real one, and whoever has just made the
+                // first would throw it away. (A server has looked before it
+                // orders.)
+                if matches!(kind, GroupKind::Dm(_))
+                    && !by_server.contains_key(&c)
+                    && self.groups.get(&g).is_none_or(|l| {
+                        let made = e == 0 && l.applied.is_empty();
+                        made || !l.group.is_active()
+                    })
+                    && let Some(rec) = log.commits.get(&c)
+                {
+                    match self.looks_right(view, rec, kind) {
+                        Some(true) => {}
+                        Some(false) => continue,
+                        None => return false,
+                    }
+                }
                 if let Pos::Ahead(next) = self.position(&g, &chain) {
                     if next == c {
                         picked = Some(c);
@@ -812,7 +856,7 @@ impl Engine {
                         }
                         Err(_) => {
                             self.heads.insert(g, chain);
-                            return;
+                            return true;
                         }
                     },
                     Pos::Absent => {
@@ -834,6 +878,7 @@ impl Engine {
         // Still ahead means our next applied Commit isn't visible here
         // yet; `sendable` refuses until the chain catches up.
         self.heads.insert(g, chain);
+        true
     }
 
     /// Rolls a group back to the state before `applied[to]`, or drops it if
@@ -950,6 +995,7 @@ impl Engine {
         if let Some(s) = self.specs_at.get(heads) {
             return s.get(&kind).cloned().unwrap_or_default();
         }
+        self.worked_out += 1;
         let Ok(then) = view.as_of(heads) else {
             return GroupSpec::default();
         };
@@ -974,6 +1020,14 @@ impl Engine {
         let Some(l) = self.groups.get_mut(g) else {
             return Check::Invalid;
         };
+        let want = Leaf {
+            identity: rec.author,
+            device: rec.device,
+        };
+        // (So says whoever isn't in the group and can't check the rest.)
+        if !spec.leaves.contains(&want) {
+            return Check::Invalid;
+        }
         if l.pending_is(Some(&rec.commit)) {
             return Check::Own;
         }
@@ -998,10 +1052,6 @@ impl Engine {
             .group
             .member_at(idx)
             .and_then(|m| mls::leaf_of(&community, &m.credential, &m.signature_key));
-        let want = Leaf {
-            identity: rec.author,
-            device: rec.device,
-        };
         if sender != Some(want) {
             return Check::Invalid;
         }
@@ -1252,7 +1302,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if !self.looks_right(view, rec, kind) {
+                if self.looks_right(view, rec, kind) != Some(true) {
                     continue;
                 }
                 self.ordered.insert((c, Some(rec.author)));
@@ -1302,7 +1352,7 @@ impl Engine {
             let mut mine = log.orders.iter().filter(|o| o.author == self.me);
             if mine.any(|o| slot.contains(&o.commit))
                 || self.ordered.iter().any(|(o, _)| slot.contains(o))
-                || !(member || self.looks_right(view, rec, kind))
+                || !(member || self.looks_right(view, rec, kind) == Some(true))
             {
                 continue;
             }
@@ -1312,16 +1362,36 @@ impl Engine {
         out
     }
 
-    /// What a sequencer outside the group can check of a Commit.
-    fn looks_right(&mut self, view: &MembershipView, rec: &CommitRec, kind: GroupKind) -> bool {
-        let leaf = Leaf {
-            identity: rec.author,
-            device: rec.device,
-        };
-        self.spec_at(view, &rec.auth_heads, kind)
-            .leaves
-            .contains(&leaf)
-            && mls::parse_commit(&rec.commit, &rec.group, rec.epoch).is_ok()
+    /// What a sequencer outside the group can check of a Commit. The answer
+    /// depends only on the Commit and its past, so it is remembered: anybody
+    /// can write a hundred for a direct message of others, each citing
+    /// another state of the community, and working out one of those takes
+    /// about as long as opening the community. `None`: not yet, there were
+    /// enough new ones in this step.
+    fn looks_right(
+        &mut self,
+        view: &MembershipView,
+        rec: &CommitRec,
+        kind: GroupKind,
+    ) -> Option<bool> {
+        if let Some(known) = self.looks.get(&rec.id) {
+            return Some(*known);
+        }
+        let mut right = mls::parse_commit(&rec.commit, &rec.group, rec.epoch).is_ok();
+        if right {
+            if self.new_looks >= NEW_LOOKS {
+                return None;
+            }
+            self.new_looks += 1;
+            let leaf = Leaf {
+                identity: rec.author,
+                device: rec.device,
+            };
+            let spec = self.spec_at(view, &rec.auth_heads, kind);
+            right = spec.leaves.contains(&leaf);
+        }
+        self.looks.insert(rec.id, right);
+        Some(right)
     }
 
     /// Reloads a group from its storage (after a check that may have
@@ -1432,12 +1502,18 @@ impl Engine {
         if creating && adds.is_empty() {
             return None;
         }
-        // Someone else's Commit for this slot may still be ordered.
-        let others = log.candidates(&slot).iter().any(|c| {
-            !self.invalid.contains(c) && log.commits.get(c).is_some_and(|r| r.author != self.me)
-        });
-        if others {
-            return None;
+        // Someone else's Commit for this slot may still be ordered. (Not one
+        // that can be seen to be wrong: nobody orders that, ever.)
+        for c in log.candidates(&slot) {
+            let Some(rec) = log.commits.get(c) else {
+                continue;
+            };
+            if rec.author != self.me
+                && !self.invalid.contains(c)
+                && self.looks_right(view, rec, kind) != Some(false)
+            {
+                return None;
+            }
         }
         let order = committers(view, state, spec);
         let j = order.iter().position(|id| *id == self.me)?;
@@ -2239,6 +2315,13 @@ impl Engine {
         self.checked
     }
 
+    /// How often this engine has worked out an old state of the community
+    /// (tests).
+    #[doc(hidden)]
+    pub fn states_worked_out(&self) -> u64 {
+        self.worked_out
+    }
+
     /// Number of history keys received.
     pub fn history_key_count(&self) -> usize {
         self.history.len()
@@ -2365,7 +2448,10 @@ mod tests {
         e.look_at_packages(&log, &key.public());
         assert_eq!((e.packages.len(), e.checked), (5, 5));
         log.kps.insert(key.public(), vec![rec(12)]);
-        e.forget_packages(&log);
+        e.forget_what_is_gone(&log);
         assert_eq!(e.packages.keys().collect::<Vec<_>>(), [&id(12)]);
+        e.looks.insert(id(20), false);
+        e.forget_what_is_gone(&log);
+        assert!(e.looks.is_empty());
     }
 }
