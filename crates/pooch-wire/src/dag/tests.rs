@@ -366,6 +366,116 @@ fn kept_answers_stay_small() {
     );
 }
 
+/// The graph of the membership log says the same as plain sets, by every way
+/// there is of asking.
+fn the_same_pasts(history: &[(usize, Cites)], asked: &[prop::sample::Index]) {
+    let (_, old) = play(history);
+    let mut new = CausalGraph::new();
+    for (i, parents) in old.parents.iter().enumerate() {
+        let parents: Vec<Hash> = parents.iter().map(|p| id(*p)).collect();
+        assert_eq!(new.insert(id(i), &parents), Ok(i));
+    }
+    let n = history.len();
+    let some: BitSet = {
+        let mut s = BitSet::default();
+        asked.iter().for_each(|a| s.insert(a.index(n)));
+        s
+    };
+    for b in 0..n {
+        let (past, want) = (new.past(b), &old.ancestors[b]);
+        assert_eq!(
+            past.iter().collect::<Vec<_>>(),
+            want.iter().collect::<Vec<_>>()
+        );
+        let first = (0..n).find(|&a| !want.contains(a)).unwrap();
+        assert_eq!(past.full(), first);
+        for a in 0..n {
+            assert_eq!(past.contains(a), want.contains(a), "{a} before {b}");
+            assert_eq!(new.before(a, b), want.contains(a));
+            let apart = a != b && !old.before(a, b) && !old.before(b, a);
+            assert_eq!(new.concurrent(a, b), apart, "{a} and {b}");
+        }
+        for inside in [true, false] {
+            for end in [0, 1, first, b, (first + b) / 2, n, n + 100] {
+                let fits = |a: &usize| *a < end && want.contains(*a) == inside;
+                let last = some.iter().filter(fits).last();
+                assert_eq!(past.last_of(&[&some], end, inside), last);
+                let last = last.filter(|_| inside && end > b);
+                assert!(last.is_none() || past.last_with(&[&some, &some]) == last);
+            }
+        }
+        // Long and short lists, and what of them is asked about.
+        let listed = |a: &usize| !a.is_multiple_of(3);
+        let of_both: Vec<usize> = some.iter().filter(listed).collect();
+        for many in [0, 5, 1000] {
+            let mut list = NodeList::default();
+            (0..n).filter(listed).for_each(|a| list.push(a, many));
+            let here = |a: &&usize| want.contains(**a);
+            let last = of_both.iter().rfind(here).copied();
+            assert_eq!(list.last_in(&past, &some), last);
+            assert_eq!(list.last_in(want, &some), last);
+            let apart = list.apart(&new, b, &some);
+            let is_apart = |a: usize| a != b && !old.before(a, b) && !old.before(b, a);
+            assert_eq!(apart.is_some(), of_both.iter().any(|a| is_apart(*a)));
+            assert!(apart.is_none_or(|a| is_apart(a) && of_both.contains(&a)));
+            let seen: Vec<usize> = of_both.iter().filter(here).copied().collect();
+            let mut latest = list.latest(&new, &past, &some);
+            assert!(latest.is_sorted_by(|a, b| a > b));
+            latest.reverse();
+            assert_eq!(latest, old.latest(&seen));
+            latest = list.latest(&new, want, &some);
+            latest.reverse();
+            assert_eq!(latest, old.latest(&seen));
+            // As a set, and going on from what it was for an earlier node.
+            let is: Vec<usize> = list.latest_set(&new, &past, &some, None).iter().collect();
+            assert_eq!(is, latest);
+            for a in (0..b).filter(|&a| old.before(a, b)) {
+                let then = list.latest_set(&new, &new.past(a), &some, None);
+                let is = list.latest_set(&new, &past, &some, Some((a, then)));
+                assert_eq!(is.iter().collect::<Vec<_>>(), latest, "from {a} to {b}");
+            }
+        }
+        for end in [0, b / 2, b, n] {
+            let mut below = some.clone();
+            past.keep_below(&mut below, end);
+            let stays = |a: &usize| *a >= end || want.contains(*a);
+            assert!(below.iter().eq(some.iter().filter(stays)));
+        }
+        let (mut kept, mut left) = (some.clone(), some.clone());
+        past.keep_in(&mut kept);
+        past.take_from(&mut left);
+        for a in some.iter() {
+            assert_eq!(kept.contains(a), want.contains(a));
+            assert_eq!(left.contains(a), !want.contains(a));
+        }
+        assert_eq!(kept.len() + left.len(), some.len());
+        let mut all = some.clone();
+        past.add_to(&mut all);
+        assert!((0..n).all(|a| all.contains(a) == (some.contains(a) || want.contains(a))));
+    }
+    let frontier: Vec<usize> = some.iter().collect();
+    let (got, want) = (new.closure(&frontier), old.closure(&frontier));
+    assert_eq!(
+        got.iter().collect::<Vec<_>>(),
+        want.iter().collect::<Vec<_>>()
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn the_membership_graph_answers_as_the_sets_did(
+        history in history(),
+        asked in proptest::collection::vec(any::<prop::sample::Index>(), 0..40),
+    ) {
+        the_same_pasts(&history, &asked);
+    }
+}
+
 #[test]
 fn closure_includes_frontier() {
     let g = diamond();

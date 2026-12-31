@@ -14,7 +14,7 @@ use pooch_group::chain::KeyLog;
 use pooch_group::{Config, Engine, FORK_WINDOW_MS, GroupKind, Records};
 use pooch_sim::{Sim, SimBuilder, SimError, T0};
 use pooch_wire::EntryId;
-use pooch_wire::body::Role;
+use pooch_wire::body::{Body, Role};
 use pooch_wire::codec::Dec;
 
 const ALL: [&str; 5] = ["server", "owner", "alice", "bob", "carl"];
@@ -440,11 +440,15 @@ fn no_more_than_four_are_set_aside() {
     assert_eq!(epochs, [first, first + 1, first + 2, first + 3]);
 }
 
+/// How long the owner's app is with the server in [`given_up`].
+const GIVEN_UP_S: u64 = 40;
+
 /// The owner's app has taken Eve out with a Commit that waits to be ordered,
-/// and `other` has it. Then the app's log is lost, and comes back in parts:
-/// at first without the ban, so that the Commit looks wrong, and without
-/// the Commit. The app gives it up.
-fn given_up(seed: u64, other: &str) -> (Sim, EntryId, EntryId) {
+/// and only Bob has it. Then the app's log is lost, and comes back from the
+/// server, which knows of neither the ban nor the Commit. So the Commit
+/// looks wrong, nothing seems to be missing, and the app gives it up. In
+/// the end it is alone.
+fn given_up(seed: u64) -> (Sim, EntryId, EntryId) {
     let mut sim = SimBuilder::new(seed)
         .mls()
         .member("alice", Role::Member)
@@ -469,20 +473,24 @@ fn given_up(seed: u64, other: &str) -> (Sim, EntryId, EntryId) {
     }
     let owners = proposed(&sim, "owner", last).unwrap();
     assert!(!chain(&sim, "owner").contains(&owners));
-    hand_over(&mut sim, "owner", other);
+    hand_over(&mut sim, "owner", "bob");
     sim.crash("owner", false).unwrap();
+    sim.partition(&[&["bob"], &["owner", "server", "alice", "eve", "fred"]])
+        .unwrap();
     sim.restart("owner").unwrap();
     for e in &old {
         let _ = sim.inject("owner", e);
     }
-    sim.run(20);
+    sim.run(GIVEN_UP_S);
     assert_eq!(chain(&sim, "owner").last(), Some(&last));
+    let apart: [&[&str]; 3] = [&["owner"], &["bob"], &["server", "alice", "eve", "fred"]];
+    sim.partition(&apart).unwrap();
     (sim, last, owners)
 }
 
 #[test]
 fn a_commit_given_up_too_early_is_followed_too() {
-    let (mut sim, _, owners) = given_up(9312, "server");
+    let (mut sim, _, owners) = given_up(9312);
     sim.heal();
     settle(&mut sim);
     assert!(chain(&sim, "server").contains(&owners));
@@ -492,18 +500,35 @@ fn a_commit_given_up_too_early_is_followed_too() {
     read_once(&sim, &left, &["still here"]);
 }
 
+/// Alice publishes the Commit that the owner's app has given up under her own
+/// name. That is wrong for everybody, so the owner's app must not take up
+/// what it has set aside for it, and wait: it makes the next Commit.
+#[test]
+fn a_copy_of_a_commit_given_up_holds_up_nothing() {
+    let (mut sim, last, owners) = given_up(9317);
+    let entry = sim.store("bob").unwrap().get(&owners).cloned().unwrap();
+    let body = Body::decode(entry.entry().kind, &entry.entry().body).unwrap();
+    let copy = sim.key_entry("alice", &body).unwrap();
+    let copy = sim.store("alice").unwrap().get(&copy).cloned().unwrap();
+    sim.inject("owner", &copy).unwrap();
+    sim.ban("owner", "fred").unwrap();
+    sim.run(100);
+    let next = proposed(&sim, "owner", last);
+    assert!(next.is_some_and(|c| c != owners));
+}
+
 /// When only what is set aside goes, and no other copy with it, the file is
 /// written anew too: otherwise the old value would stay in it.
 #[test]
 fn the_file_is_written_anew_when_it_goes() {
-    let (sim, _, _) = given_up(9315, "server");
+    let (sim, _, _) = given_up(9315);
     let saved = sim.saved_engine("owner").unwrap();
     let mut e = sim.load_engine(&saved).unwrap();
     let key = sim.author("owner").unwrap().key();
     let store = sim.store("owner").unwrap();
-    // (It was given up in the last 20 seconds. All else is older.)
+    // (It was given up in that time. All else is older.)
     let now = T0 + sim.now() * 1000 + FORK_WINDOW_MS;
-    e.step(store, key, now - 21_000);
+    e.step(store, key, now - (GIVEN_UP_S + 1) * 1000);
     e.take_forgot_key();
     assert_eq!(aside(&e).len(), 1);
     e.step(store, key, now);
@@ -516,7 +541,7 @@ fn the_file_is_written_anew_when_it_goes() {
 /// server's for the second.
 #[test]
 fn of_two_commits_for_one_slot_either_may_win() {
-    let (mut sim, last, first) = given_up(9313, "bob");
+    let (mut sim, last, first) = given_up(9313);
     assert_eq!(chain(&sim, "bob").last(), Some(&first));
     sim.ban("owner", "fred").unwrap();
     while proposed(&sim, "owner", last).is_none() {

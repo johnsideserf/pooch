@@ -161,7 +161,10 @@ impl MembershipView {
         let state = self.state_in(&set);
         let role = state.role(author);
 
-        if !self.identities().device_valid_in(author, device, &set) {
+        if !self
+            .identities()
+            .device_valid_in(graph, author, device, &set)
+        {
             return result(ContentVerdict::Invalid(ContentReason::DeviceNotValid), role);
         }
         if role.is_none() {
@@ -183,8 +186,7 @@ impl MembershipView {
 
         // Decision 10: keep, but flag, content concurrent with a removal.
         let concurrent = |n: usize| {
-            let mut seen = graph.past(n).clone();
-            seen.insert(n);
+            let seen = graph.closure(&[n]);
             !set.contains(n) && !set.is_subset(&seen)
         };
         if self
@@ -238,8 +240,7 @@ impl MembershipView {
         }
         let graph = self.graph();
         for n in self.effective_stops_of(agent) {
-            let mut seen = graph.past(n).clone();
-            seen.insert(n);
+            let seen = graph.closure(&[n]);
             if set.contains(n) || set.is_subset(&seen) {
                 continue;
             }
@@ -322,7 +323,11 @@ impl MembershipView {
         device: &PublicKey,
         set: &BitSet,
     ) -> Option<ContentReason> {
-        if !self.identities().device_valid_in(author, device, set) {
+        let graph = self.graph();
+        if !self
+            .identities()
+            .device_valid_in(graph, author, device, set)
+        {
             return Some(ContentReason::DeviceNotValid);
         }
         let state = self.state_in(set);
@@ -359,7 +364,10 @@ impl MembershipView {
             return ContentVerdict::Invalid(ContentReason::MissingAuthHeads);
         }
         let set = graph.closure_of_ids(auth_heads);
-        if !self.identities().device_valid_in(author, device, &set) {
+        if !self
+            .identities()
+            .device_valid_in(graph, author, device, &set)
+        {
             return ContentVerdict::Invalid(ContentReason::DeviceNotValid);
         }
         if !joining && !self.state_in(&set).is_member(author) {

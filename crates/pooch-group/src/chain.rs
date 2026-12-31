@@ -25,6 +25,7 @@ use pooch_wire::body::{Body, GroupRef};
 use pooch_wire::{EntryId, Hash, IdentityId, Kind};
 
 use crate::blob::resolve;
+use crate::roster::sequencers;
 
 /// A published key package.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,30 +118,72 @@ pub struct KeyLog {
 
 impl KeyLog {
     /// Collects the store's accepted key-log entries, and Commits that were
-    /// allowed when they were made.
+    /// allowed when they were made ([`KeyLog::read_for`] a device that has
+    /// applied none).
     pub fn read(store: &CommunityStore) -> KeyLog {
+        let view = store.membership();
+        let seqs = sequencers(view, &view.state());
+        KeyLog::read_for(store, &seqs, &BTreeSet::new())
+    }
+
+    /// [`KeyLog::read`] for a device that has applied the Commits in
+    /// `applied`.
+    ///
+    /// A Commit whose author doesn't count any more, or never did, still
+    /// counts if it was allowed by what they knew. Others may have built on
+    /// it: without it the chain would end there for everybody, the server
+    /// included. (The next Commit takes the author out.) To find out, an old
+    /// state of the community has to be worked out, after every start again,
+    /// and anybody can leave thousands of such entries. So that is asked
+    /// only for one that is ordered, since no other is in a chain, and for
+    /// one that this device has applied: its order may have fallen with an
+    /// admin, and then whoever has it orders it again.
+    ///
+    /// `applied` differs between devices, but [`KeyLog::ranked`] doesn't: it
+    /// lists only what is ordered.
+    pub fn read_for(
+        store: &CommunityStore,
+        seqs: &[IdentityId],
+        applied: &BTreeSet<EntryId>,
+    ) -> KeyLog {
         let mut k = KeyLog::default();
         let mut bodies = Vec::new();
+        let mut out = Vec::new();
         let mut pieces: HashMap<Hash, Vec<u8>> = HashMap::new();
         for e in store.key_entries() {
-            // A Commit and its pieces count if they were allowed by what
-            // their author knew, whatever has become of the author since.
-            // Others may have built on it: without it the chain would end
-            // there for everybody, the server included. (The next Commit
-            // takes the author out.) That answer never changes.
-            let commit = matches!(e.entry().kind, Kind::MLS_COMMIT | Kind::KEY_BLOB);
-            if !store.status(&e.id()).is_some_and(|s| s.is_accepted())
-                && !(commit && store.never_allowed(e).is_none())
-            {
+            let f = e.entry();
+            let accepted = store.status(&e.id()).is_some_and(|s| s.is_accepted());
+            if !accepted && f.kind == Kind::MLS_COMMIT {
+                out.push(e);
+            }
+            // Pieces are found by the hash of what is in them, so it doesn't
+            // matter whose they are.
+            if !accepted && f.kind != Kind::KEY_BLOB {
                 continue;
             }
-            let f = e.entry();
             let Ok(body) = Body::decode(f.kind, &f.body) else {
                 continue;
             };
             if let Body::KeyBlob(b) = body {
                 pieces.insert(b.address(), b.data);
             } else {
+                bodies.push((e, body));
+            }
+        }
+        let ordered: BTreeSet<EntryId> = bodies
+            .iter()
+            .filter(|(e, _)| seqs.contains(&e.author_identity()))
+            .filter_map(|(_, b)| match b {
+                Body::MlsOrder(o) => Some(o.commit),
+                _ => None,
+            })
+            .collect();
+        for e in out {
+            let id = e.id();
+            if (ordered.contains(&id) || applied.contains(&id))
+                && store.never_allowed(e).is_none()
+                && let Ok(body) = Body::decode(e.entry().kind, &e.entry().body)
+            {
                 bodies.push((e, body));
             }
         }

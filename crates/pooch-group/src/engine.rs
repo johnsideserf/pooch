@@ -75,8 +75,9 @@ pub const FORK_WINDOW_MS: u64 = 72 * 3_600_000;
 /// messages of this device's that it couldn't seal again yet.
 const REPOST_WINDOW_MS: u64 = 28 * 24 * 3_600_000;
 
-/// For how many Commits that this device can't check (it isn't in the
-/// group) an old state of the community is worked out in one step.
+/// How many old states of the community are worked out in one step for
+/// Commits that nobody has ordered yet, and for those that this device
+/// can't check because it isn't in the group.
 const NEW_LOOKS: usize = 8;
 
 /// See [`Engine::nothing_missing`].
@@ -312,8 +313,8 @@ pub struct Engine {
     /// How often it has worked out an old state of the community. Not
     /// persisted.
     worked_out: u64,
-    /// What [`Engine::looks_right`] said of each Commit, and how many were
-    /// new to it in this step.
+    /// What [`Engine::looks_right`] said of each Commit, and how many old
+    /// states were worked out in this step ([`NEW_LOOKS`]).
     looks: BTreeMap<EntryId, bool>,
     new_looks: usize,
     /// Private keys were deleted since [`Engine::take_forgot_key`].
@@ -696,9 +697,10 @@ impl Engine {
             return out;
         }
         let state = view.state();
-        let log = KeyLog::read(store);
         let specs = desired(view, &state);
         let seqs = sequencers(view, &state);
+        let applied = self.groups.values().flat_map(|l| &l.applied);
+        let log = KeyLog::read_for(store, &seqs, &applied.copied().collect());
 
         self.renew_key_package(store, &state.servers, &log, key, now);
         self.forget_what_is_gone(&log);
@@ -744,7 +746,8 @@ impl Engine {
             if let Some(b) = self.sequence(view, &log, &seqs, kind, g, now) {
                 out.push(b);
             }
-            if let Some(b) = self.maybe_commit(view, &state, &log, &spec, kind, g, key, now) {
+            if let Some(b) = self.maybe_commit(view, &state, &log, whole, &spec, kind, g, key, now)
+            {
                 out.extend(b);
             }
             out.extend(self.grants(store, view, &state, &log, &spec, kind, g, now));
@@ -1030,7 +1033,12 @@ impl Engine {
     /// If `rec` is a Commit of this device's for the slot that the group is
     /// at, and what was prepared for it is set aside, the group goes on
     /// with that: it is the same state, with `rec` as the pending Commit.
+    /// (The same bytes under somebody else's name are not its Commit: see
+    /// [`Engine::check`].)
     fn take_up(&mut self, rec: &CommitRec, now: u64) -> bool {
+        if (rec.author, rec.device) != (self.me, self.device) {
+            return false;
+        }
         let g = rec.group;
         let Some(l) = self.groups.get_mut(&g) else {
             return false;
@@ -1130,27 +1138,32 @@ impl Engine {
         g: &GroupRef,
     ) -> Check {
         let community = self.community;
-        let Some(kind) = self.groups.get(g).map(|l| l.kind) else {
-            return Check::Invalid;
-        };
         if !keeps_up(view, log, rec) {
             return Check::Invalid;
         }
-        let spec = self.spec_at(view, &rec.auth_heads, kind);
-        let Some(l) = self.groups.get_mut(g) else {
-            return Check::Invalid;
-        };
         let want = Leaf {
             identity: rec.author,
             device: rec.device,
         };
-        // (So says whoever isn't in the group and can't check the rest.)
-        if !spec.leaves.contains(&want) {
+        let me = Leaf {
+            identity: self.me,
+            device: self.device,
+        };
+        let Some(l) = self.groups.get_mut(g) else {
             return Check::Invalid;
+        };
+        let kind = l.kind;
+        // (The same bytes under somebody else's name are wrong for everybody
+        // else.)
+        if want == me && l.pending_is(Some(&rec.commit)) {
+            let spec = self.spec_at(view, &rec.auth_heads, kind);
+            return match spec.leaves.contains(&want) {
+                true => Check::Own,
+                false => Check::Invalid,
+            };
         }
-        if l.pending_is(Some(&rec.commit)) {
-            return Check::Own;
-        }
+        // First what costs little: anybody in a channel can write thousands
+        // of these, each citing another state of the community.
         let epoch = l.group.epoch().as_u64();
         if rec.epoch != epoch || rec.group != *g {
             return Check::Invalid;
@@ -1178,14 +1191,20 @@ impl Engine {
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
             return Check::Invalid;
         };
-        // Membership at the Commit's auth_heads.
-        if !fits(&community, &l.group, &staged, &spec) {
-            return Check::Invalid;
-        }
         if let Some(ln) = staged.update_path_leaf_node()
             && mls::leaf_of(&community, ln.credential(), ln.signature_key().as_slice())
                 != Some(want)
         {
+            return Check::Invalid;
+        }
+        // Membership at the Commit's auth_heads. (That the author has a say
+        // is also what whoever isn't in the group and can't check the rest
+        // goes by.)
+        let spec = self.spec_at(view, &rec.auth_heads, kind);
+        let Some(l) = self.groups.get(g) else {
+            return Check::Invalid;
+        };
+        if !spec.leaves.contains(&want) || !fits(&community, &l.group, &staged, &spec) {
             return Check::Invalid;
         }
         Check::Valid(staged)
@@ -1407,9 +1426,17 @@ impl Engine {
                 return None;
             }
             for c in cands {
+                // The rest has its turn in the next step: what is wrong is
+                // remembered.
+                if self.new_looks >= NEW_LOOKS {
+                    return None;
+                }
                 let rec = log.commits.get(&c)?;
                 self.take_up(rec, now);
-                match self.check(view, log, rec, &g) {
+                let before = self.worked_out;
+                let checked = self.check(view, log, rec, &g);
+                self.new_looks += usize::from(self.worked_out > before);
+                match checked {
                     Check::Invalid => {
                         self.invalid.insert(c);
                         self.dirty = true;
@@ -1553,6 +1580,7 @@ impl Engine {
         view: &MembershipView,
         state: &CommunityState,
         log: &KeyLog,
+        whole: bool,
         spec: &GroupSpec,
         kind: GroupKind,
         g: GroupRef,
@@ -1597,10 +1625,15 @@ impl Engine {
                 if right {
                     return Some(p.bodies(g));
                 }
+                // Unless the server has it, and it is only this log that
+                // lacks it yet: whoever throws it away then is left outside.
+                if !whole {
+                    return None;
+                }
             }
             // Made for a slot the chain has left, or for another state of
-            // the membership log: it can't be ordered now. (Unless the log
-            // here lacks something, and it is with a server already.)
+            // the membership log: it can't be ordered now. (Unless somebody
+            // other than the server has it, and what it was made for.)
             let given_up = l.copy(now);
             let _ = l.group.clear_pending_commit(&l.storage);
             l.pending = None;
@@ -2106,6 +2139,26 @@ impl Engine {
         store: &CommunityStore,
         log: &LogId,
     ) -> Result<(GroupRef, u64), Blocked> {
+        self.sendable_about(store, log, None)
+    }
+
+    /// [`Engine::sendable`] for `body`: an agent may have to wait for a
+    /// person because of what it writes about.
+    pub fn sendable_body(
+        &self,
+        store: &CommunityStore,
+        log: &LogId,
+        body: &Body,
+    ) -> Result<(GroupRef, u64), Blocked> {
+        self.sendable_about(store, log, target_of(body))
+    }
+
+    fn sendable_about(
+        &self,
+        store: &CommunityStore,
+        log: &LogId,
+        target: Option<&EntryId>,
+    ) -> Result<(GroupRef, u64), Blocked> {
         let view = store.membership();
         let state = view.state();
         let kind = group_of(store, &state, log).ok_or(Blocked::UnknownLog)?;
@@ -2132,7 +2185,7 @@ impl Engine {
         if !clean {
             return Err(Blocked::PendingRemoval);
         }
-        if self.is_agent(view) && store.cite_as_agent(log, &self.device, None).is_none() {
+        if self.is_agent(view) && store.cite_as_agent(log, &self.device, target).is_none() {
             return Err(Blocked::AgentsInARow);
         }
         Ok((g, l.group.epoch().as_u64()))
@@ -2183,7 +2236,7 @@ impl Engine {
         origin: Option<EntryId>,
         ts: u64,
     ) -> Result<SignedEntry, Blocked> {
-        let (g, epoch) = self.sendable(store, &log)?;
+        let (g, epoch) = self.sendable_body(store, &log, body)?;
         let parents = if self.is_agent(store.membership()) {
             store
                 .cite_as_agent(&log, &key.public(), target_of(body))

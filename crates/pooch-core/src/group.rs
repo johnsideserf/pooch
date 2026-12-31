@@ -260,6 +260,16 @@ impl Groups {
         self.engine.sendable(store, log).map(|_| ())
     }
 
+    /// Whether this device can seal `body` to `log` now, and why not.
+    pub(crate) fn can_send(
+        &self,
+        store: &CommunityStore,
+        log: &LogId,
+        body: &Body,
+    ) -> Result<(), Blocked> {
+        self.engine.sendable_body(store, log, body).map(|_| ())
+    }
+
     /// The epoch this device would seal to in `log` now, if it can post.
     pub fn post_epoch(&self, store: &CommunityStore, log: &LogId) -> Option<u64> {
         self.engine.sendable(store, log).ok().map(|(_, e)| e)
@@ -281,7 +291,7 @@ impl Groups {
         );
         // Check first, so a refusal doesn't burn a seq.
         self.engine
-            .sendable(node.store(), &log)
+            .sendable_body(node.store(), &log, body)
             .map_err(not_ready)?;
         profile.config.next_seq = seq + 1;
         profile.save_config()?;
