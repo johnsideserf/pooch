@@ -68,10 +68,15 @@ struct Seen {
     out: usize,
     back: usize,
     held: usize,
+    declared: usize,
 }
 
-fn run(seed: u64) -> Seen {
+/// `voids`: the owner also declares bans, removals and demotions void now
+/// and then (and others try to).
+fn run(seed: u64, voids: bool) -> Seen {
     let mut rng = SimRng::new(seed);
+    let mut voids = voids.then(|| SimRng::new(seed ^ 0x7e57));
+    let mut declared = 0;
     let mut b = SimBuilder::new(seed).mls().mls_delay(3000);
     // People who may get any role, and "plain", who never does.
     let mut team = vec!["owner".to_string()];
@@ -99,6 +104,13 @@ fn run(seed: u64) -> Seen {
             20..=49 => {
                 let target = members[rng.index(members.len())].clone();
                 moderate(&mut sim, &mut rng, &who, &target);
+                // (With dice of its own, so that old seeds stay as they were.)
+                if let Some(d) = voids.as_mut()
+                    && d.index(4) == 0
+                {
+                    let by = if d.index(6) == 0 { &who } else { "owner" };
+                    declared += usize::from(sim.void(by, &target).is_ok());
+                }
             }
             // The stranger and "plain" try to let the stranger in, and to
             // put others out; the bot has a go too.
@@ -267,6 +279,7 @@ fn run(seed: u64) -> Seen {
         out,
         back: returned,
         held,
+        declared,
     }
 }
 
@@ -285,7 +298,10 @@ fn acting_on_someone_already_out_while_others_let_them_in() {
             "moderation::random_moderation_converges_and_lets_nobody_in",
             seed,
         );
-        assert!(run(seed).was_out, "seed {seed:#x} no longer tests this");
+        assert!(
+            run(seed, false).was_out,
+            "seed {seed:#x} no longer tests this"
+        );
     }
 }
 
@@ -307,7 +323,7 @@ fn random_moderation_converges_and_lets_nobody_in() {
                 "moderation::random_moderation_converges_and_lets_nobody_in",
                 *seed,
             );
-            run(*seed)
+            run(*seed, true)
         };
         seeds.iter().map(one).collect::<Vec<Seen>>()
     };
@@ -320,6 +336,11 @@ fn random_moderation_converges_and_lets_nobody_in() {
     });
     let sum = |f: fn(&Seen) -> usize| seen.iter().map(f).sum::<usize>();
     let (out, back, held) = (sum(|s| s.out), sum(|s| s.back), sum(|s| s.held));
-    eprintln!("{n} runs: {out} people out at the end, {back} came back, {held} held for the owner");
+    let declared = sum(|s| s.declared);
+    eprintln!(
+        "{n} runs: {out} people out at the end, {back} came back, {held} held for the owner, \
+         {declared} times something was declared void"
+    );
     assert!(out >= n, "the stranger at least");
+    assert!(n < 6 || declared > 0);
 }
