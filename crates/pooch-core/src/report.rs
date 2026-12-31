@@ -173,7 +173,7 @@ fn describe(
                 0 => String::new(),
                 n => format!(", and {n} more"),
             };
-            format!("declared void: {}{more}", said.join(", "))
+            format!("cancelled {}{more}", said.join(", "))
         }
         _ => return None,
     })

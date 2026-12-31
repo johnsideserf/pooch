@@ -187,7 +187,7 @@ fn a_void_is_in_the_lists_of_everybody_who_looks() {
     let changes = t.core("owner").my_changes();
     let (change, undo) = changes.iter().find(|(c, _)| c.id == void).expect("listed");
     let who = |id: IdentityId| format!("member-{}", &id.to_hex()[..6]);
-    let want = format!("declared void: {}'s ban of {}", who(mo), who(carl));
+    let want = format!("cancelled {}'s ban of {}", who(mo), who(carl));
     assert_eq!(change.what, want);
     assert!(matches!(undo, Undo::Never(_)));
 }

@@ -2332,12 +2332,12 @@ export class MockBackend {
     if (!ban?.by || !line) throw new Error('nobody banned them');
     const by = this.member(c, ban.by);
     ban.void = true;
-    line.detail = '(declared void by the owner)';
+    line.detail = '(cancelled by the owner)';
     m.role = 'member';
     m.banned = false;
     c.bans.delete(id);
     const whose = by === c.me ? 'your' : `${this.person(by, c.me).name}'s`;
-    this.note(c, owner, `declared ${whose} ban of`, m, 'void');
+    this.note(c, owner, `cancelled ${whose} ban of`, m, '');
     this.happens(c, { kind: 'declared_void', was: 'ban' }, m, owner);
     c.happened[c.happened.length - 1].signed_by = by.person.id;
     this.memberChanged(c, m);

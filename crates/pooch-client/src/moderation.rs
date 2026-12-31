@@ -66,7 +66,7 @@ fn role_change(from: CoreRole, to: CoreRole) -> String {
 
 /// The end of a line about something that doesn't count any more.
 fn marked_void(detail: &str) -> String {
-    let mark = "(declared void by the owner)";
+    let mark = "(cancelled by the owner)";
     if detail.is_empty() {
         mark.into()
     } else {
@@ -74,10 +74,10 @@ fn marked_void(detail: &str) -> String {
     }
 }
 
-/// "Bob's ban of", and "void": what stands around the person it was about,
-/// after whoever declared it. `signer`: who had done it, as this device
+/// "cancelled Bob's ban of": what stands before the person it was about,
+/// after whoever cancelled it. `signer`: who had done it, as this device
 /// calls them; `own`: that was the one who declares it void.
-fn declared_void(was: Undone, signer: &str, own: bool) -> (String, String) {
+fn declared_void(was: Undone, signer: &str, own: bool) -> String {
     let whose = match (signer, own) {
         ("you", true) => "your own".into(),
         ("you", false) => "your".into(),
@@ -90,7 +90,7 @@ fn declared_void(was: Undone, signer: &str, own: bool) -> (String, String) {
         Undone::Role(_) if own && signer != "you" => "the lower role that they gave".into(),
         Undone::Role(_) => format!("the lower role that {signer} gave"),
     };
-    (format!("declared {what}"), "void".into())
+    format!("cancelled {what}")
 }
 
 fn log_entry(core: &MemberCore, l: &LogLine) -> ModLogEntry {
@@ -100,7 +100,8 @@ fn log_entry(core: &MemberCore, l: &LogLine) -> ModLogEntry {
             ModAction::DeclaredVoid { entry, by, was } => {
                 // (One entry can make several void.)
                 id = format!("{id}:{}", hex(&entry));
-                declared_void(was, &core.who(&by), by == l.by)
+                let action = declared_void(was, &core.who(&by), by == l.by);
+                (action, String::new())
             }
             ModAction::Removed => ("removed".to_string(), String::new()),
             ModAction::Banned => ("banned".into(), String::new()),
@@ -534,45 +535,42 @@ mod tests {
 
     #[test]
     fn a_void_says_whose_ban_of_whom() {
-        let says = |was, signer, own| {
-            let (action, detail) = declared_void(was, signer, own);
-            format!("Ana {action} Mal {detail}")
-        };
+        let says = |was, signer, own| format!("Ana {} Mal", declared_void(was, signer, own));
         let role = Undone::Role(CoreRole::Member);
         for (is, want) in [
             (
                 says(Undone::Ban, "Bob", false),
-                "Ana declared Bob's ban of Mal void",
+                "Ana cancelled Bob's ban of Mal",
             ),
             (
                 says(Undone::Ban, "you", false),
-                "Ana declared your ban of Mal void",
+                "Ana cancelled your ban of Mal",
             ),
             (
                 says(Undone::Ban, "Ana", true),
-                "Ana declared their own ban of Mal void",
+                "Ana cancelled their own ban of Mal",
             ),
             (
                 says(Undone::Ban, "you", true),
-                "Ana declared your own ban of Mal void",
+                "Ana cancelled your own ban of Mal",
             ),
             (
                 says(Undone::Removal, "Bob", false),
-                "Ana declared Bob's removal of Mal void",
+                "Ana cancelled Bob's removal of Mal",
             ),
             (
                 says(role, "Bob", false),
-                "Ana declared the lower role that Bob gave Mal void",
+                "Ana cancelled the lower role that Bob gave Mal",
             ),
             (
                 says(role, "Ana", true),
-                "Ana declared the lower role that they gave Mal void",
+                "Ana cancelled the lower role that they gave Mal",
             ),
         ] {
             assert_eq!(is, want);
         }
-        assert_eq!(marked_void(""), "(declared void by the owner)");
-        assert_eq!(marked_void("a mod"), "a mod (declared void by the owner)");
+        assert_eq!(marked_void(""), "(cancelled by the owner)");
+        assert_eq!(marked_void("a mod"), "a mod (cancelled by the owner)");
     }
 
     /// The window goes by these words.

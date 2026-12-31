@@ -44,16 +44,16 @@ describe('the words', () => {
     const word = (was: 'ban' | 'removal' | 'role', by: Person, signed_by: Person, who = sam) =>
       say({ ...line({ kind: 'declared_void', was }, who, by), signed_by });
     const bob = person('Bob');
-    expect(word('ban', ana, bob)).toBe("Ana declared Bob's ban of Sam void");
-    expect(word('removal', ana, bob)).toBe("Ana declared Bob's removal of Sam void");
-    expect(word('role', ana, bob)).toBe('Ana declared the lower role that Bob gave Sam void');
-    expect(word('ban', ana, bob, you)).toBe("Ana declared Bob's ban of you void");
-    expect(word('ban', ana, you)).toBe('Ana declared your ban of Sam void');
-    expect(word('ban', you, you)).toBe('You declared your own ban of Sam void');
-    expect(word('ban', ana, ana)).toBe('Ana declared their own ban of Sam void');
-    expect(word('role', ana, ana)).toBe('Ana declared the lower role that they gave Sam void');
-    expect(word('role', ana, you)).toBe('Ana declared the lower role that you gave Sam void');
-    expect(say({ ...line({ kind: 'banned' }, sam, bob), void: true })).toBe('Bob banned Sam (declared void by the owner)');
+    expect(word('ban', ana, bob)).toBe("Ana cancelled Bob's ban of Sam");
+    expect(word('removal', ana, bob)).toBe("Ana cancelled Bob's removal of Sam");
+    expect(word('role', ana, bob)).toBe('Ana cancelled the lower role that Bob gave Sam');
+    expect(word('ban', ana, bob, you)).toBe("Ana cancelled Bob's ban of you");
+    expect(word('ban', ana, you)).toBe('Ana cancelled your ban of Sam');
+    expect(word('ban', you, you)).toBe('You cancelled your own ban of Sam');
+    expect(word('ban', ana, ana)).toBe('Ana cancelled their own ban of Sam');
+    expect(word('role', ana, ana)).toBe('Ana cancelled the lower role that they gave Sam');
+    expect(word('role', ana, you)).toBe('Ana cancelled the lower role that you gave Sam');
+    expect(say({ ...line({ kind: 'banned' }, sam, bob), void: true })).toBe('Bob banned Sam (cancelled by the owner)');
   });
 });
 
@@ -85,7 +85,7 @@ describe('the place', () => {
   it('says so when one of those folded is a void', () => {
     const lines = [joined(31), joined(32), line({ kind: 'declared_void', was: 'ban' }, person('x'), person('y'), 33)];
     expect(placeLines(msgs, lines).after.get('m30')?.[0].folded).toBe(
-      '3 changes to who is here, with something declared void by the owner',
+      '3 changes to who is here, and the owner cancelled something',
     );
   });
 });
@@ -149,7 +149,7 @@ describe('on screen', () => {
     await t.waitFor(() => expect(t.said()).toEqual([]));
   });
 
-  it('a ban that is declared void stays, marked, with a line about that', async () => {
+  it('a ban that is cancelled stays, marked, with a line about that', async () => {
     const t = await start();
     const ana = t.id('Ana');
     t.backend.memberBanned(t.id('Sam'), { by: ana });
@@ -157,8 +157,8 @@ describe('on screen', () => {
     t.backend.declaresVoid(t.id('Sam'));
     await t.waitFor(() => expect(t.said()).toHaveLength(2));
     // (There are two Anas: her ID is there too, after a space.)
-    expect(t.said()[0]).toMatch(/^Ana.* banned Sam.* \(declared void by the owner\)/);
-    expect(t.said()[1]).toMatch(/^You declared Ana.*'s ban of Sam.* void/);
+    expect(t.said()[0]).toMatch(/^Ana.* banned Sam.* \(cancelled by the owner\)/);
+    expect(t.said()[1]).toMatch(/^You cancelled Ana.*'s ban of Sam/);
     expect(t.app.communities[t.cid].members.find((m) => m.person.name === 'Sam')?.role).not.toBe('removed');
   });
 

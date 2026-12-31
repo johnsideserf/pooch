@@ -19,7 +19,7 @@ export type Part = string | { person: Person };
 /** The sentence: "Ana banned Sam". `me`: your own ID, for "You". */
 export function lineParts(l: PeopleLine, me: string | null): Part[] {
   const [first, ...rest] = parts(l, me);
-  const mark = l.void ? [' (declared void by the owner)'] : [];
+  const mark = l.void ? [' (cancelled by the owner)'] : [];
   return [first === 'you' ? 'You' : first, ...rest, ...mark];
 }
 
@@ -50,10 +50,10 @@ function parts(l: PeopleLine, me: string | null): Part[] {
       const yours = !!signer && signer.id === me;
       if (l.what.was === 'role') {
         const they: Part = yours ? 'you' : own ? 'they' : signer ? { person: signer } : 'somebody';
-        return [...by, ' declared the lower role that ', they, ' gave ', who, ' void'];
+        return [...by, ' cancelled the lower role that ', they, ' gave ', who];
       }
       const whose: Part[] = yours ? [own ? 'your own' : 'your'] : own ? ['their own'] : signer ? [{ person: signer }, "'s"] : ["somebody's"];
-      return [...by, ' declared ', ...whose, ` ${l.what.was} of `, who, ' void'];
+      return [...by, ' cancelled ', ...whose, ` ${l.what.was} of `, who];
     }
   }
 }
@@ -77,7 +77,7 @@ function fold(lines: PeopleLine[]): Lines[] {
       ? lines.some((l) => l.who.is_agent)
         ? `${people} joined`
         : `${people} people joined`
-      : `${lines.length} changes to who is here${word ? ', with something declared void by the owner' : ''}`;
+      : `${lines.length} changes to who is here${word ? ', and the owner cancelled something' : ''}`;
   return [{ id: lines[0].id, lines, folded }];
 }
 
