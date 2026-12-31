@@ -93,4 +93,28 @@ for (const theme of ['dark', 'light'] as const) {
     await page.mouse.move(0, 0);
     await page.screenshot({ path: `${DIR}people-lines-open-${theme}.png` });
   });
+
+  test(`a ban declared void, ${theme}`, async ({ page }) => {
+    await page.clock.setSystemTime(new Date(2026, 11, 21, 20, 12));
+    await openSeeded(page, `/?theme=${theme}`);
+    await happen(page);
+    await expect(line(page, /banned Dave/)).toBeVisible();
+    await page.evaluate(() => {
+      const m = window.__poochMock!;
+      const c = m.communities.get(m.order[0])!;
+      m.declaresVoid(c.members.find((x) => x.profile_name === 'Dave')!.person.id);
+    });
+    await expect(line(page, /Sam.*banned Dave.*\(declared void by the owner\)/)).toBeVisible();
+    await expect(line(page, /You declared Sam.*'s ban of Dave.* void/)).toBeVisible();
+    await page.locator('.scroller').evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: `${DIR}people-lines-void-${theme}.png` });
+
+    await page.getByRole('button', { name: 'Pack', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Moderation log' }).click();
+    const rows = page.getByRole('dialog').getByRole('listitem');
+    await expect(rows.nth(0)).toContainText(/declared Sam's ban of\s+Dave.*void/);
+    await expect(rows.nth(1)).toContainText(/banned\s+Dave.*\(declared void by the owner\)/);
+    await page.screenshot({ path: `${DIR}moderation-log-void-${theme}.png` });
+  });
 }

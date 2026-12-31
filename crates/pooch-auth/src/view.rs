@@ -814,7 +814,20 @@ impl MembershipView {
             identity_exists: &exists,
             agent_of: &agent_of,
         })
-        .map(|_| ())
+        .map(|_| ())?;
+        if let Body::Void(b) = body {
+            // (What it can list never changes, so the resolver looks at that
+            // before anybody's permission.)
+            let fits = |id: &&EntryId| {
+                let n = self.graph.idx(id);
+                n.and_then(|n| self.checked_body(n))
+                    .is_some_and(crate::rules::can_be_void)
+            };
+            if let Some(bad) = b.entries.iter().find(|id| !fits(id)) {
+                return Err(Reason::NotVoidable(*bad));
+            }
+        }
+        Ok(())
     }
 
     /// The resolver's output, for the moderation log.

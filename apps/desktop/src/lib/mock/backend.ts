@@ -131,7 +131,16 @@ interface Community {
   /** The moderation log, newest first. */
   log: ModLogEntry[];
   /** For the quiet lines; `channel` is null for the main one. */
-  happened: { id: string; ts: number; channel: string | null; what: PeopleWhat; who: string; by: string | null }[];
+  happened: {
+    id: string;
+    ts: number;
+    channel: string | null;
+    what: PeopleWhat;
+    who: string;
+    by: string | null;
+    signed_by?: string;
+    void?: boolean;
+  }[];
   /** Who banned someone, and when, by the banned person's ID. */
   bans: Map<string, { by: string; ts: number }>;
   /** Removals and bans waiting for the owner. */
@@ -1300,7 +1309,15 @@ export class MockBackend {
         const at = (id: string) => this.person(c.members.find((m) => m.person.id === id)!, c.me);
         return c.happened
           .filter((h) => (h.channel ?? main) === a.channel)
-          .map((h) => ({ id: h.id, ts: h.ts, what: h.what, who: at(h.who), by: h.by && at(h.by) }));
+          .map((h) => ({
+            id: h.id,
+            ts: h.ts,
+            what: h.what,
+            who: at(h.who),
+            by: h.by && at(h.by),
+            signed_by: h.signed_by ? at(h.signed_by) : null,
+            void: h.void ?? false,
+          }));
       }
       case 'moderation_log': {
         const c = this.c(a.community);
@@ -2301,6 +2318,29 @@ export class MockBackend {
     const m = this.member(c, id);
     const by = opts.by ? this.member(c, opts.by) : (c.members.find((x) => x.role === 'owner') ?? c.me);
     this.putOut(c, m, true, by);
+    return m;
+  }
+
+  /** The owner declares the last ban of someone (by ID) void: they are back
+   * with the role they had, here an ordinary member's. */
+  declaresVoid(id: string, opts: { community?: string } = {}) {
+    const c = this.c(opts.community ?? this.order[0]);
+    const m = this.member(c, id);
+    const owner = c.members.find((x) => x.role === 'owner') ?? c.me;
+    const ban = [...c.happened].reverse().find((h) => h.who === id && h.what.kind === 'banned');
+    const line = c.log.find((l) => l.target.id === id && l.action === 'banned');
+    if (!ban?.by || !line) throw new Error('nobody banned them');
+    const by = this.member(c, ban.by);
+    ban.void = true;
+    line.detail = '(declared void by the owner)';
+    m.role = 'member';
+    m.banned = false;
+    c.bans.delete(id);
+    const whose = by === c.me ? 'your' : `${this.person(by, c.me).name}'s`;
+    this.note(c, owner, `declared ${whose} ban of`, m, 'void');
+    this.happens(c, { kind: 'declared_void', was: 'ban' }, m, owner);
+    c.happened[c.happened.length - 1].signed_by = by.person.id;
+    this.memberChanged(c, m);
     return m;
   }
 

@@ -19,7 +19,8 @@ export type Part = string | { person: Person };
 /** The sentence: "Ana banned Sam". `me`: your own ID, for "You". */
 export function lineParts(l: PeopleLine, me: string | null): Part[] {
   const [first, ...rest] = parts(l, me);
-  return [first === 'you' ? 'You' : first, ...rest];
+  const mark = l.void ? [' (declared void by the owner)'] : [];
+  return [first === 'you' ? 'You' : first, ...rest, ...mark];
 }
 
 function parts(l: PeopleLine, me: string | null): Part[] {
@@ -43,6 +44,17 @@ function parts(l: PeopleLine, me: string | null): Part[] {
       return [...by, ' added ', who];
     case 'taken_out':
       return [...by, ' took ', who, ' out of this channel'];
+    case 'declared_void': {
+      const signer = l.signed_by;
+      const own = !!signer && signer.id === l.by?.id;
+      const yours = !!signer && signer.id === me;
+      if (l.what.was === 'role') {
+        const they: Part = yours ? 'you' : own ? 'they' : signer ? { person: signer } : 'somebody';
+        return [...by, ' declared the lower role that ', they, ' gave ', who, ' void'];
+      }
+      const whose: Part[] = yours ? [own ? 'your own' : 'your'] : own ? ['their own'] : signer ? [{ person: signer }, "'s"] : ["somebody's"];
+      return [...by, ' declared ', ...whose, ` ${l.what.was} of `, who, ' void'];
+    }
   }
 }
 
@@ -58,12 +70,14 @@ function fold(lines: PeopleLine[]): Lines[] {
   if (lines.length < FOLD_FROM) return lines.map((l) => ({ id: l.id, lines: [l], folded: null }));
   const all = (kinds: string[]) => lines.every((l) => kinds.includes(l.what.kind));
   const people = new Set(lines.map((l) => l.who.id)).size;
+  // It can bring somebody back as an admin, so it doesn't hide in here.
+  const word = lines.some((l) => l.what.kind === 'declared_void');
   const folded =
     all(['joined', 'came_back']) && people === lines.length
       ? lines.some((l) => l.who.is_agent)
         ? `${people} joined`
         : `${people} people joined`
-      : `${lines.length} changes to who is here`;
+      : `${lines.length} changes to who is here${word ? ', with something declared void by the owner' : ''}`;
   return [{ id: lines[0].id, lines, folded }];
 }
 

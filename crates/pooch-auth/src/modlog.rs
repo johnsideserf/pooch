@@ -10,9 +10,9 @@
 use pooch_wire::body::{Body, Role};
 use pooch_wire::{EntryId, IdentityId};
 
-use crate::rules::{Effect, MemberValue};
+use crate::rules::{Effect, MemberValue, Reason};
 use crate::state::{Effective, Standing};
-use crate::view::MembershipView;
+use crate::view::{MembershipView, Verdict};
 
 /// What a moderator did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,28 @@ pub enum ModAction {
     /// then on (spike 17). Done by nobody to anybody, but whoever keeps
     /// order should know.
     Recovered,
+    /// The owner declared a ban, a removal or a lower role void: it counts
+    /// as never written, and with it goes what it had undone. One for each
+    /// entry that is void because of it.
+    DeclaredVoid {
+        /// The entry that is void.
+        entry: EntryId,
+        /// Who had signed that one.
+        by: IdentityId,
+        /// What it was.
+        was: Undone,
+    },
+}
+
+/// What the owner declared void.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undone {
+    /// A ban.
+    Ban,
+    /// A removal.
+    Removal,
+    /// A role lower than the one they had.
+    Role(Role),
 }
 
 /// One moderation action.
@@ -59,11 +81,15 @@ pub struct ModEvent {
     /// Two people did this to each other while disconnected: it was held
     /// for the owner instead of taking effect.
     pub held: bool,
+    /// The owner declared it void since ([`ModAction::DeclaredVoid`]).
+    pub void: bool,
 }
 
 impl MembershipView {
     /// Every moderation action that counts, in the log's order (causes
-    /// before effects, ties by entry ID: the same on every device).
+    /// before effects, ties by entry ID: the same on every device). Also
+    /// what the owner declared void: people saw it happen, so it doesn't
+    /// vanish. (That it had ever counted isn't asked: the owner knew it.)
     pub fn moderation_events(&self) -> Vec<ModEvent> {
         let graph = self.graph();
         let mut out = Vec::new();
@@ -77,19 +103,33 @@ impl MembershipView {
                     ts: e.ts,
                     action: ModAction::Recovered,
                     held: false,
+                    void: false,
                 });
                 continue;
             }
-            let Some((facts, held)) = self.resolution().effective(n) else {
+            let effective = self.resolution().effective(n);
+            let void = self.declared_void_by(n).is_some();
+            if effective.is_none() && !void {
                 continue;
-            };
+            }
             let Some(body) = self.checked_body(n) else {
                 continue;
             };
-            let (target, action) = match (body, &facts.effect) {
+            let signed = &self.entries()[n];
+            let event = |target, action| ModEvent {
+                id: graph.id(n),
+                by: signed.author_identity(),
+                target,
+                ts: signed.entry().ts,
+                action,
+                held: effective.is_some_and(|(_, held)| held),
+                void,
+            };
+            let effect = effective.map(|(facts, _)| &facts.effect);
+            let (target, action) = match (body, effect) {
                 (Body::Ban(b), _) => (b.target, ModAction::Banned),
                 (Body::MemberRemove(b), _) => (b.target, ModAction::Removed),
-                (Body::Unban(b), Effect::Member { value, .. }) => (
+                (Body::Unban(b), Some(Effect::Member { value, .. })) => (
                     b.target,
                     if matches!(value, MemberValue::Member(_)) {
                         ModAction::Dismissed
@@ -115,17 +155,42 @@ impl MembershipView {
                         ModAction::Unmuted
                     },
                 ),
+                (Body::Void(b), _) => {
+                    let undone = b.entries.iter().filter_map(|id| self.undone(n, id));
+                    out.extend(undone.map(|(target, action)| event(target, action)));
+                    continue;
+                }
                 _ => continue,
             };
-            out.push(ModEvent {
-                id: graph.id(n),
-                by: facts.author,
-                target,
-                ts: self.entries()[n].entry().ts,
-                action,
-                held,
-            });
+            out.push(event(target, action));
         }
         out
+    }
+
+    /// The `void` that made the entry at `n` void, if one did.
+    fn declared_void_by(&self, n: usize) -> Option<EntryId> {
+        match self.verdict_at(n) {
+            Verdict::Invalid(Reason::DeclaredVoid(by)) => Some(by),
+            _ => None,
+        }
+    }
+
+    /// What the `void` at `n` did to the entry `id` that it lists, and whom
+    /// that was about. `None` if another one had done it already, or if it
+    /// couldn't be void.
+    fn undone(&self, n: usize, id: &EntryId) -> Option<(IdentityId, ModAction)> {
+        let i = self.graph().idx(id)?;
+        if self.declared_void_by(i) != Some(self.graph().id(n)) {
+            return None;
+        }
+        let (target, was) = match self.checked_body(i)? {
+            Body::Ban(b) => (b.target, Undone::Ban),
+            Body::MemberRemove(b) => (b.target, Undone::Removal),
+            Body::RoleSet(b) => (b.target, Undone::Role(b.role)),
+            _ => return None,
+        };
+        let by = self.entries()[i].author_identity();
+        let entry = *id;
+        Some((target, ModAction::DeclaredVoid { entry, by, was }))
     }
 }

@@ -44,6 +44,8 @@ const _: () = assert!(MAX_OWN + MAX_OTHERS <= pooch_wire::MAX_CITED);
 const _: () = assert!(MAX_TIED < pooch_wire::MAX_CITED);
 /// The longest line of text taken from a server.
 const MAX_TEXT: usize = 300;
+/// So many of the bans in one `void` are named, or the line would be cut.
+const MAX_VOIDS: usize = 2;
 
 /// The report.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +103,7 @@ fn name_of(state: &CommunityState, id: &IdentityId) -> String {
 
 /// What an entry did, in plain words. `None` for what isn't worth telling.
 fn describe(
+    view: &MembershipView,
     state: &CommunityState,
     e: &SignedEntry,
     devices: &BTreeSet<PublicKey>,
@@ -146,6 +149,32 @@ fn describe(
         Body::AgentMute(b) => format!("unmuted the agent {}", name(&b.agent)),
         Body::AgentCap(b) => format!("changed what the agent {} may do", name(&b.agent)),
         Body::MemberAdd(b) => format!("added {}", name(&b.identity)),
+        Body::Void(b) => {
+            // Ones that can't be found, or can't be void, aren't in one that
+            // counts.
+            let one = |id: &EntryId| {
+                let x = &view.entries()[view.graph().idx(id)?];
+                let by = x.author_identity();
+                let mine = by == e.author_identity();
+                let whose = if mine {
+                    "your".into()
+                } else {
+                    format!("{}'s", name(&by))
+                };
+                Some(match Body::decode(x.entry().kind, &x.entry().body).ok()? {
+                    Body::Ban(b) => format!("{whose} ban of {}", name(&b.target)),
+                    Body::MemberRemove(b) => format!("{whose} removal of {}", name(&b.target)),
+                    Body::RoleSet(b) => format!("{whose} lower role for {}", name(&b.target)),
+                    _ => return None,
+                })
+            };
+            let said: Vec<String> = b.entries.iter().filter_map(one).take(MAX_VOIDS).collect();
+            let more = match b.entries.len().saturating_sub(said.len()) {
+                0 => String::new(),
+                n => format!(", and {n} more"),
+            };
+            format!("declared void: {}{more}", said.join(", "))
+        }
         _ => return None,
     })
 }
@@ -250,7 +279,7 @@ pub(crate) fn changes(view: &MembershipView, identity: &IdentityId) -> Vec<Told>
             id: e.id(),
             when: f.ts,
             device: f.device,
-            what: plain(&describe(&state, e, &devices, &names_before)?),
+            what: plain(&describe(view, &state, e, &devices, &names_before)?),
         })
     };
     let counted = view.entries().iter();

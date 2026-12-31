@@ -502,6 +502,108 @@ fn what_was_known_then_is_what_somebody_had() {
     assert!(said.iter().all(|n| *n > 100), "{said:?}");
 }
 
+/// Somebody can come back with the role they had, and everybody sees why:
+/// the owner's word has a line for each entry that it made void, in both
+/// lists, and what it made void keeps its own.
+#[test]
+fn a_void_is_in_the_list_of_what_moderators_did() {
+    let (mut log, owner, alice, bob, carol, head) = community();
+    let ban = log.ban(&bob, &carol, &[head]);
+    let down = log.role(&bob, &alice, Role::Member, &[ban]);
+    let up = log.role(&bob, &carol, Role::Mod, &[down]);
+    let void = log.void(&owner, &[ban, down], &[up]);
+    let view = log.view();
+    let done = view.moderation_events();
+    let told = view.people_events();
+    for (entry, whom) in [(ban, carol.id), (down, alice.id)] {
+        let his = done.iter().find(|e| e.id == entry);
+        let his = his.expect("what it was about keeps its line");
+        assert_eq!((his.by, his.target, his.void), (bob.id, whom, true));
+        let line = told.iter().find(|e| (e.id, e.who) == (entry, whom));
+        assert!(line.is_some_and(|e| e.void && e.by == bob.id));
+        let was = if entry == ban {
+            Undone::Ban
+        } else {
+            Undone::Role(Role::Member)
+        };
+        let by = bob.id;
+        let word = done.iter().find(|e| (e.id, e.target) == (void, whom));
+        assert!(word.is_some_and(|e| {
+            e.by == owner.id && !e.void && e.action == ModAction::DeclaredVoid { entry, by, was }
+        }));
+        let word = told.iter().find(|e| (e.id, e.who) == (void, whom));
+        assert!(word.is_some_and(|e| {
+            e.by == owner.id && !e.void && e.what == Happening::DeclaredVoid { entry, by, was }
+        }));
+    }
+    // Nobody left and came back, by these lines.
+    assert!(told.iter().all(|e| e.what != Happening::CameBack));
+}
+
+/// Two say the same: that has one line. One that doesn't count has none, and
+/// neither has what it lists a mark.
+#[test]
+fn only_a_void_that_did_something_has_a_line() {
+    let (mut log, owner, _alice, bob, carol, head) = community();
+    let ban = log.ban(&bob, &carol, &[head]);
+    let by_bob = log.void(&bob, &[ban], &[ban]);
+    let done = log.view().moderation_events();
+    assert!(done.iter().all(|e| e.id != by_bob && !e.void));
+    log.void(&owner, &[ban], &[ban]);
+    log.void(&owner, &[ban], &[ban]);
+    let view = log.view();
+    let done = view.moderation_events();
+    let words = done
+        .iter()
+        .filter(|e| matches!(e.action, ModAction::DeclaredVoid { .. }));
+    assert_eq!(words.count(), 1);
+}
+
+/// Somebody who comes back can have kept a ban from before. Nothing attacks
+/// it any more, so it would count when it comes in later, and nobody could
+/// have seen it before the `void`. Whoever takes the role away and gives it
+/// again right after the `void` is safe from that: the first has seen
+/// everything, so what is brought later crosses it.
+#[test]
+fn what_was_held_back_falls() {
+    for careful in [false, true] {
+        let (mut log, owner, alice, bob, carol, head) = community();
+        let den = log.channel(&alice, "den", &[head]);
+        let ban = log.ban(&bob, &alice, &[head]);
+        let mut on = log.void(&owner, &[ban], &[den, ban]);
+        if careful {
+            on = log.role(&owner, &alice, Role::Member, &[on]);
+            on = log.role(&owner, &alice, Role::Admin, &[on]);
+        }
+        let held_back = log.ban(&alice, &carol, &[head]);
+        let view = log.view();
+        assert_eq!(view.verdict(&on), Some(Verdict::Valid));
+        assert_eq!(view.verdict(&den), Some(Verdict::Valid), "her work stays");
+        let counts = view.verdict(&held_back) == Some(Verdict::Valid);
+        assert_eq!(counts, !careful);
+        assert_eq!(role_in(&log, &alice), Some(Role::Admin));
+        assert_eq!(role_in(&log, &carol).is_some(), careful);
+    }
+}
+
+/// An app hears why before it signs, and not only that it wouldn't count.
+#[test]
+fn check_new_knows_what_cant_be_void() {
+    let (mut log, owner, alice, bob, carol, head) = community();
+    let up = log.role(&owner, &carol, Role::Admin, &[head]);
+    let ban = log.ban(&bob, &alice, &[up]);
+    let view = log.view();
+    let ask = |who: &Who, entries: Vec<EntryId>| {
+        view.check_new(&who.id, &who.key.public(), &Body::Void(Void { entries }))
+    };
+    let not_here = Hash([7; 32]);
+    assert_eq!(ask(&owner, vec![ban]), Ok(()));
+    assert_eq!(ask(&owner, vec![up]), Err(Reason::NotVoidable(up)));
+    let both = ask(&owner, vec![ban, not_here]);
+    assert_eq!(both, Err(Reason::NotVoidable(not_here)));
+    assert_eq!(ask(&bob, vec![ban]), Err(Reason::InsufficientRank));
+}
+
 /// Random histories with voids, by the owner and by others: the same answer
 /// as the slow way, in any order and however they come in, and to a server
 /// about what somebody knew.

@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use pooch_auth::{CommunityState, ModAction, PendingBan};
+use pooch_auth::{CommunityState, ModAction, PendingBan, Undone};
 use pooch_core::CoreError;
 use pooch_core::cleanup::{Progress, ProgressState, Window};
 use pooch_core::member::MemberCore;
@@ -64,9 +64,44 @@ fn role_change(from: CoreRole, to: CoreRole) -> String {
     format!("{to} (before: {})", role_words(from))
 }
 
+/// The end of a line about something that doesn't count any more.
+fn marked_void(detail: &str) -> String {
+    let mark = "(declared void by the owner)";
+    if detail.is_empty() {
+        mark.into()
+    } else {
+        format!("{detail} {mark}")
+    }
+}
+
+/// "Bob's ban of", and "void": what stands around the person it was about,
+/// after whoever declared it. `signer`: who had done it, as this device
+/// calls them; `own`: that was the one who declares it void.
+fn declared_void(was: Undone, signer: &str, own: bool) -> (String, String) {
+    let whose = match (signer, own) {
+        ("you", true) => "your own".into(),
+        ("you", false) => "your".into(),
+        (_, true) => "their own".into(),
+        (name, false) => format!("{name}'s"),
+    };
+    let what = match was {
+        Undone::Ban => format!("{whose} ban of"),
+        Undone::Removal => format!("{whose} removal of"),
+        Undone::Role(_) if own && signer != "you" => "the lower role that they gave".into(),
+        Undone::Role(_) => format!("the lower role that {signer} gave"),
+    };
+    (format!("declared {what}"), "void".into())
+}
+
 fn log_entry(core: &MemberCore, l: &LogLine) -> ModLogEntry {
+    let mut id = hex(&l.id);
     let (action, mut detail) = match l.what {
         What::Action { action, .. } => match action {
+            ModAction::DeclaredVoid { entry, by, was } => {
+                // (One entry can make several void.)
+                id = format!("{id}:{}", hex(&entry));
+                declared_void(was, &core.who(&by), by == l.by)
+            }
             ModAction::Removed => ("removed".to_string(), String::new()),
             ModAction::Banned => ("banned".into(), String::new()),
             ModAction::Unbanned => ("lifted the ban on".into(), String::new()),
@@ -91,8 +126,11 @@ fn log_entry(core: &MemberCore, l: &LogLine) -> ModLogEntry {
     if matches!(l.what, What::Action { held: true, .. }) {
         detail = "(both did it at once, so it was left to the owner)".into();
     }
+    if matches!(l.what, What::Action { void: true, .. }) {
+        detail = marked_void(&detail);
+    }
     ModLogEntry {
-        id: hex(&l.id),
+        id,
         ts: l.ts,
         by: person(core, &l.by),
         action,
@@ -492,6 +530,64 @@ mod tests {
         assert_eq!(l(&["Ana"]), "Ana");
         assert_eq!(l(&["Ana", "Ben"]), "Ana and Ben");
         assert_eq!(l(&["Ana", "Ben", "Cleo"]), "Ana, Ben and Cleo");
+    }
+
+    #[test]
+    fn a_void_says_whose_ban_of_whom() {
+        let says = |was, signer, own| {
+            let (action, detail) = declared_void(was, signer, own);
+            format!("Ana {action} Mal {detail}")
+        };
+        let role = Undone::Role(CoreRole::Member);
+        for (is, want) in [
+            (
+                says(Undone::Ban, "Bob", false),
+                "Ana declared Bob's ban of Mal void",
+            ),
+            (
+                says(Undone::Ban, "you", false),
+                "Ana declared your ban of Mal void",
+            ),
+            (
+                says(Undone::Ban, "Ana", true),
+                "Ana declared their own ban of Mal void",
+            ),
+            (
+                says(Undone::Ban, "you", true),
+                "Ana declared your own ban of Mal void",
+            ),
+            (
+                says(Undone::Removal, "Bob", false),
+                "Ana declared Bob's removal of Mal void",
+            ),
+            (
+                says(role, "Bob", false),
+                "Ana declared the lower role that Bob gave Mal void",
+            ),
+            (
+                says(role, "Ana", true),
+                "Ana declared the lower role that they gave Mal void",
+            ),
+        ] {
+            assert_eq!(is, want);
+        }
+        assert_eq!(marked_void(""), "(declared void by the owner)");
+        assert_eq!(marked_void("a mod"), "a mod (declared void by the owner)");
+    }
+
+    /// The window goes by these words.
+    #[test]
+    fn a_void_reaches_the_window_as_it_expects_it() {
+        use crate::types::{PeopleWhat, Undone};
+        for (was, word) in [
+            (Undone::Ban, "ban"),
+            (Undone::Removal, "removal"),
+            (Undone::Role, "role"),
+        ] {
+            let sent = serde_json::to_value(PeopleWhat::DeclaredVoid { was }).unwrap();
+            let want = serde_json::json!({ "kind": "declared_void", "was": word });
+            assert_eq!(sent, want);
+        }
     }
 
     #[test]

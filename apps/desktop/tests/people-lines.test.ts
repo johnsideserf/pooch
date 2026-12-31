@@ -39,6 +39,22 @@ describe('the words', () => {
     expect(say(line({ kind: 'joined' }, you))).toBe('You joined');
     expect(say(line({ kind: 'unbanned' }, you, ana))).toBe('Ana lifted your ban');
   });
+
+  it('a void names whose ban of whom, and the ban keeps its line', () => {
+    const word = (was: 'ban' | 'removal' | 'role', by: Person, signed_by: Person, who = sam) =>
+      say({ ...line({ kind: 'declared_void', was }, who, by), signed_by });
+    const bob = person('Bob');
+    expect(word('ban', ana, bob)).toBe("Ana declared Bob's ban of Sam void");
+    expect(word('removal', ana, bob)).toBe("Ana declared Bob's removal of Sam void");
+    expect(word('role', ana, bob)).toBe('Ana declared the lower role that Bob gave Sam void');
+    expect(word('ban', ana, bob, you)).toBe("Ana declared Bob's ban of you void");
+    expect(word('ban', ana, you)).toBe('Ana declared your ban of Sam void');
+    expect(word('ban', you, you)).toBe('You declared your own ban of Sam void');
+    expect(word('ban', ana, ana)).toBe('Ana declared their own ban of Sam void');
+    expect(word('role', ana, ana)).toBe('Ana declared the lower role that they gave Sam void');
+    expect(word('role', ana, you)).toBe('Ana declared the lower role that you gave Sam void');
+    expect(say({ ...line({ kind: 'banned' }, sam, bob), void: true })).toBe('Bob banned Sam (declared void by the owner)');
+  });
 });
 
 describe('the place', () => {
@@ -64,6 +80,13 @@ describe('the place', () => {
     expect(p.after.get('m20')?.map((g) => g.folded)).toEqual(['3 people joined']);
     const mixed = [joined(31), line({ kind: 'banned' }, person('x'), person('y'), 32), joined(33)];
     expect(placeLines(msgs, mixed).after.get('m30')?.[0].folded).toBe('3 changes to who is here');
+  });
+
+  it('says so when one of those folded is a void', () => {
+    const lines = [joined(31), joined(32), line({ kind: 'declared_void', was: 'ban' }, person('x'), person('y'), 33)];
+    expect(placeLines(msgs, lines).after.get('m30')?.[0].folded).toBe(
+      '3 changes to who is here, with something declared void by the owner',
+    );
   });
 });
 
@@ -124,6 +147,19 @@ describe('on screen', () => {
     await t.waitFor(() => expect(t.said()[0]).toMatch(/^Neighbour/));
     t.backend.neverHappened();
     await t.waitFor(() => expect(t.said()).toEqual([]));
+  });
+
+  it('a ban that is declared void stays, marked, with a line about that', async () => {
+    const t = await start();
+    const ana = t.id('Ana');
+    t.backend.memberBanned(t.id('Sam'), { by: ana });
+    await t.waitFor(() => expect(t.said()).toHaveLength(1));
+    t.backend.declaresVoid(t.id('Sam'));
+    await t.waitFor(() => expect(t.said()).toHaveLength(2));
+    // (There are two Anas: her ID is there too, after a space.)
+    expect(t.said()[0]).toMatch(/^Ana.* banned Sam.* \(declared void by the owner\)/);
+    expect(t.said()[1]).toMatch(/^You declared Ana.*'s ban of Sam.* void/);
+    expect(t.app.communities[t.cid].members.find((m) => m.person.name === 'Sam')?.role).not.toBe('removed');
   });
 
   it('being added to a channel for some shows there only', async () => {

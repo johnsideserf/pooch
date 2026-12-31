@@ -3,6 +3,7 @@
 //! rule. What was written meanwhile stays closed to them where the community
 //! shows newcomers nothing from before they came.
 
+use pooch_auth::{Reason, Undone, Verdict};
 use pooch_wire::body::Void;
 
 use super::*;
@@ -153,6 +154,129 @@ fn from_join_hides_what_was_said_during_a_ban_that_fell() {
             "{who} reads what was said meanwhile"
         );
     }
+}
+
+/// Whoever keeps order sees it in their list, and whoever signed it in the
+/// list of what their devices did: that is where a stolen device's shows.
+#[test]
+fn a_void_is_in_the_lists_of_everybody_who_looks() {
+    let mut t = town(1034, &["ann", "mo", "carl"]);
+    let (mo, carl, owner) = (t.id("mo"), t.id("carl"), t.id("owner"));
+    t.core("mo").ban_member(carl, PLAIN).unwrap();
+    t.put_out("carl");
+    t.settle();
+    let ban = t.ban_of("carl");
+    let void = t.void(&[ban]);
+    let log = t.core("ann").moderation_log().unwrap();
+    let line = |id| log.iter().find(|l| l.id == id).expect("a line");
+    let action = |action, void| What::Action {
+        action,
+        held: false,
+        void,
+    };
+    assert_eq!((line(ban).by, line(ban).target), (mo, carl));
+    assert_eq!(line(ban).what, action(ModAction::Banned, true));
+    let word = ModAction::DeclaredVoid {
+        entry: ban,
+        by: mo,
+        was: Undone::Ban,
+    };
+    assert_eq!((line(void).by, line(void).target), (owner, carl));
+    assert_eq!(line(void).what, action(word, false));
+
+    let changes = t.core("owner").my_changes();
+    let (change, undo) = changes.iter().find(|(c, _)| c.id == void).expect("listed");
+    let who = |id: IdentityId| format!("member-{}", &id.to_hex()[..6]);
+    let want = format!("declared void: {}'s ban of {}", who(mo), who(carl));
+    assert_eq!(change.what, want);
+    assert!(matches!(undo, Undo::Never(_)));
+}
+
+/// Two banned him at once, and one of that is void: the list of who is
+/// banned names the other one.
+#[test]
+fn whose_ban_stands_is_in_the_list() {
+    for (seed, gone, stands) in [(1035, "ann", "mo"), (1036, "mo", "ann")] {
+        let mut t = town(seed, &["ann", "mo", "carl"]);
+        let carl = t.id("carl");
+        t.cut("ann");
+        t.core("ann").ban_member(carl, PLAIN).unwrap();
+        t.core("mo").ban_member(carl, PLAIN).unwrap();
+        t.put_out("carl");
+        t.c.reconnect("ann");
+        t.settle();
+        let by = t.id(gone);
+        let all = t.core("owner").moderation_log().unwrap();
+        let ban = all.iter().find(|l| l.by == by && l.target == carl);
+        let ban = ban.expect("a ban").id;
+        t.void(&[ban]);
+        let banned = t.core("owner").banned();
+        assert_eq!(banned.len(), 1);
+        assert_eq!(banned[0].by, Some(t.id(stands)), "{gone}'s is void");
+    }
+}
+
+/// Mal was banned as if from before he made a channel. The owner wants the
+/// channel back and not Mal: the ban is lifted, he is banned anew, and only
+/// then the old ban is declared void. Every entry passes the server's door,
+/// Mal is in at no moment, and what he held back falls with the new ban.
+#[test]
+fn his_work_comes_back_without_him() {
+    let mut t = town(1037, &["ann", "mal", "bob"]);
+    let (mal, bob) = (t.id("mal"), t.id("bob"));
+    t.core("owner").set_role(mal, Role::Admin).unwrap();
+    t.settle();
+    // Signed now, and kept.
+    let held_back = {
+        let core = t.core("mal");
+        let (store, key) = (core.store(), &core.profile().device);
+        let seq = store.max_seq(&key.public()) + 1000;
+        let ban = Body::Ban(pooch_wire::body::Ban {
+            target: bob,
+            reason: None,
+        });
+        crate::entries::membership_entry(store, key, core.identity(), seq, &ban, 1)
+    };
+    t.cut("ann");
+    let den = t.core("mal").create_channel("den", false).unwrap();
+    t.c.run_until(MAX, |c| c.host.store().contains(&den))
+        .unwrap();
+    t.core("ann").ban_member(mal, PLAIN).unwrap();
+    t.c.reconnect("ann");
+    t.put_out("mal");
+    t.settle();
+    let host = |t: &Town| t.c.host.store().membership().state();
+    assert!(
+        !host(&t).channels.contains_key(&den),
+        "it fell with the ban"
+    );
+    let old = t.ban_of("mal");
+
+    // He is banned, so nobody can ban him once more just like that.
+    assert!(t.core("owner").ban_member(mal, PLAIN).is_err());
+    t.core("owner").unban_member(mal).unwrap();
+    t.settle();
+    assert!(!host(&t).is_member(&mal), "after the unban");
+    t.core("owner").ban_member(mal, PLAIN).unwrap();
+    t.settle();
+    assert!(!host(&t).is_member(&mal), "after the new ban");
+    let new = t.ban_of("mal");
+    assert_ne!(old, new);
+    let void = t.void(&[old]);
+    assert!(host(&t).is_banned(&mal), "after the void");
+    assert!(host(&t).channels.contains_key(&den), "his work is back");
+    for id in [new, void] {
+        assert!(t.accepted_anywhere(&id));
+    }
+
+    t.c.host.take_in(held_back.bytes()).unwrap();
+    t.settle();
+    assert!(host(&t).is_member(&bob));
+    assert_eq!(
+        t.c.host.store().membership().verdict(&held_back.id()),
+        Some(Verdict::Invalid(Reason::ConcurrentRemoval(new)))
+    );
+    t.agree();
 }
 
 /// In a direct message nobody is ever given what was written before their

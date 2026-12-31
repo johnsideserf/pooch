@@ -51,7 +51,7 @@ pub use content::{
     AgentAccess, ContentCheck, ContentFlag, ContentReason, ContentVerdict, agent_access,
     default_agent_cap, effective_agent_caps,
 };
-pub use modlog::{ModAction, ModEvent};
+pub use modlog::{ModAction, ModEvent, Undone};
 pub use people::{Happening, PeopleEvent};
 pub use pooch_identity::{CodeError, CodeText, GROUPS as CODE_GROUPS, RecoveryCode};
 pub use recovery::puts_out_or_demotes;
