@@ -341,7 +341,7 @@ fn same(new: &MembershipView, old: &Before, entries: &[SignedEntry], d: &mut Dic
 /// How many histories: more with `PROPTEST_CASES`.
 fn cases() -> u64 {
     let given = std::env::var("PROPTEST_CASES").ok();
-    given.and_then(|v| v.parse().ok()).unwrap_or(48) * 10
+    given.and_then(|v| v.parse().ok()).unwrap_or(150) * 10
 }
 
 fn first_case() -> u64 {

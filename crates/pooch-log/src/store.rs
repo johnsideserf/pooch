@@ -579,6 +579,9 @@ impl CommunityStore {
                 thread: f.log,
                 channel: *channel,
             }
+        } else if self.location.contains_key(&f.log) {
+            // Something else, for good: nothing to wait for.
+            return Err(InsertError::NotALog(f.log));
         } else {
             // The channel_create or thread_open that makes this log.
             return Err(InsertError::MissingDependencies(vec![f.log]));
