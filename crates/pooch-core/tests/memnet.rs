@@ -403,9 +403,10 @@ fn an_owner_who_lost_their_statements_uses_no_number_twice() {
     let file = core.profile().dir().join("statements.kv");
     std::fs::write(&file, b"").unwrap();
     c.restart("owner").unwrap();
-    // (It signs nothing before it was connected for a moment.)
-    (0..150).for_each(|_| c.step().unwrap());
+    // Alone, it can't know what it had stated, and signs nothing. It does
+    // after it was connected for a moment.
     alone(&mut c, "Olive");
+    (0..150).for_each(|_| c.step().unwrap());
     alone(&mut c, "Ollie");
     let last = c.host.store().latest_statement_of(&me).unwrap().seq;
     assert!(last > said, "{last} after {said}");

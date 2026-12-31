@@ -79,10 +79,10 @@ that has a boundary pair `(B, A)` for `y` says:
 3. `A` covers both: a **tie**. This chain saw both in one step (for
    example, it was offline and caught up on both at once), so it says
    nothing about their order.
-4. A head that `B` or `A` lists for `E`'s log or for the membership log is
-   not stored here, `A`'s predecessor isn't held, or `A` doesn't follow it:
-   **undecided** for now (falling through would make replicas holding fewer
-   entries decide differently).
+4. A head that `B` or `A` lists for `E`'s log is not stored here, `A`'s
+   predecessor isn't held, or `A` doesn't follow it: **undecided** for now
+   (falling through would make replicas holding fewer entries decide
+   differently).
 
 A sequencer with several devices has several chains. One "after" is its
 answer, whatever the others say; otherwise one "undecided"; otherwise one
@@ -91,13 +91,11 @@ next sequencer is asked. A new device can therefore take nothing back that an
 earlier one had stated, and a chain that was left can't be finished later to
 say something else.
 
-A chain whose signing device was not valid at `A`'s membership heads, for
-somebody who has seen only those, is skipped. If the walk ends after at
-least one tie, `E` counts as **after** `y`; but if a sequencer that comes
-before the first tie was skipped because it contradicted itself, it is
-**undecided**: that one may have known better, and its lie should not turn
-messages that were accepted for months into refused ones. If no chain has a
-pair for `y` at all, it is **undecided** too.
+If the walk ends after at least one tie, `E` counts as **after** `y`; but if
+a sequencer that comes before the first tie was skipped because it
+contradicted itself, it is **undecided**: that one may have known better, and
+its lie should not turn messages that were accepted for months into refused
+ones. If no chain has a pair for `y` at all, it is **undecided** too.
 
 ### The verdict
 
@@ -142,8 +140,13 @@ in the ban (sim test `rejoin_after_ban`).
 
 - Signed by a device that was valid in its identity for somebody who has seen
   the statement's own membership heads and no more, of an identity that is a
-  sequencer at `y`. A device that states something can't be made never to have
-  been there by an entry that is dated back.
+  sequencer at `y`. So a device that states something can't be made never to
+  have been there by an entry that is dated back.
+- Only once all of those heads are here. Until then a statement is set aside,
+  and says and proves nothing, as if it hadn't arrived. So it doesn't matter in
+  which order somebody gets entries and statements: with the same ones they
+  come to the same. (Of each chain at most 64 are set aside. The others are
+  asked for again.)
 - Not from an identity with a **forked** chain: two statements with one
   number, or a later statement that drops a head an earlier one listed
   (spike 2's `SameSeq` and `Rollback`). It counts for nothing then, with all
@@ -183,11 +186,12 @@ in the ban (sim test `rejoin_after_ban`).
   it lists before that. If it lacks an entry that a statement of its own
   lists, it waits until sync brings it. If all its statements are gone, it
   waits for one of them. If any may be gone, because the file was damaged or
-  the device had no say and they weren't kept, it goes on above every number
-  that it can have used (`profile.json` keeps that). This is the only gap an
-  honest signer leaves, and it has a price: a cut-off that the first
-  statement after the gap covers first stays undecided on that chain for
-  good, unless somebody brings the lost ones back.
+  they weren't kept, it waits until it has a statement of its own and somebody
+  was connected for 5 s after that, so that they can bring it later ones. Then
+  it goes on above every number that it can have used (`profile.json` keeps
+  that). This is the only gap an honest signer leaves, and it has a price: a
+  cut-off that the first statement after the gap covers first stays undecided
+  on that chain for good, unless somebody brings the lost ones back.
 - **The host persists its statements** next to its store
   (`statements.kv`), before sending anything that depends on them; so do
   members, for the statements they keep.
@@ -236,9 +240,8 @@ logs somebody spreads them over: see "Loose ends in channels" in the
   membership changes with 3,000 threads from the start, or 8,000 in a small
   community) and 4 million for anybody else. The larger number is for whoever
   was ever on the server list, so what a replaced server had stated stays.
-- Over that, pairs that nothing depends on go first: those that name entries
-  nobody here has or whose signer wasn't a sequencer at their heads, then
-  those between which nobody was put out (joins, names, channels). The
+- Over that, pairs that nothing depends on go first: those between which
+  nobody was put out (joins, names, channels). The
   boundary of a ban, a removal, a removed device or a paused agent goes only
   if even those are too many together, and then the newest of whoever signed
   the most. That is normally the busiest honest moderator: if somebody else
@@ -256,7 +259,9 @@ logs somebody spreads them over: see "Loose ends in channels" in the
   is compared by itself, so what is missing in one hides nothing in another.
   If it can't be told for a log yet, that log is looked at again when the
   missing entry arrives. No open comparison is let go of while both
-  statements are here. The past of a list is worked out once for each log.
+  statements are here; if one of them goes because it isn't needed, the ones
+  before and after it are compared with each other. The past of a list is
+  worked out once for each log.
 - The heads of a log are never ancestors of each other. A statement that
   lists such heads is refused with its chain, like a fork. If entries are
   missing for that, it is looked at again when they arrive.
@@ -468,22 +473,18 @@ so B's order still decides.
   can keep different ones.
 - **An entry that the server first listed together with a cut-off** (0.15 s
   apart) is a tie on the server's chain. The admins' statements are asked
-  then. An admin with a modified app who names a made-up head can leave such
+  then. An admin with a modified app who names a made-up message can leave such
   an entry pending for good.
-- **An admin can still keep two lists of statements different.** The regular
-  comparison leaves out statements whose signer wasn't a sequencer at the
-  heads they list. But if one of those shows that the admin's chain is
-  forked, whoever joins after the admin's demotion never takes it, and has
-  the rest of the chain. It works without a fork too: after one real
-  statement the admin signs 66 that list a made-up membership head. Whoever is
-  online drops the real one to make room, and whoever was offline meanwhile
-  keeps it. The two then send each other their list of IDs in every round, 34
-  bytes for each statement kept. No verdict about an entry changes for a
-  cut-off that the server's chain decides.
 - **Old profiles are not migrated.** The host used a separate statement
   key before; spike 8 signs with the device key and ignores the old file.
   Sync version 2 doesn't talk to spike 7 nodes, nor version 3 to 2, and
   statements kept by a version 2 build aren't read.
+- **A signer that lost statements and entries can still look like a liar,** if
+  somebody who has a later statement of it connects only after it went on. The
+  same goes for an old copy of a server's folder that is simply started. Only
+  going on as a new device is safe then, and it should fetch the old
+  statements before it signs: if it first states a stop without a message that
+  the old one had before it, that message counts as after the stop.
 - **If the only copy of a server's last statement is gone,** so that nobody can
   bring it one back, it signs nothing on that chain any more (it can't know
   what it listed). Going on as a new device ends that. For an owner or admin

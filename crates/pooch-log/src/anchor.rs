@@ -23,10 +23,9 @@
 //!   a tie. A tie, or no pair at all: try the next sequencer. Ties all the
 //!   way down count as after, unless a sequencer asked before the first tie
 //!   has contradicted itself: then nobody can tell. No pair at all is
-//!   undecided too. A statement that
-//!   doesn't list a log covers nothing in it, so "after" is decided as soon
-//!   as a pair without the entry exists, even before the entry arrives
-//!   anywhere.
+//!   undecided too. A statement that doesn't list a log covers nothing in
+//!   it, so "after" is decided as soon as a pair without the entry exists,
+//!   even before the entry arrives anywhere.
 //! - Undecided → the entry is **pending**. Otherwise the author's standing
 //!   in "the state at its `auth_heads` plus every cut-off seen before it"
 //!   decides ([`pooch_auth::MembershipView::standing_in`]).
@@ -46,8 +45,10 @@
 //! [`CommunityStore::take_statement_changes`] and sync exchanges them by
 //! ID. Since every possible boundary is durable, two replicas that have
 //! exchanged statements decide alike whatever their windows hold. A
-//! statement is admitted only if its signature verifies and its signer is
-//! a sequencer, now or at the statement's own membership heads.
+//! statement is admitted only if its signature verifies, its signer ever was
+//! a sequencer, and its device was one of the signer's by the statement's own
+//! membership heads. Until all of those are here it is set aside, so the
+//! order in which entries and statements arrive makes no difference.
 //!
 //! **Nothing can be put in later.** The numbers of a chain have no gaps: `B`
 //! has the number right before `A`'s, or nothing is decided. The first

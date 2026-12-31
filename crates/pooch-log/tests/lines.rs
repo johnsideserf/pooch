@@ -13,7 +13,7 @@ mod common;
 use common::*;
 use pooch_log::{CommunityStore, EntryStatus, Side, StatementAdded};
 use pooch_wire::body::*;
-use pooch_wire::statement::{HeadsStatement, LogHeads};
+use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
 use pooch_wire::{EntryId, Hash};
 use proptest::prelude::*;
 
@@ -810,6 +810,34 @@ fn no_statement_takes_itself_back_later() {
         other.add_statement(s);
     }
     assert_eq!(other.anchor_side(&t.removed, &t.msg), Some(t.side()));
+}
+
+/// A server that was put back gets its own last statement, which names an
+/// entry that it lacks. That one says nothing yet, but it is what the server
+/// signed: it still knows that after a start, and it counts once the entry
+/// is there.
+#[test]
+fn what_is_set_aside_is_kept() {
+    let mut t = theft();
+    let server = dup(&t.server);
+    let s1 = t.states(&server, 1, None, (&[t.before], false));
+    let (owner, c, on) = (dup(&t.owner), t.w.community, [t.removed]);
+    let body = Body::ProfileSet(ProfileSet {
+        name: "Olivia".into(),
+        avatar: None,
+    });
+    let late =
+        t.w.sign(&owner.key, owner.id, c, &body, &on, &[], None, None);
+    let s2 = t.states(&server, 2, Some(&s1), (&[late.id()], false));
+    assert_eq!(t.side(), Side::Undecided);
+    let kept = t.w.store.statements();
+    let kept = kept.map(|s| StatementDelta::new(s, None)).collect();
+    let mut again = deliver_in_order(&t.w.entries[0], &t.w.entries);
+    assert!(again.restore_statements(kept));
+    let last = again.latest_statement_of(&server.key.public());
+    assert_eq!(last.map(HeadsStatement::id), Some(s2.id()));
+    again.insert(late.bytes()).unwrap();
+    assert_eq!(again.anchor_side(&t.removed, &t.msg), Some(Side::After));
 }
 
 /// The device that had said "after" was added by one that the server takes
