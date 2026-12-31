@@ -104,13 +104,16 @@ fn a_torn_write_is_cut_off_and_the_group_still_works() {
     say_and_check(&mut c, "bob", general, "after a torn write");
 }
 
-/// Every file under `dir` with what is in it.
+/// Every file under `dir` with what is in it. But for the lock files, which
+/// are empty: on Windows nobody can read one while Pooch holds it.
 fn all_files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     for f in std::fs::read_dir(dir).unwrap() {
         let p = f.unwrap().path();
         if p.is_dir() {
             out.extend(all_files(&p));
+        } else if p.ends_with("lock") {
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), 0);
         } else {
             out.insert(p.clone(), std::fs::read(&p).unwrap());
         }
