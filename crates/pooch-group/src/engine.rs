@@ -27,7 +27,9 @@
 //! 7. deletes losing-branch secrets and snapshots older than 72 hours,
 //!    except for one snapshot per group while the first server hasn't
 //!    ordered the Commit after it, and those from before later Commits of
-//!    this device's (see [`Engine::expire`]).
+//!    this device's (see [`Engine::expire`]); and after 72 hours too what
+//!    it had prepared for own Commits on a branch that it left (see
+//!    [`Engine::set_aside`]).
 //!
 //! Outside `step`, [`Engine::reposts_due`] lists this device's entries
 //! sealed on a losing branch, for the caller to seal again.
@@ -48,13 +50,13 @@ use openmls::prelude::{
 };
 use openmls_libcrux_crypto::CryptoProvider;
 use pooch_auth::{CommunityState, MembershipView, Past, Readers, Then};
-use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey};
+use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey, hash_blake3};
 use pooch_log::{CommunityStore, LogStatus, Opened};
 use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
 use pooch_wire::dag::BitSet;
 use pooch_wire::envelope::{SealHeader, file_refs};
 use pooch_wire::file::FileRefs;
-use pooch_wire::{CommunityId, Entry, EntryId, IdentityId, LogId, SignedEntry};
+use pooch_wire::{CommunityId, Entry, EntryId, Hash, IdentityId, LogId, SignedEntry};
 
 use crate::chain::{CommitRec, KeyLog, KpRec, Slot};
 use crate::history::{HistoryPolicy, decode_keys, encode_keys, grant_aad, grant_info};
@@ -85,6 +87,10 @@ const WHOLE_AFTER_MS: u64 = 10_000;
 /// Most copies of a group that are kept for longer than
 /// [`FORK_WINDOW_MS`]: half a year alone.
 const OLD_COPIES: usize = 26;
+
+/// Most own Commits per group for which the state is set aside (see
+/// [`Engine::set_aside`]).
+const ASIDE: usize = 4;
 
 /// Default wait per priority step before a sequencer or committer acts.
 pub const DEFAULT_DELAY_MS: u64 = 5_000;
@@ -225,6 +231,16 @@ impl Local {
     fn pending_is(&self, commit: Option<&Vec<u8>>) -> bool {
         self.pending.as_ref().map(|p| &p.commit) == commit
     }
+
+    /// The state as it is now.
+    fn copy(&self, now: u64) -> Snap {
+        Snap {
+            map: self.storage.snapshot(),
+            taken_at: now,
+            pending: self.pending.clone(),
+            saved: false,
+        }
+    }
 }
 
 /// A period secret (one per group epoch per branch).
@@ -262,6 +278,10 @@ pub struct Engine {
     pub(crate) kp_store: MlsStorage,
     pub(crate) kps: Vec<MyKp>,
     pub(crate) groups: BTreeMap<GroupRef, Local>,
+    /// The state before each Commit of this device's that it had to leave
+    /// or give up, by group and hash of the Commit (see
+    /// [`Engine::set_aside`]).
+    pub(crate) aside: BTreeMap<(GroupRef, Hash), Snap>,
     pub(crate) secrets: Vec<SecretRec>,
     pub(crate) history: BTreeMap<[u8; 16], [u8; 32]>,
     pub(crate) invalid: BTreeSet<EntryId>,
@@ -438,6 +458,7 @@ impl Engine {
             kp_store: MlsStorage::new(),
             kps: Vec::new(),
             groups: BTreeMap::new(),
+            aside: BTreeMap::new(),
             secrets: Vec::new(),
             history: BTreeMap::new(),
             invalid: BTreeSet::new(),
@@ -861,6 +882,9 @@ impl Engine {
                         break;
                     }
                 }
+                if let Some(rec) = log.commits.get(&c) {
+                    self.take_up(rec, now);
+                }
                 // A group's first Commit can only be checked by its
                 // creator (who holds it as pending). A competing creator
                 // whose Commit lost goes into the other group if it can.
@@ -937,6 +961,12 @@ impl Engine {
         // All that leaves the chain: what is applied again counts again.
         let gone = copy.as_ref().map_or(to, |(from, _)| *from);
         let orphan: Vec<EntryId> = l.applied[gone.min(l.applied.len())..].to_vec();
+        // (What is prepared for the slot it goes back to is in the copy.)
+        let after = copy.as_ref().map_or(0, |(from, _)| *from + 1);
+        let later = l.snapshots.range(after..).map(|(_, s)| s);
+        let later = later.filter(|s| s.pending.is_some());
+        let mut prepared: Vec<Snap> = later.cloned().collect();
+        prepared.push(l.copy(now));
         let restored = copy.and_then(|(from, s)| {
             let storage = MlsStorage::restored(s.map);
             let gid = openmls::prelude::GroupId::from_slice(&g.0);
@@ -962,7 +992,80 @@ impl Engine {
             }
         }
         self.orphan(g, &orphan, now);
+        self.set_aside(g, prepared, now);
         self.dirty = true;
+        true
+    }
+
+    /// Keeps, of these states of a group, those with a Commit of this
+    /// device's that isn't its pending one any more: the device goes back
+    /// past it, or takes it for wrong. The Commit is published, so it may
+    /// still win: another takes an earlier slot only until the first
+    /// server's order for the old one is here. openmls can apply a device's
+    /// own Commit only with the state that it prepared for it, and nobody
+    /// adds a device whose leaf is still in the group.
+    ///
+    /// Kept for [`FORK_WINDOW_MS`] from now on, and no more than [`ASIDE`]
+    /// per group. If there are more, the oldest go first, and of those from
+    /// the same moment the ones for the latest slots: the way back leads
+    /// past the earlier ones.
+    fn set_aside(&mut self, g: &GroupRef, states: Vec<Snap>, now: u64) {
+        for s in states {
+            let Some(p) = &s.pending else { continue };
+            let key = (*g, hash_blake3(&p.commit));
+            let s = Snap {
+                taken_at: now,
+                saved: false,
+                ..s
+            };
+            self.aside.insert(key, s);
+        }
+        let epoch = |s: &Snap| s.pending.as_ref().map(|p| p.epoch);
+        loop {
+            let here = self.aside.iter().filter(|((of, _), _)| of == g);
+            if here.clone().count() <= ASIDE {
+                return;
+            }
+            let first = here.min_by_key(|(_, s)| (s.taken_at, std::cmp::Reverse(epoch(s))));
+            let Some(k) = first.map(|(k, _)| *k) else {
+                return;
+            };
+            self.aside.remove(&k);
+            self.forgot_key = true;
+        }
+    }
+
+    /// If `rec` is a Commit of this device's for the slot that the group is
+    /// at, and what was prepared for it is set aside, the group goes on
+    /// with that: it is the same state, with `rec` as the pending Commit.
+    /// (The same bytes under somebody else's name are not its Commit: see
+    /// [`Engine::check`].)
+    fn take_up(&mut self, rec: &CommitRec, now: u64) -> bool {
+        if (rec.author, rec.device) != (self.me, self.device) {
+            return false;
+        }
+        let g = rec.group;
+        let Some(l) = self.groups.get_mut(&g) else {
+            return false;
+        };
+        if (l.applied.len() as u64, l.applied.last()) != (rec.epoch, rec.prev.as_ref()) {
+            return false;
+        }
+        let Some(s) = self.aside.remove(&(g, hash_blake3(&rec.commit))) else {
+            return false;
+        };
+        self.dirty = true;
+        self.forgot_key = true;
+        let storage = MlsStorage::restored(s.map);
+        let gid = openmls::prelude::GroupId::from_slice(&g.0);
+        let Ok(Some(group)) = MlsGroup::load(&storage, &gid) else {
+            return false;
+        };
+        let other = l.copy(now);
+        l.storage = storage;
+        l.group = group;
+        l.pending = s.pending;
+        self.set_aside(&g, vec![other], now);
         true
     }
 
@@ -1334,6 +1437,7 @@ impl Engine {
                     return None;
                 }
                 let rec = log.commits.get(&c)?;
+                self.take_up(rec, now);
                 let before = self.worked_out;
                 let checked = self.check(view, log, rec, &g);
                 self.new_looks += usize::from(self.worked_out > before);
@@ -1533,10 +1637,24 @@ impl Engine {
                 }
             }
             // Made for a slot the chain has left, or for another state of
-            // the membership log: it can't be ordered now.
+            // the membership log: it can't be ordered now. (Unless somebody
+            // other than the server has it, and what it was made for.)
+            let given_up = l.copy(now);
             let _ = l.group.clear_pending_commit(&l.storage);
             l.pending = None;
+            self.set_aside(&g, vec![given_up], now);
             self.dirty = true;
+        }
+        // Published before, given up since, and now it may be ordered after
+        // all: no second one for the slot.
+        if self.groups.get(&g).is_some_and(|l| l.pending.is_none()) {
+            for c in log.candidates(&slot) {
+                if let Some(rec) = log.commits.get(c)
+                    && self.take_up(rec, now)
+                {
+                    return None;
+                }
+            }
         }
         // Current leaves.
         let current: Vec<(LeafNodeIndex, Option<Leaf>)> = match self.groups.get(&g) {
@@ -2022,6 +2140,9 @@ impl Engine {
         let mut changed = before != self.secrets.len();
         self.keys_changed += u64::from(changed);
         let old = |s: &Snap| now >= s.taken_at.saturating_add(FORK_WINDOW_MS);
+        let n = self.aside.len();
+        self.aside.retain(|_, s| !old(s));
+        changed |= n != self.aside.len();
         for l in self.groups.values_mut() {
             if !l.snapshots.values().any(old) {
                 continue;
