@@ -14,8 +14,8 @@ use pooch_sync::{
 };
 use pooch_transport::{PeerId, TransportEvent};
 use pooch_wire::body::{
-    self, Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, MemberAdd,
-    ProfileSet,
+    self, Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, IdentityRecover,
+    MemberAdd, ProfileSet,
 };
 use pooch_wire::{Entry, Hash, IdentityId, LogId, SignedEntry};
 
@@ -524,4 +524,144 @@ fn whoever_cites_much_pays_for_it() {
     }
     let most = WRITE_BURST / 2;
     assert!((most..most + 60).contains(&points), "{points}, not {most}");
+}
+
+/// Somebody with a recovery code that names one code after the other.
+struct Codes {
+    who: IdentityId,
+    /// The key of their device.
+    device: SigningKey,
+    /// What let them in, or what somebody with the device signed last.
+    last: Hash,
+    used: u64,
+}
+
+impl Codes {
+    fn new(b: &mut Bringer, on: &mut SyncNode) -> Codes {
+        let (device, who) = b.member(on, 50);
+        Codes {
+            who,
+            device,
+            last: on.store().heads(&b.genesis.id())[0],
+            used: 0,
+        }
+    }
+
+    fn key(n: u64) -> SigningKey {
+        if n == 0 {
+            return SigningKey::from_seed([150; 32]); // from `Bringer::member`
+        }
+        let mut seed = [77; 32];
+        seed[..8].copy_from_slice(&n.to_le_bytes());
+        SigningKey::from_seed(seed)
+    }
+
+    /// The next recovery, signed with `code`.
+    fn signed_by(&self, on: &SyncNode, code: &SigningKey) -> SignedEntry {
+        let c = on.store().community();
+        let body = Body::IdentityRecover(IdentityRecover {
+            next: Codes::key(self.used + 1).public(),
+            devices: Some(vec![self.device.public()]),
+        });
+        Entry {
+            community: c,
+            log: c,
+            kind: body.kind(),
+            author: self.who,
+            seq: 1,
+            parents: on.store().heads(&c),
+            body: body.encode(),
+            ..Entry::default()
+        }
+        .sign(code)
+    }
+
+    fn recover(&mut self, on: &mut SyncNode) -> Result<(), LocalError> {
+        let e = self.signed_by(on, &Codes::key(self.used));
+        on.take_in(e.bytes())?;
+        self.used += 1;
+        Ok(())
+    }
+
+    /// Whoever has the device writes names until the server takes no more.
+    fn use_up(&mut self, b: &mut Bringer, on: &mut SyncNode) {
+        let owner = std::mem::replace(&mut b.key, self.device.duplicate());
+        let was = std::mem::replace(&mut b.who, self.who);
+        for n in 0.. {
+            let name = format!("n{n}");
+            let body = Body::ProfileSet(ProfileSet { name, avatar: None });
+            let mut e = b.sign(on, b.genesis.id(), &body).entry().clone();
+            // (As if from before any recovery.)
+            e.parents = vec![self.last];
+            let e = e.sign(&b.key);
+            match on.take_in(e.bytes()) {
+                Ok(_) => self.last = e.id(),
+                Err(LocalError::NotTaken(NotTaken::TooMuch)) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        (b.key, b.who) = (owner, was);
+    }
+}
+
+fn too_much(r: &Result<(), LocalError>) -> bool {
+    matches!(r, Err(LocalError::NotTaken(NotTaken::TooMuch)))
+}
+
+/// Each recovery names the next code, so one member could go on for ever
+/// with a chain of them. All of them stay on every device.
+#[test]
+fn recoveries_run_out_too() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, GIVEN_BACK);
+    let mut them = Codes::new(&mut b, &mut on);
+    let all = pooch_sync::RECOVERIES + pooch_sync::PERSON_BURST;
+    let mut last = Ok(());
+    while last.is_ok() && them.used < all + 10 {
+        last = them.recover(&mut on);
+    }
+    assert!(too_much(&last), "{last:?} after {}", them.used);
+    assert_eq!(them.used, all);
+}
+
+/// Whoever stole a device can use up everything that its owner may add. The
+/// recovery that gets rid of them goes in all the same, and so do more than
+/// anybody needs, and after a while there are new ones.
+#[test]
+fn a_thief_doesnt_hold_up_a_recovery() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, GIVEN_BACK);
+    on.time_is(1_000);
+    let mut them = Codes::new(&mut b, &mut on);
+    them.use_up(&mut b, &mut on);
+    for n in 0..pooch_sync::RECOVERIES {
+        them.recover(&mut on)
+            .unwrap_or_else(|e| panic!("{n}: {e:?}"));
+        // The device that is back is the thief's as well.
+        them.use_up(&mut b, &mut on);
+    }
+    on.time_is(1_000 + 3 * pooch_sync::RECOVERY_EVERY);
+    for _ in 0..3 {
+        them.use_up(&mut b, &mut on);
+        them.recover(&mut on).unwrap();
+    }
+}
+
+/// A server that is getting its history back takes recoveries that it can't
+/// judge yet. Somebody else can't use up a person's with those.
+#[test]
+fn nobody_uses_up_somebody_elses_recoveries() {
+    let mut b = Bringer::new();
+    let mut lost = b.server(true, 0);
+    let mut them = Codes::new(&mut b, &mut lost);
+    for n in 0..pooch_sync::PERSON_BURST + 100 {
+        let mut seed = [78; 32];
+        seed[..8].copy_from_slice(&n.to_le_bytes());
+        let forged = them.signed_by(&lost, &SigningKey::from_seed(seed));
+        let _ = lost.take_in(forged.bytes());
+    }
+    them.use_up(&mut b, &mut lost);
+    for _ in 0..pooch_sync::RECOVERIES {
+        them.recover(&mut lost).unwrap();
+    }
 }
