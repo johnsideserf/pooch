@@ -1860,18 +1860,23 @@ impl Engine {
         let GroupKind::Channel(channel) = kind else {
             return Vec::new();
         };
-        let shut_out = |then: &CommunityState, was_in: &dyn Fn() -> bool| {
-            if !then.is_member(identity) {
-                // Not in yet (a newcomer), or put out?
-                return was_in();
-            }
-            matches!(
+        // An agent is read by whoever runs it, so it was shut out whenever
+        // they were, also before there was that agent.
+        let runs_it = view.identities().agent_of(view.graph(), identity);
+        let who: Vec<IdentityId> = [*identity].into_iter().chain(runs_it).collect();
+        // `was_in`: whether that one of them had been let in by then. (Not
+        // in yet, like a newcomer, or put out?)
+        let shut_out = |then: &CommunityState, was_in: &dyn Fn(usize) -> bool| {
+            let mut all = who.iter().enumerate();
+            let put_out = all.any(|(n, who)| !then.is_member(who) && was_in(n));
+            let left_out = matches!(
                 then.readers(&channel),
                 Some(Readers::Restricted(list)) if !list.contains(identity)
-            )
+            );
+            put_out || (left_out && then.is_member(identity))
         };
         let mut keys: Vec<[u8; 32]> = Vec::new();
-        let adds = adds_of(view, identity);
+        let adds: Vec<Vec<usize>> = who.iter().map(|w| adds_of(view, w)).collect();
         let entries: Vec<&SignedEntry> = store
             .content_logs()
             .iter()
@@ -1882,7 +1887,7 @@ impl Engine {
             .collect();
         // Without one of these nobody can have been shut out, whatever was
         // known. (So nothing has to be judged again for a newcomer.)
-        let could = puts_out(view, identity, &channel);
+        let could = puts_out(view, &who, &channel);
         let heads: BTreeSet<&[EntryId]> =
             entries.iter().map(|e| &e.entry().auth_heads[..]).collect();
         let mut points: Vec<_> = heads
@@ -1897,15 +1902,15 @@ impl Engine {
         let mut known = Then::new(view);
         let mut hidden: BTreeSet<&[EntryId]> = BTreeSet::new();
         for (_, heads) in points {
-            let was_in = || {
+            let was_in = |n: usize| {
                 let past = view.closure(heads);
-                adds.iter().any(|a| past.contains(*a))
+                adds[n].iter().any(|a| past.contains(*a))
             };
             let out = shut_out(&view.state_at(heads), &was_in)
                 || match known.otherwise(heads) {
                     Past::AsNow => false,
                     Past::Other(then) => {
-                        shut_out(&then.state(), &|| !adds_of(then, identity).is_empty())
+                        shut_out(&then.state(), &|n| !adds_of(then, &who[n]).is_empty())
                     }
                     // Rather a key too few than one too many.
                     Past::TooMuch => true,
@@ -2488,15 +2493,15 @@ fn joined_node(view: &MembershipView, identity: &IdentityId) -> Option<usize> {
     adds_of(view, identity).last().copied()
 }
 
-/// Every entry that can have shut `identity` out of the channel, whether it
-/// counts or not: bans and removals of them, and lists of readers without
-/// them.
-fn puts_out(view: &MembershipView, identity: &IdentityId, channel: &EntryId) -> Vec<usize> {
+/// Every entry that can have shut the first of `who` out of the channel,
+/// whether it counts or not: bans and removals of any of them, and lists of
+/// readers without the first.
+fn puts_out(view: &MembershipView, who: &[IdentityId], channel: &EntryId) -> Vec<usize> {
     let can = |e: &SignedEntry| match Body::decode(e.entry().kind, &e.entry().body) {
-        Ok(Body::Ban(b)) => b.target == *identity,
-        Ok(Body::MemberRemove(b)) => b.target == *identity,
+        Ok(Body::Ban(b)) => who.contains(&b.target),
+        Ok(Body::MemberRemove(b)) => who.contains(&b.target),
         Ok(Body::ChannelMembers(b)) => {
-            b.channel == *channel && b.members.is_some_and(|m| !m.contains(identity))
+            b.channel == *channel && b.members.is_some_and(|m| !m.contains(&who[0]))
         }
         _ => false,
     };

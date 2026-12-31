@@ -156,6 +156,80 @@ fn from_join_hides_what_was_said_during_a_ban_that_fell() {
     }
 }
 
+/// The device of an agent of his that `link` lets in, with a certificate that
+/// asks for old messages or not.
+fn agent_of_carl(t: &mut Town, name: &str, history: bool) -> IdentityId {
+    let (link, carl) = (t.c.invite(None).unwrap(), t.id("carl"));
+    t.c.join(name, &link, Some(carl)).unwrap();
+    let id = t.id(name);
+    t.settle();
+    let mut caps = pooch_auth::default_agent_cap();
+    caps.can_read_history = history;
+    t.core("owner").cap_agent(id, caps.clone()).unwrap();
+    let cert = Body::AgentCert(pooch_wire::body::AgentCert {
+        agent: id,
+        provider: format!("local:{name}"),
+        memory: false,
+        requested: caps,
+        ask: Default::default(),
+        command: Default::default(),
+        expires_at: None,
+    });
+    t.core("carl").sign_and_add(None, &cert).unwrap();
+    t.settle();
+    id
+}
+
+/// Carl is put out, others talk, and he comes back in some way. He runs his
+/// agents, so they aren't given what he isn't: neither those that he had,
+/// with old messages or without, nor one that he gets then.
+fn his_agents_dont_read_it_either(seed: u64, comes_back: fn(&mut Town)) {
+    let mut t = from_join(seed, &["bob", "carl"]);
+    let (general, carl) = (t.general, t.id("carl"));
+    agent_of_carl(&mut t, "robo", false);
+    agent_of_carl(&mut t, "reader", true);
+    let before = t.say("bob", general, "before");
+    t.core("owner").ban_member(carl, PLAIN).unwrap();
+    for who in ["carl", "robo", "reader"] {
+        t.put_out(who);
+    }
+    t.settle();
+    let during = t.say("bob", general, "about carl");
+    comes_back(&mut t);
+    for who in ["robo", "reader"] {
+        t.core(who).check_again();
+        t.c.run_until(MAX, |c| c.ready(who)).unwrap();
+    }
+    agent_of_carl(&mut t, "third", true);
+    let after = t.say("bob", general, "hi all");
+    for who in ["carl", "robo", "reader", "third"] {
+        assert!(t.opens(who, &after), "{who}");
+        assert!(!t.opens(who, &during), "{who} reads it");
+    }
+    assert!(t.opens("robo", &before) && t.opens("reader", &before));
+}
+
+#[test]
+fn from_join_hides_it_from_his_agents_too() {
+    his_agents_dont_read_it_either(1038, |t| {
+        let ban = t.ban_of("carl");
+        t.void(&[ban]);
+        t.back("carl");
+    });
+}
+
+#[test]
+fn from_join_hides_it_from_his_agents_after_a_new_invite() {
+    his_agents_dont_read_it_either(1039, |t| {
+        let carl = t.id("carl");
+        t.core("owner").unban_member(carl).unwrap();
+        t.settle();
+        let link = t.c.invite(None).unwrap();
+        t.c.rejoin("carl", &link).unwrap();
+        t.settle();
+    });
+}
+
 /// Whoever keeps order sees it in their list, and whoever signed it in the
 /// list of what their devices did: that is where a stolen device's shows.
 #[test]
