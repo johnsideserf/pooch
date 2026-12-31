@@ -1471,10 +1471,14 @@ impl Engine {
             Pos::Absent => false,
             // Applied, but its order counts no longer (by an admin who
             // isn't one any more): order it again, or everybody who follows
-            // it is stuck here.
+            // it is stuck here. (An order for one that is known to be wrong
+            // is none.)
             Pos::Ahead(next)
                 if cands.contains(&next)
-                    && log.ranked(&slot, seqs).is_empty()
+                    && log
+                        .ranked(&slot, seqs)
+                        .iter()
+                        .all(|(_, c)| self.invalid.contains(c))
                     && !self.ordered.iter().any(|(c, _)| cands.contains(c)) =>
             {
                 self.ordered.insert((next, None));

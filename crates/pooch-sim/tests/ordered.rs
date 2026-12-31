@@ -381,6 +381,73 @@ fn a_real_commit_does_not_wait_for_good() {
     }
 }
 
+/// The first server is away. Bob, an admin with a changed app, has ordered a
+/// junk Commit, and everybody knows that it is wrong. Then Ann, an admin too,
+/// orders the real one, and is no admin any more later. So nobody's order
+/// for it counts, and somebody has to give another, junk or not: nobody
+/// could write otherwise until the server is back.
+#[test]
+fn a_lost_order_is_given_again_although_there_is_junk() {
+    for junk in [false, true] {
+        let mut sim = SimBuilder::new(9410)
+            .mls()
+            .member("bob", Role::Admin)
+            .member("ann", Role::Admin)
+            .member("carl", Role::Member)
+            .member("dora", Role::Member)
+            .channel("general")
+            .build();
+        settle(&mut sim);
+        let general = GroupKind::Channel(sim.channel("general").unwrap());
+        sim.partition(&[&["owner"], &["bob"], &["ann", "carl"], &["server", "dora"]])
+            .unwrap();
+        if junk {
+            let body = sim.rogue_commit("bob", general, &["carl"], None).unwrap();
+            let Body::MlsCommit(c) = &body else {
+                unreachable!()
+            };
+            let (group, epoch) = (c.group, c.epoch);
+            let commit = sim.key_entry("bob", &body).unwrap();
+            let order = Body::MlsOrder(MlsOrder {
+                group,
+                epoch,
+                commit,
+            });
+            let order = sim.key_entry("bob", &order).unwrap();
+            for id in [commit, order] {
+                let e = sim.store("bob").unwrap().get(&id).cloned().unwrap();
+                for who in ["owner", "ann", "carl"] {
+                    sim.inject(who, &e).unwrap();
+                }
+            }
+        }
+        sim.crash("bob", true).unwrap();
+        sim.run(5);
+        let start = sim.engine("ann").unwrap().chain(general).len();
+        sim.crash("owner", true).unwrap();
+        sim.ban("ann", "dora").unwrap();
+        while sim.engine("ann").unwrap().chain(general).len() == start {
+            sim.step();
+        }
+        let real = sim.engine("ann").unwrap().chain(general);
+        sim.restart("owner").unwrap();
+        sim.partition(&[&["owner", "ann", "carl"], &["bob"], &["server", "dora"]])
+            .unwrap();
+        sim.run(20);
+        assert_eq!(sim.engine("owner").unwrap().chain(general), real);
+        sim.set_role("owner", "ann", Role::Member).unwrap();
+        sim.run(100);
+        for who in ["owner", "ann", "carl"] {
+            let now = sim.engine(who).unwrap().chain(general);
+            assert!(now.starts_with(&real), "junk: {junk}, {who}: {}", now.len());
+        }
+        let _ = sim.post("carl", "general", "here");
+        sim.run(20);
+        let log = sim.channel("general").unwrap();
+        assert_eq!(sim.texts("owner", &log).unwrap(), ["here"], "junk: {junk}");
+    }
+}
+
 /// How long the steps of an app take after a start, with 700 and 5,000 such
 /// Commits and 2,000 entries in the membership log.
 /// `cargo test -p pooch-sim --release --test ordered -- --ignored --nocapture`
