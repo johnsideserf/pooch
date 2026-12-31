@@ -63,8 +63,6 @@ use crate::{Core, Out};
 
 /// Ticks in an hour.
 const HOUR: u64 = 72_000;
-/// Statement sequence numbers reserved per write of `profile.json`.
-const STMT_BLOCK: u64 = 1000;
 /// Ticks a refused session stays open so the refusal arrives.
 const REFUSED_LINGER: u64 = 40;
 /// Ticks an unauthenticated session may stay open.
@@ -334,14 +332,14 @@ impl HostCore {
         let statement = profile.device.duplicate();
         let statement_key = statement.public();
         let identity = profile.config.identity_id()?;
+        let stated = profile.stated(&store);
         let host = profile
             .config
             .host
             .as_mut()
             .ok_or_else(|| CoreError::corrupt("profile.json", "not a host profile"))?;
         let mut cfg = NodeConfig::server(identity, statement).with_max_frame(MAX_FRAME - 1);
-        cfg.first_statement_seq = host.stmt_seq_reserved;
-        host.stmt_seq_reserved += STMT_BLOCK;
+        cfg.stated = stated;
         let limits = host.files;
         profile.save_config()?;
         let history = crate::group::config_for(&profile)
@@ -501,6 +499,12 @@ impl HostCore {
     #[cfg(test)]
     pub(crate) fn take_in(&mut self, entry: &[u8]) -> Result<(), pooch_sync::LocalError> {
         self.node.take_in(entry).map(|_| ())
+    }
+
+    /// The next write of entries fails.
+    #[cfg(test)]
+    pub(crate) fn disk_is_full(&mut self) {
+        self.profile.disk_is_full = true;
     }
 
     /// The server's file housekeeping as it would run at `now` (tests).
@@ -1782,7 +1786,11 @@ impl HostCore {
     fn persist(&mut self) -> Result<(), CoreError> {
         let new = self.node.take_inserted();
         if !new.is_empty() {
-            self.profile.persist(&new)?;
+            // The entries before the statements that name them, now or later.
+            if let Err(e) = self.profile.persist(&new) {
+                self.node.put_back_inserted(new);
+                return Err(e);
+            }
             let entries: Vec<SignedEntry> = new
                 .iter()
                 .filter_map(|b| SignedEntry::decode(b).ok())
@@ -1790,17 +1798,12 @@ impl HostCore {
             self.files.entries_stored(self.node.store(), &entries);
         }
         let changes = self.node.take_statement_changes();
-        self.profile.persist_statements(&changes)?;
-        if !changes.is_empty() {
+        let any = !changes.is_empty();
+        self.profile.persist_statements(changes)?;
+        if any {
             self.files.standing_changed();
         }
-        if let Some(h) = self.profile.config.host.as_mut()
-            && self.node.statement_seq() > h.stmt_seq_reserved
-        {
-            h.stmt_seq_reserved = self.node.statement_seq() + STMT_BLOCK;
-            self.profile.save_config()?;
-        }
-        Ok(())
+        self.profile.note_stated(&self.node)
     }
 }
 

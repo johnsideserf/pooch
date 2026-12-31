@@ -1,0 +1,1056 @@
+//! What a server can and can't change afterwards about what it stated: with
+//! a free number, with another device, with a line that it left unfinished.
+//! And what an honest one that goes on as a new device keeps.
+//!
+//! The attacks are all the same story. Carol's phone was stolen and
+//! removed. Whoever has it writes something that names only what was there
+//! before, and the server, which works together with them, wants everybody
+//! to believe that it had this before the removal.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::*;
+use pooch_log::{CommunityStore, EntryStatus, Side, StatementAdded};
+use pooch_wire::body::*;
+use pooch_wire::statement::{HeadsStatement, LogHeads};
+use pooch_wire::{EntryId, Hash};
+use proptest::prelude::*;
+
+struct Theft {
+    w: World,
+    ch: EntryId,
+    owner: Person,
+    server: Person,
+    /// Other devices of the server, not added yet: one whose key sorts
+    /// below its first one, and one above.
+    others: [Person; 2],
+    carol: Person,
+    /// The head before the phone was removed, and its removal.
+    before: EntryId,
+    removed: EntryId,
+    /// The thief's message.
+    msg: EntryId,
+}
+
+fn dup(p: &Person) -> Person {
+    Person {
+        key: p.key.duplicate(),
+        id: p.id,
+    }
+}
+
+fn theft() -> Theft {
+    let (mut w, owner, _alice, _bob, carol, ch) = community();
+    let server = w.identity(90, &[ch]);
+    let joined = w.add(&owner, &server, &[server.id]);
+    let servers = vec![server.id];
+    let listed = w.mem(&owner, Body::ServerList(ServerList { servers }), &[joined]);
+    let phone = carol.device(31);
+    let before = w.add_device(&carol, &phone, &[listed]);
+    let removed = w.remove_device(&carol, &phone, &[before]);
+    let msg = w.say(&phone, ch, "send money", &[], &[before]);
+    let mine = server.key.public();
+    let below = (100..200).map(|n| server.device(n));
+    let below = below.into_iter().find(|p| p.key.public() < mine).unwrap();
+    let above = (100..200).map(|n| server.device(n));
+    let above = above.into_iter().find(|p| p.key.public() > mine).unwrap();
+    Theft {
+        w,
+        ch,
+        owner,
+        server,
+        others: [below, above],
+        carol,
+        before,
+        removed,
+        msg,
+    }
+}
+
+/// What a statement lists: heads of the membership log, and whether the
+/// thief's message is in it.
+type Lists<'a> = (&'a [EntryId], bool);
+
+impl Theft {
+    fn sign(
+        &self,
+        by: &Person,
+        seq: u64,
+        prev: Option<&HeadsStatement>,
+        (heads, with_msg): Lists<'_>,
+    ) -> HeadsStatement {
+        let c = self.w.community;
+        let mut logs = vec![LogHeads {
+            log: c,
+            heads: heads.to_vec(),
+        }];
+        if with_msg {
+            logs.push(LogHeads {
+                log: self.ch,
+                heads: vec![self.msg],
+            });
+        }
+        let prev = prev.map(HeadsStatement::id);
+        HeadsStatement::sign(&by.key, c, by.id, seq, prev, logs)
+    }
+
+    /// Signs a statement and gives it to everybody.
+    fn states(
+        &mut self,
+        by: &Person,
+        seq: u64,
+        prev: Option<&HeadsStatement>,
+        lists: Lists<'_>,
+    ) -> HeadsStatement {
+        let s = self.sign(by, seq, prev, lists);
+        self.w.store.add_statement(s.clone());
+        s
+    }
+
+    /// The server adds `new` to its devices, on top of `on`.
+    fn adds(&mut self, new: &Person, on: EntryId) -> EntryId {
+        let server = dup(&self.server);
+        self.w.add_device(&server, new, &[on])
+    }
+
+    fn side(&self) -> Side {
+        self.w.store.anchor_side(&self.removed, &self.msg).unwrap()
+    }
+
+    fn forks(&self) -> usize {
+        self.w.store.statement_forks().len()
+    }
+
+    /// The message isn't believed.
+    fn nobody_is_fooled(&self, when: &str) {
+        assert_ne!(self.side(), Side::Before, "{when}");
+        assert_ne!(self.w.status(&self.msg), EntryStatus::Valid, "{when}");
+    }
+}
+
+/// One statement of a server that signs whatever helps.
+#[derive(Clone, Debug)]
+struct Any {
+    /// Which of its three devices.
+    by: usize,
+    /// With the number and the `prev` that belong there, not these.
+    next: bool,
+    seq: u64,
+    /// One of those signed so far, or none.
+    prev: Option<prop::sample::Index>,
+    /// Which heads of the membership log, and whether the message.
+    heads: usize,
+    with_msg: bool,
+    /// From 5 on, it lists something that nobody has: in the membership log
+    /// (5), in the channel (6), in a log of its own.
+    hides: u8,
+}
+
+fn any_statement() -> impl Strategy<Value = Any> {
+    let prev = prop::option::weighted(0.8, any::<prop::sample::Index>());
+    let what = (0..4usize, any::<bool>(), 0..10u8);
+    let next = prop::bool::weighted(0.6);
+    (0..3usize, 1..5u64, prev, what, next).prop_map(
+        |(by, seq, prev, (heads, with_msg, hides), next)| Any {
+            by,
+            next,
+            seq,
+            prev,
+            heads,
+            with_msg,
+            hides,
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Whatever it signs with whatever number, on whatever and in whatever
+    /// order: if somebody has its word on the removal, nothing that is
+    /// written after that ever counts as from before. (What was there by
+    /// then, and is listed together with the removal, is a tie. That it can
+    /// decide later: it could have done so at the time.) And whoever has
+    /// the same statements believes the same.
+    #[test]
+    fn what_is_written_after_its_word_never_counts(
+        plan in prop::collection::vec(any_statement(), 1..14),
+        written in 0..8usize,
+        sort in prop::collection::vec(any::<u32>(), 14),
+        reserve in any::<bool>(),
+        lapse in any::<bool>(),
+    ) {
+        let mut t = theft();
+        let on = if reserve { t.before } else { t.removed };
+        let others = [dup(&t.others[0]), dup(&t.others[1])];
+        let low = t.adds(&others[0], on);
+        let high = t.adds(&others[1], low);
+        let devices = [dup(&t.server), dup(&others[0]), dup(&others[1])];
+        let heads: [&[EntryId]; 4] = if reserve {
+            [&[t.before], &[t.removed], &[high], &[t.removed, high]]
+        } else {
+            [&[t.before], &[t.removed], &[low], &[high]]
+        };
+        let heads = heads.map(<[EntryId]>::to_vec);
+        let mut signed: Vec<HeadsStatement> = Vec::new();
+        for (n, a) in plan.iter().enumerate() {
+            let there = n >= written;
+            let mine = signed.iter().rev().find(|s| s.device == devices[a.by].key.public());
+            let of = |i: &Option<prop::sample::Index>| {
+                let i = i.as_ref().filter(|_| !signed.is_empty())?;
+                Some(signed[i.index(signed.len())].id())
+            };
+            // Mostly the next one of its device, as an honest one would be.
+            let (seq, prev) = match mine {
+                Some(s) if a.next => (s.seq + 1, Some(s.id())),
+                None if a.next => (1, of(&a.prev)),
+                _ => (a.seq, of(&a.prev)),
+            };
+            let c = t.w.community;
+            let mut logs = vec![LogHeads { log: c, heads: heads[a.heads].clone() }];
+            if a.with_msg && there {
+                logs.push(LogHeads { log: t.ch, heads: vec![t.msg] });
+            }
+            let nobodys = Hash([a.hides; 32]);
+            match a.hides {
+                0..5 => {}
+                5 => logs[0].heads.push(nobodys),
+                6 => logs.push(LogHeads { log: t.ch, heads: vec![nobodys] }),
+                _ => logs.push(LogHeads { log: Hash([200; 32]), heads: vec![nobodys] }),
+            }
+            let by = &devices[a.by];
+            signed.push(HeadsStatement::sign(&by.key, c, by.id, seq, prev, logs));
+        }
+        let empty = t.w.store.clone();
+        let mut side = false;
+        for (n, s) in signed.iter().enumerate() {
+            if n == written {
+                side = t.side() == Side::After;
+            }
+            t.w.store.add_statement(s.clone());
+            prop_assert!(!(side && t.side() == Side::Before), "side, at {n}");
+            // What it remembers is what it would work out now: a copy of the
+            // store starts without any answers.
+            let mut u = t.w.store.clone();
+            std::mem::swap(&mut u, &mut t.w.store);
+            let anew = t.side();
+            std::mem::swap(&mut u, &mut t.w.store);
+            prop_assert_eq!(t.side(), anew, "remembered, at {}", n);
+        }
+        let one = t.side();
+        t.w.store = empty;
+        let mut order: Vec<_> = signed.iter().zip(&sort).collect();
+        order.sort_by_key(|(_, n)| **n);
+        for (s, _) in order {
+            t.w.store.add_statement(s.clone());
+        }
+        prop_assert_eq!(t.side(), one);
+        // It takes back a part of its own history.
+        if reserve && lapse {
+            t.w.remove_device(&others[0], &devices[0], &[low]);
+            prop_assert!(!(one == Side::After && t.side() == Side::Before), "taken back");
+        }
+    }
+}
+
+/// It leaves numbers free and uses one later, with the same heads as the
+/// statement that covered the removal.
+#[test]
+fn a_free_number_is_no_use() {
+    for start_again in [false, true] {
+        let mut t = theft();
+        let server = dup(&t.server);
+        let (first, gone) = ([t.before], [t.removed]);
+        let s1 = t.states(&server, 1, None, (&first, false));
+        t.states(&server, 9, Some(&s1), (&gone, false));
+        t.nobody_is_fooled("before");
+        let prev = (!start_again).then_some(&s1);
+        t.states(&server, 5, prev, (&gone, false));
+        t.nobody_is_fooled("after");
+        // Nor with one from before the removal in front of it.
+        let s4 = t.states(&server, 4, prev, (&first, true));
+        t.states(&server, 5, Some(&s4), (&gone, true));
+        t.nobody_is_fooled("with two");
+    }
+}
+
+/// With every number used once, whatever is slipped in is the second with
+/// its number, or takes back what a later one listed.
+#[test]
+fn whatever_is_slipped_in_shows() {
+    for (seq, on) in [(1, None), (2, Some(1)), (2, None), (0, None), (3, Some(1))] {
+        let mut t = theft();
+        let server = dup(&t.server);
+        let (first, gone) = ([t.before], [t.removed]);
+        let s1 = t.states(&server, 1, None, (&first, false));
+        let s2 = t.states(&server, 2, Some(&s1), (&gone, false));
+        t.states(&server, 3, Some(&s2), (&gone, false));
+        assert_eq!(t.side(), Side::After);
+        t.states(&server, seq, on.map(|_| &s1), (&gone, true));
+        t.nobody_is_fooled(&format!("{seq}"));
+        // What can't be a statement at all isn't one, and proves nothing.
+        let nonsense = seq == 0 || (seq > 1 && on.is_none());
+        assert_eq!(t.forks(), usize::from(!nonsense), "{seq}");
+    }
+}
+
+/// A number that doesn't follow the one before is never what decides, and
+/// neither is a first statement on top of one of its own.
+#[test]
+fn a_statement_that_doesnt_follow_decides_nothing() {
+    let mut t = theft();
+    let server = dup(&t.server);
+    let (first, gone) = ([t.before], [t.removed]);
+    let s1 = t.states(&server, 1, None, (&first, true));
+    t.states(&server, 3, Some(&s1), (&gone, true));
+    t.nobody_is_fooled("3 after 1");
+    let bad = t.sign(&server, 2, None, (&gone, true));
+    assert_eq!(t.w.store.add_statement(bad), StatementAdded::Bad);
+    let bad = t.sign(&server, 0, None, (&gone, true));
+    assert_eq!(t.w.store.add_statement(bad), StatementAdded::Bad);
+}
+
+/// Only the first statement of a device builds on another device's. With a
+/// later number there would be free ones below it, for something that is
+/// slipped in: so it tells nobody anything, not even "after".
+#[test]
+fn only_the_first_statement_builds_on_another_devices() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[0]));
+    let added = t.adds(&new, t.before);
+    let gone = [t.removed, added];
+    let s1 = t.states(&server, 1, None, (&[added], false));
+    t.states(&new, 7, Some(&s1), (&gone, false));
+    assert_eq!(t.side(), Side::Undecided);
+    let s2 = t.states(&server, 2, Some(&s1), (&[added], true));
+    t.states(&new, 3, Some(&s2), (&gone, false));
+    t.nobody_is_fooled("slipped in below");
+}
+
+/// Its new device says that it had the message before the removal. Its first
+/// one has said otherwise.
+#[test]
+fn a_new_device_cant_overrule_the_first_one() {
+    for n in 0..2 {
+        for knows in [None, Some(1), Some(2)] {
+            let mut t = theft();
+            let (server, new) = (dup(&t.server), dup(&t.others[n]));
+            let (first, gone) = ([t.before], [t.removed]);
+            let s1 = t.states(&server, 1, None, (&first, false));
+            let s2 = t.states(&server, 2, Some(&s1), (&gone, false));
+            let added = t.adds(&new, t.removed);
+            let on = knows.map(|n| if n == 1 { &s1 } else { &s2 });
+            // At once, or with one before the removal in front of it.
+            let mut u = t.w.store.clone();
+            t.states(&new, 1, on, (&[added], true));
+            t.nobody_is_fooled(&format!("device {n}, on {knows:?}"));
+            assert_eq!(t.forks(), 0);
+            std::mem::swap(&mut u, &mut t.w.store);
+            let b = t.states(&new, 1, on, (&first, true));
+            t.states(&new, 2, Some(&b), (&[added], true));
+            t.nobody_is_fooled(&format!("two by device {n}, on {knows:?}"));
+        }
+    }
+}
+
+/// The device was added long before, or is one that claims to have been.
+#[test]
+fn a_device_kept_in_reserve_cant_overrule_the_first_one() {
+    for n in 0..2 {
+        let mut t = theft();
+        let (server, new) = (dup(&t.server), dup(&t.others[n]));
+        let first = [t.before];
+        let added = t.adds(&new, t.before);
+        let gone = [t.removed];
+        let both = [t.removed, added];
+        let s1 = t.states(&server, 1, None, (&first, false));
+        t.states(&server, 2, Some(&s1), (&gone, false));
+        let b = t.states(&new, 1, None, (&[added], true));
+        t.states(&new, 2, Some(&b), (&both, true));
+        t.nobody_is_fooled(&format!("device {n}"));
+    }
+}
+
+/// Its first device never says when it had the removal, and the next one
+/// says that. Once the thief has written something, the first goes on.
+#[test]
+fn a_line_that_was_left_cant_be_finished_later() {
+    for n in 0..2 {
+        for knows in [false, true] {
+            let mut t = theft();
+            let (server, new) = (dup(&t.server), dup(&t.others[n]));
+            let first = [t.before];
+            let s1 = t.states(&server, 1, None, (&first, false));
+            let added = t.adds(&new, t.removed);
+            t.states(&new, 1, knows.then_some(&s1), (&[added], false));
+            assert_eq!(t.side(), Side::After);
+            let s2 = t.states(&server, 2, Some(&s1), (&first, true));
+            t.states(&server, 3, Some(&s2), (&[added], true));
+            t.nobody_is_fooled(&format!("device {n}, knows {knows}"));
+        }
+    }
+}
+
+/// It proves itself a liar with one device, so that only what the other
+/// one says is left.
+#[test]
+fn a_fork_on_purpose_takes_nothing_back() {
+    for n in 0..2 {
+        let mut t = theft();
+        let (server, new) = (dup(&t.server), dup(&t.others[n]));
+        let (first, gone) = ([t.before], [t.removed]);
+        let s1 = t.states(&server, 1, None, (&first, false));
+        t.states(&server, 2, Some(&s1), (&gone, false));
+        let added = t.adds(&new, t.before);
+        let both = [t.removed, added];
+        let b = t.states(&new, 1, Some(&s1), (&[added], true));
+        t.states(&new, 2, Some(&b), (&both, true));
+        t.states(&server, 2, Some(&s1), (&first, false));
+        assert_eq!(t.forks(), 1);
+        t.nobody_is_fooled(&format!("device {n}"));
+        // The owner's app decides then, as for any server that lies.
+        let owner = dup(&t.owner);
+        let o1 = t.states(&owner, 1, None, (&first, false));
+        t.states(&owner, 2, Some(&o1), (&gone, false));
+        assert_eq!(t.side(), Side::After);
+    }
+    // The other way round: the first rests, the new one says no, and forks.
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[0]));
+    let first = [t.before];
+    let s1 = t.states(&server, 1, None, (&first, false));
+    let added = t.adds(&new, t.removed);
+    for said in [false, true] {
+        t.states(&new, 1, Some(&s1), (&[added], said));
+    }
+    assert_eq!(t.forks(), 1);
+    let s2 = t.states(&server, 2, Some(&s1), (&first, true));
+    t.states(&server, 3, Some(&s2), (&[added], true));
+    t.nobody_is_fooled("rested");
+}
+
+/// An honest server that goes on as a new device: what the first one said
+/// stays, whichever key sorts first and whatever arrives first.
+#[test]
+fn a_new_device_goes_on_where_the_last_one_was() {
+    for n in 0..2 {
+        for had in [false, true] {
+            let mut t = theft();
+            let (server, new) = (dup(&t.server), dup(&t.others[n]));
+            let (first, gone) = ([t.before], [t.removed]);
+            let s1 = t.sign(&server, 1, None, (&first, had));
+            let s2 = t.sign(&server, 2, Some(&s1), (&gone, true));
+            let added = t.adds(&new, t.removed);
+            let b1 = t.sign(&new, 1, Some(&s2), (&[added], true));
+            let b2 = t.sign(&new, 2, Some(&b1), (&[added], true));
+            for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+                let mut u = t.w.store.clone();
+                for s in order.map(|n| [&s1, &s2, &b1, &b2][n]) {
+                    u.add_statement(s.clone());
+                }
+                std::mem::swap(&mut u, &mut t.w.store);
+                let when = format!("device {n}, had {had}, {order:?}");
+                let side = if had { Side::Before } else { Side::After };
+                assert_eq!(t.side(), side, "{when}");
+                assert_eq!(t.forks(), 0, "{when}");
+                // What it builds on stays on the disk and is told.
+                let kept = t.w.store.statement_ids();
+                assert!(kept.contains(&s2.id()), "{when}");
+                assert!(t.w.store.open_statement_ids().contains(&s2.id()));
+                std::mem::swap(&mut u, &mut t.w.store);
+            }
+        }
+    }
+}
+
+/// It was put back from an old copy, and somebody still brings what it had
+/// said since. It doesn't look like a liar, and what it had said counts
+/// again where the new device doesn't deny it.
+#[test]
+fn what_a_restored_server_didnt_know_makes_it_no_liar() {
+    for n in 0..2 {
+        let mut t = theft();
+        let (server, new) = (dup(&t.server), dup(&t.others[n]));
+        let (first, gone) = ([t.before], [t.removed]);
+        // The copy knows this one.
+        let s1 = t.states(&server, 1, None, (&first, false));
+        // The message came, the copy is older, and the removal came after.
+        let s2 = t.sign(&server, 2, Some(&s1), (&first, true));
+        let s3 = t.sign(&server, 3, Some(&s2), (&gone, true));
+        let added = t.adds(&new, t.removed);
+        // It has the message back when it starts.
+        let b1 = t.states(&new, 1, Some(&s1), (&[added], true));
+        t.states(&new, 2, Some(&b1), (&[added], true));
+        // It can't say which came first.
+        assert_eq!(t.side(), Side::After, "a tie");
+        t.w.store.add_statement(s3);
+        t.w.store.add_statement(s2);
+        assert_eq!(t.forks(), 0);
+        assert_eq!(t.side(), Side::Before, "somebody still had its word");
+        assert_eq!(t.w.status(&t.msg), EntryStatus::Valid);
+    }
+}
+
+/// It goes on without having all entries back that the last one had listed.
+/// It has nothing to say about what that one had stated already.
+#[test]
+fn a_new_device_that_lacks_a_message_doesnt_deny_it() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[0]));
+    let (first, gone) = ([t.before], [t.removed]);
+    let s1 = t.states(&server, 1, None, (&first, true));
+    let s2 = t.states(&server, 2, Some(&s1), (&gone, true));
+    let added = t.adds(&new, t.removed);
+    t.states(&new, 1, Some(&s2), (&[added], false));
+    assert_eq!(t.side(), Side::Before);
+    assert_eq!(t.forks(), 0);
+}
+
+/// Of the last statement of the old device, which only had new messages,
+/// the new one makes a boundary. It stays on the disk, whatever else of the
+/// old one turns up.
+#[test]
+fn what_a_new_device_builds_on_stays() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[1]));
+    let added = t.adds(&new, t.removed);
+    let first = [t.before];
+    let s1 = t.states(&server, 1, None, (&first, false));
+    let s2 = t.states(&server, 2, Some(&s1), (&first, true));
+    t.states(&new, 1, Some(&s2), (&[added], true));
+    t.states(&server, 3, Some(&s2), (&first, true));
+    let kept = t.w.store.statement_ids();
+    assert!(kept.contains(&s2.id()));
+    assert_eq!(kept, t.w.store.open_statement_ids(), "everybody is told");
+    assert_eq!(t.side(), Side::Before);
+}
+
+/// One device says "before", and of another only the second half is here.
+/// Nothing is accepted that would be taken back a moment later.
+#[test]
+fn half_a_word_is_waited_for() {
+    for n in 0..2 {
+        let mut t = theft();
+        let (server, new) = (dup(&t.server), dup(&t.others[n]));
+        let (first, gone) = ([t.before], [t.removed]);
+        let added = t.adds(&new, t.before);
+        let both = [t.removed, added];
+        let s1 = t.states(&server, 1, None, (&first, true));
+        t.states(&server, 2, Some(&s1), (&gone, true));
+        assert_eq!(t.side(), Side::Before);
+        let b1 = t.sign(&new, 1, None, (&[added], false));
+        t.states(&new, 2, Some(&b1), (&both, false));
+        assert_eq!(t.side(), Side::Undecided, "device {n}");
+        t.w.store.add_statement(b1);
+        assert_eq!(t.side(), Side::After, "device {n}");
+    }
+}
+
+/// Two servers in the list, then only the second. At each removal the first
+/// one in the list at that time decides, and no other server that is lying.
+#[test]
+fn of_two_servers_the_first_at_that_time_decides() {
+    let mut t = theft();
+    let (owner, server) = (dup(&t.owner), dup(&t.server));
+    let c = t.w.community;
+    let second = t.w.identity(95, &[t.before]);
+    let joined = t.w.add(&owner, &second, &[second.id]);
+    let list = |servers| Body::ServerList(ServerList { servers });
+    let both = t.w.mem(&owner, list(vec![server.id, second.id]), &[joined]);
+    // Two more devices of Carol's, removed under each of the lists.
+    let carol = dup(&t.carol);
+    let (one, two) = (carol.device(41), carol.device(42));
+    let has = t.w.add_device(&carol, &one, &[both]);
+    let has = t.w.add_device(&carol, &two, &[has]);
+    let late = [&one, &two].map(|d| t.w.say(d, t.ch, "late", &[], &[has]));
+    let gone_one = t.w.remove_device(&carol, &one, &[has]);
+    let only = t.w.mem(&owner, list(vec![second.id]), &[gone_one]);
+    let gone_two = t.w.remove_device(&carol, &two, &[only]);
+    // `says` whether it lists the late messages with the last statement
+    // before the removal, and so claims that it had them.
+    let mut line = |by: &Person, says: bool, order: &[EntryId]| {
+        let mut prev: Option<HeadsStatement> = None;
+        for (n, head) in order.iter().enumerate() {
+            let mut logs = vec![LogHeads {
+                log: c,
+                heads: vec![*head],
+            }];
+            if says {
+                logs.push(LogHeads {
+                    log: t.ch,
+                    heads: late.to_vec(),
+                });
+            }
+            let id = prev.as_ref().map(HeadsStatement::id);
+            let s = HeadsStatement::sign(&by.key, c, by.id, n as u64 + 1, id, logs);
+            t.w.store.add_statement(s.clone());
+            prev = Some(s);
+        }
+    };
+    let order = [has, gone_one, only, gone_two];
+    line(&second, true, &order);
+    line(&server, false, &order);
+    let side = |y: &EntryId, n: usize| t.w.store.anchor_side(y, &late[n]);
+    assert_eq!(
+        side(&gone_one, 0),
+        Some(Side::After),
+        "the first one's word"
+    );
+    assert_eq!(
+        side(&gone_two, 1),
+        Some(Side::Before),
+        "the second is alone"
+    );
+    assert_eq!(t.forks(), 0);
+}
+
+/// The heads of three logs: the membership log, the channel with the thief's
+/// message, and a log that nobody has.
+fn lists(t: &Theft, heads: &[EntryId], with_msg: bool, z: Option<Hash>) -> Vec<LogHeads> {
+    let mut logs = vec![(t.w.community, heads.to_vec())];
+    logs.extend(with_msg.then(|| (t.ch, vec![t.msg])));
+    logs.extend(z.map(|z| (Hash([200; 32]), vec![z])));
+    let row = |(log, heads)| LogHeads { log, heads };
+    logs.into_iter().map(row).collect()
+}
+
+/// It takes back what it had listed, and hides that behind an entry of some
+/// other log that never comes.
+#[test]
+fn what_is_missing_elsewhere_hides_no_fork() {
+    let mut t = theft();
+    let server = dup(&t.server);
+    let c = t.w.community;
+    let next = |seq, prev, logs| HeadsStatement::sign(&server.key, c, server.id, seq, prev, logs);
+    let z = |n| Some(Hash([n; 32]));
+    let s1 = next(1, None, lists(&t, &[t.before], false, None));
+    let b = next(8, z(7), lists(&t, &[t.before], false, z(1)));
+    let a = next(9, Some(b.id()), lists(&t, &[t.removed], false, z(1)));
+    for s in [&s1, &b, &a] {
+        t.w.store.add_statement(s.clone());
+    }
+    assert_eq!(t.side(), Side::After);
+    let p = next(2, Some(s1.id()), lists(&t, &[t.before], true, z(2)));
+    let x = next(3, Some(p.id()), lists(&t, &[t.removed], true, z(2)));
+    t.w.store.add_statement(p);
+    t.w.store.add_statement(x);
+    t.nobody_is_fooled("a head is missing elsewhere");
+    assert_eq!(t.forks(), 1);
+}
+
+/// It keeps everybody waiting for hundreds of entries, so that nobody looks
+/// at the two statements that show the fork.
+#[test]
+fn a_crowd_hides_no_fork() {
+    let mut t = theft();
+    let server = dup(&t.server);
+    let c = t.w.community;
+    let next = |seq, prev: &HeadsStatement, logs| {
+        HeadsStatement::sign(&server.key, c, server.id, seq, Some(prev.id()), logs)
+    };
+    let first = lists(&t, &[t.before], false, None);
+    let s1 = HeadsStatement::sign(&server.key, c, server.id, 1, None, first.clone());
+    let far = HeadsStatement::sign(&server.key, c, server.id, 7, Some(s1.id()), first.clone());
+    let b = next(8, &far, first);
+    let a = next(9, &b, lists(&t, &[t.removed], false, None));
+    let mut all = vec![s1.clone(), b, a.clone()];
+    let mut last = a;
+    for n in 10..267_u64 {
+        let mut z = [3; 32];
+        z[..8].copy_from_slice(&n.to_be_bytes());
+        last = next(n, &last, lists(&t, &[t.removed], false, Some(Hash(z))));
+        all.push(last.clone());
+    }
+    let lowest = all.iter().map(HeadsStatement::id).min().unwrap();
+    for s in all {
+        t.w.store.add_statement(s);
+    }
+    assert_eq!(t.side(), Side::After);
+    // One more log that nobody has, until the ID sorts first.
+    let low = |seq, prev: &HeadsStatement, heads: &[EntryId]| {
+        (0..100_000_u32)
+            .map(|n| {
+                let mut z = [4; 32];
+                z[..4].copy_from_slice(&n.to_be_bytes());
+                next(seq, prev, lists(&t, heads, true, Some(Hash(z))))
+            })
+            .find(|s| s.id() < lowest)
+            .unwrap()
+    };
+    let p = low(2, &s1, &[t.before]);
+    let x = low(3, &p, &[t.removed]);
+    t.w.store.add_statement(p);
+    t.w.store.add_statement(x);
+    t.nobody_is_fooled("in a crowd");
+    assert_eq!(t.forks(), 1);
+}
+
+/// The first missing entry never comes, and the one that shows the fork
+/// does.
+#[test]
+fn a_fork_shows_with_whatever_entry_comes_first() {
+    let mut t = theft();
+    let server = dup(&t.server);
+    let c = t.w.community;
+    let carol = dup(&t.carol);
+    let text = |s: &str| {
+        Body::Message(Message {
+            text: s.into(),
+            ..Message::default()
+        })
+    };
+    let (key, id, ch, on) = (&carol.key, carol.id, t.ch, [t.before]);
+    let one = t.w.sign(key, id, ch, &text("one"), &[], &on, None, None);
+    let two = t.w.sign(key, id, ch, &text("two"), &[], &on, None, None);
+    let mut seq = 0;
+    let mut said = |head: EntryId, z: Hash, prev: Option<Hash>| {
+        let logs = [(c, t.before), (ch, head), (Hash::ZERO, z)];
+        let logs = logs.map(|(log, h)| LogHeads {
+            log,
+            heads: vec![h],
+        });
+        seq += 1;
+        HeadsStatement::sign(&server.key, c, server.id, seq, prev, logs.to_vec())
+    };
+    let s1 = said(one.id(), Hash([5; 32]), None);
+    let s2 = said(two.id(), Hash([6; 32]), Some(s1.id()));
+    t.w.store.add_statement(s1);
+    t.w.store.add_statement(s2.clone());
+    assert_eq!(t.forks(), 0);
+    // It makes everybody wait for hundreds of others, too.
+    let mut last = s2;
+    for n in 0..600_u16 {
+        let mut z = [0xff; 32];
+        z[30..].copy_from_slice(&n.to_be_bytes());
+        last = said(two.id(), Hash(z), Some(last.id()));
+        t.w.store.add_statement(last.clone());
+    }
+    t.w.deliver(&two);
+    assert_eq!(t.forks(), 1);
+}
+
+/// It takes the device that had said "after" out of its own history, with a
+/// removal of whoever added that one that it dates back. Then only what
+/// another device says is left.
+#[test]
+fn a_device_that_never_was_keeps_its_word() {
+    for fork in [false, true] {
+        let mut t = theft();
+        let (server, two, one) = (dup(&t.server), dup(&t.others[0]), dup(&t.others[1]));
+        let has_two = t.adds(&two, t.before);
+        let has_one = t.adds(&one, has_two);
+        let a1 = t.states(&one, 1, None, (&[has_one], false));
+        t.states(&one, 2, Some(&a1), (&[t.removed, has_one], false));
+        assert_eq!(t.side(), Side::After);
+        if fork {
+            // Its own lie silences it, unless the device was gone by then.
+            t.states(&one, 2, Some(&a1), (&[has_one], false));
+        }
+        let b1 = t.states(&two, 1, None, (&[has_two], true));
+        t.states(&two, 2, Some(&b1), (&[t.removed, has_two], true));
+        t.nobody_is_fooled("before");
+        t.w.remove_device(&two, &server, &[has_two]);
+        t.nobody_is_fooled(&format!("dated back, fork {fork}"));
+    }
+}
+
+/// The statement that says "after" also lists something that nobody has yet:
+/// the removal of the device that signs it. Once that comes out, the
+/// statement counts for nothing.
+#[test]
+fn no_statement_takes_itself_back_later() {
+    let mut t = theft();
+    let (server, two, one) = (dup(&t.server), dup(&t.others[0]), dup(&t.others[1]));
+    let has_two = t.adds(&two, t.before);
+    let has_one = t.adds(&one, has_two);
+    let c = t.w.community;
+    let gone = Body::DeviceRemove(DeviceChange {
+        device: one.key.public(),
+    });
+    let on = [has_one];
+    let gone =
+        t.w.sign(&server.key, server.id, c, &gone, &on, &[], None, None);
+    // Something else came beside it, so that both are heads.
+    let owner = dup(&t.owner);
+    let more = t.w.channel(&owner, "more", &[has_one]);
+    let a1 = t.states(&one, 1, None, (&[has_one], false));
+    t.states(&one, 2, Some(&a1), (&[t.removed, more, gone.id()], false));
+    let said = t.side();
+    let b1 = t.states(&two, 1, None, (&[has_two], true));
+    t.states(&two, 2, Some(&b1), (&[t.removed, has_two], true));
+    let kept: Vec<HeadsStatement> = t.w.store.statements().cloned().collect();
+    t.w.deliver(&gone);
+    assert_eq!(t.forks(), 0);
+    assert!(said != Side::After || t.side() != Side::Before);
+    // Whoever has the entry first doesn't even take it, and comes to the
+    // same.
+    let mut other = deliver_in_order(&t.w.entries[0], &t.w.entries);
+    for s in kept {
+        other.add_statement(s);
+    }
+    assert_eq!(other.anchor_side(&t.removed, &t.msg), Some(t.side()));
+}
+
+/// The device that had said "after" was added by one that the server takes
+/// out of its history later. That it was a device by then stays true.
+#[test]
+fn a_device_isnt_gone_because_of_what_comes_later() {
+    let mut t = theft();
+    let (server, two, one) = (dup(&t.server), dup(&t.others[0]), dup(&t.others[1]));
+    let has_two = t.adds(&two, t.before);
+    let has_one = t.w.add_device(&two, &one, &[has_two]);
+    let carol = dup(&t.carol);
+    let tablet = carol.device(32);
+    let has = t.w.add_device(&carol, &tablet, &[has_one, t.removed]);
+    t.msg = t.w.say(&tablet, t.ch, "send more", &[], &[has]);
+    t.removed = t.w.remove_device(&carol, &tablet, &[has]);
+    let a1 = t.states(&one, 1, None, (&[has], false));
+    t.states(&one, 2, Some(&a1), (&[t.removed], false));
+    assert_eq!(t.side(), Side::After);
+    let b1 = t.states(&server, 1, None, (&[has], true));
+    t.states(&server, 2, Some(&b1), (&[t.removed], true));
+    t.nobody_is_fooled("before");
+    t.w.remove_device(&server, &two, &[has_two]);
+    assert_eq!(t.side(), Side::After);
+}
+
+/// Whoever has the old machine names something that nobody has. Nobody waits
+/// for that at what comes after the removal of the old device.
+#[test]
+fn a_device_that_was_taken_away_leaves_nothing_open() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[1]));
+    let s1 = t.states(&server, 1, None, (&[t.before], false));
+    let added = t.adds(&new, t.removed);
+    let retired = t.w.remove_device(&new, &server, &[added]);
+    let carol = dup(&t.carol);
+    let tablet = carol.device(32);
+    let has = t.w.add_device(&carol, &tablet, &[retired]);
+    t.msg = t.w.say(&tablet, t.ch, "real", &[], &[has]);
+    t.removed = t.w.remove_device(&carol, &tablet, &[has]);
+    let b1 = t.states(&new, 1, Some(&s1), (&[has], true));
+    t.states(&new, 2, Some(&b1), (&[t.removed], true));
+    assert_eq!(t.side(), Side::Before);
+    let made_up = Hash([77; 32]);
+    t.states(&server, 2, Some(&s1), (&[added, made_up], false));
+    assert_eq!(t.side(), Side::Before);
+}
+
+/// The old device forks after the new one built on it. What the new one says
+/// stays, whatever arrives first.
+#[test]
+fn a_fork_of_the_old_device_leaves_what_the_new_one_builds_on() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[1]));
+    let added = t.adds(&new, t.before);
+    let beside = [t.removed, added];
+    let retired = t.w.remove_device(&new, &server, &[added]);
+    let carol = dup(&t.carol);
+    let tablet = carol.device(32);
+    let has = t.w.add_device(&carol, &tablet, &[retired]);
+    t.msg = t.w.say(&tablet, t.ch, "real", &[], &[has]);
+    t.removed = t.w.remove_device(&carol, &tablet, &[has]);
+    let s1 = t.sign(&server, 1, None, (&[added], true));
+    let b1 = t.sign(&new, 1, Some(&s1), (&[t.removed], true));
+    // (Neither contradicts the first one, which so isn't evidence.)
+    let two = [(&beside[..], true), (&beside[1..], true)];
+    let two = two.map(|lists| t.sign(&server, 2, Some(&s1), lists));
+    let all = [s1, b1, two[0].clone(), two[1].clone()];
+    let empty = t.w.store.clone();
+    for order in [[0, 1, 2, 3], [2, 3, 1, 0], [2, 3, 0, 1], [1, 2, 3, 0]] {
+        t.w.store = empty.clone();
+        for (at, n) in order.into_iter().enumerate() {
+            t.w.store.add_statement(all[n].clone());
+            if (at, order) == (3, [0, 1, 2, 3]) {
+                assert_eq!(t.side(), Side::Before, "it was here already");
+            }
+        }
+        // Somebody tells it again what they have.
+        for s in &all {
+            t.w.store.add_statement(s.clone());
+        }
+        assert_eq!(t.forks(), 1, "{order:?}");
+        assert_eq!(t.side(), Side::Before, "{order:?}");
+    }
+}
+
+/// A server that contradicts itself, once, loses its word on old removals
+/// too. The owner's app then states all at once, and so can't say what came
+/// first. Nobody says that the message came late: it waits.
+#[test]
+fn a_fork_makes_nobodys_old_messages_wrong() {
+    let mut t = theft();
+    let (server, owner) = (dup(&t.server), dup(&t.owner));
+    let s1 = t.states(&server, 1, None, (&[t.before], true));
+    let s2 = t.states(&server, 2, Some(&s1), (&[t.removed], true));
+    assert_eq!(t.w.status(&t.msg), EntryStatus::Valid);
+    t.states(&server, 3, Some(&s2), (&[t.before], true));
+    assert_eq!(t.forks(), 1);
+    t.states(&owner, 1, None, (&[t.removed], true));
+    assert_eq!(t.w.status(&t.msg), EntryStatus::Pending);
+    // A liar among those who are asked later changes nothing: the first one
+    // had said that both came at once.
+    let mut t = theft();
+    t.states(&server, 1, None, (&[t.removed], true));
+    assert_eq!(t.side(), Side::After);
+    for heads in [t.before, t.removed] {
+        t.states(&owner, 1, None, (&[heads], false));
+    }
+    assert_eq!(t.forks(), 1);
+    assert_eq!(t.side(), Side::After);
+}
+
+/// Whoever has the old machine can make its word worthless, until the old
+/// device is taken away. After that, no longer.
+#[test]
+fn a_device_that_was_taken_away_silences_nobody() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[1]));
+    let s1 = t.states(&server, 1, None, (&[t.before], false));
+    let added = t.adds(&new, t.removed);
+    let b1 = t.states(&new, 1, Some(&s1), (&[added], false));
+    let retired = t.w.remove_device(&new, &server, &[added]);
+    let b2 = t.states(&new, 2, Some(&b1), (&[retired], false));
+    // A second phone, removed after that.
+    let carol = dup(&t.carol);
+    let tablet = carol.device(32);
+    let has = t.w.add_device(&carol, &tablet, &[retired]);
+    let b3 = t.states(&new, 3, Some(&b2), (&[has], false));
+    let msg = t.w.say(&tablet, t.ch, "real", &[], &[has]);
+    let c = t.w.community;
+    let gone = t.w.remove_device(&carol, &tablet, &[has]);
+    let (mut seq, mut prev) = (3, b3);
+    for heads in [has, gone] {
+        seq += 1;
+        let logs = [(c, vec![heads]), (t.ch, vec![msg])];
+        let logs = logs.map(|(log, heads)| LogHeads { log, heads }).to_vec();
+        let id = Some(prev.id());
+        prev = HeadsStatement::sign(&new.key, c, new.id, seq, id, logs);
+        t.w.store.add_statement(prev.clone());
+    }
+    assert_eq!(t.w.store.anchor_side(&gone, &msg), Some(Side::Before));
+    // The thief of the old machine signs a second first statement.
+    t.states(&server, 1, None, (&[t.removed], false));
+    assert_eq!(t.forks(), 1);
+    assert_eq!(t.w.store.anchor_side(&gone, &msg), Some(Side::Before));
+    // What was put out before that has lost its word.
+    t.nobody_is_fooled("before it was taken away");
+}
+
+/// The server's word on the removal also names a removal of its own device,
+/// and nobody is given that one. When it comes out, the word is gone, and
+/// another device of the server says the opposite.
+#[test]
+fn a_removal_kept_back_takes_nothing_back() {
+    for n in 0..2 {
+        let mut t = theft();
+        let (server, new) = (dup(&t.server), dup(&t.others[n]));
+        let added = t.adds(&new, t.before);
+        let body = Body::DeviceRemove(DeviceChange {
+            device: server.key.public(),
+        });
+        let (c, on) = (t.w.community, [added]);
+        let secret = t.w.sign(&new.key, new.id, c, &body, &on, &[], None, None);
+        let mut both = [t.removed, secret.id()];
+        both.sort_unstable();
+        t.states(&server, 1, None, (&both, false));
+        let first = t.side();
+        // Weeks later.
+        t.w.deliver(&secret);
+        let b = t.states(&new, 1, None, (&[added], true));
+        t.states(&new, 2, Some(&b), (&both, true));
+        assert_eq!(t.forks(), 0);
+        assert!(first != Side::After || t.side() != Side::Before);
+    }
+}
+
+/// A device of the server was out when the tablet was removed, and a
+/// recovery brought it back. It says "after" and contradicts itself, and as
+/// it was out at that time, that harms nobody else: then its "after" can't
+/// have counted either.
+#[test]
+fn a_device_that_came_back_takes_nothing_back() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[1]));
+    let c = t.w.community;
+    let added = t.adds(&new, t.removed);
+    let retired = t.w.remove_device(&new, &server, &[added]);
+    let carol = dup(&t.carol);
+    let tablet = carol.device(32);
+    let has = t.w.add_device(&carol, &tablet, &[retired]);
+    t.removed = t.w.remove_device(&carol, &tablet, &[has]);
+    let body = Body::IdentityRecover(IdentityRecover {
+        next: key(253).public(),
+        devices: Some(vec![server.key.public(), new.key.public()]),
+    });
+    let (code, on) = (key(254), [t.removed]);
+    let back = t.w.sign(&code, server.id, c, &body, &on, &[], None, None);
+    let back = t.w.deliver(&back);
+    t.states(&server, 1, None, (&[back], false));
+    // Written after that, by the thief of the tablet.
+    t.msg = t.w.say(&tablet, t.ch, "as if before", &[], &[has]);
+    let first = t.side();
+    // (Before the recovery it was out, so this one has to list that too.)
+    t.states(&server, 1, None, (&[back], true));
+    assert_eq!(t.forks(), 1);
+    let b1 = t.states(&new, 1, None, (&[has], true));
+    t.states(&new, 2, Some(&b1), (&[back], true));
+    assert!(first != Side::After || t.side() != Side::Before);
+}
+
+/// Whether a statement is taken depends on what it lists, and not on when it
+/// came: two apps with the same entries and statements say the same. Here
+/// one of a device that wasn't one yet by the statement's own heads, then an
+/// honest one, and one that names what comes later.
+#[test]
+fn the_order_of_arrival_makes_no_difference() {
+    for case in 0..3 {
+        let mut t = theft();
+        let (server, new) = (dup(&t.server), dup(&t.others[1]));
+        let added = t.adds(&new, t.before);
+        let both = [t.removed, added];
+        let first = if case == 0 { t.before } else { added };
+        let s1 = t.sign(&new, 1, None, (&[first], true));
+        let s2 = t.sign(&new, 2, Some(&s1), (&both, true));
+        let mut said = vec![s1, s2.clone()];
+        let last = t.w.remove_device(&server, &new, &[added]);
+        if case == 2 {
+            said.push(t.sign(&new, 2, Some(&said[0]), (&[last], false)));
+            said.push(t.sign(&new, 3, Some(&s2), (&[last, t.removed], false)));
+        }
+        let all = t.w.entries.clone();
+        let sides = (0..=all.len()).filter_map(|n| {
+            // The statements come after `n` entries.
+            let mut store = CommunityStore::new(all[0].bytes()).unwrap();
+            for (at, e) in all.iter().enumerate() {
+                if at == n.max(1) {
+                    said.iter()
+                        .for_each(|s| drop(store.add_statement(s.clone())));
+                }
+                if at > 0 {
+                    store.insert(e.bytes()).unwrap();
+                }
+            }
+            // Once more, now that everything is there.
+            said.iter()
+                .for_each(|s| drop(store.add_statement(s.clone())));
+            let forks = store.statement_forks().len();
+            Some((store.anchor_side(&t.removed, &t.msg)?, forks))
+        });
+        let sides: Vec<_> = sides.collect();
+        let honest = if case == 0 {
+            Side::Undecided
+        } else {
+            Side::Before
+        };
+        assert_eq!(sides, vec![(honest, 0); all.len() + 1], "case {case}");
+    }
+}

@@ -64,7 +64,7 @@ impl Bringer {
         let c = self.genesis.id();
         // (Its key is its own: what it signed itself is let in anyway.)
         let mut cfg = NodeConfig::server(c, SigningKey::from_seed([2; 32]));
-        cfg.first_statement_seq = if lost { 100 } else { 0 };
+        cfg.stated = if lost { 100 } else { 0 };
         cfg.limits.given_back = GivenBack {
             membership: 100,
             content: given_back,
@@ -210,7 +210,7 @@ fn the_share_of_the_membership_stays_quick_to_work_out() {
     let mut b = Bringer::new();
     let c = b.genesis.id();
     let mut cfg = NodeConfig::server(c, SigningKey::from_seed([2; 32]));
-    cfg.first_statement_seq = 100;
+    cfg.stated = 100;
     let mut lost = SyncNode::new(cfg, b.genesis.bytes()).unwrap();
     let mut taken = 0;
     loop {
@@ -343,7 +343,7 @@ fn what_a_change_costs_with_junk_in_the_log() {
         store.membership();
         let once = start.elapsed();
         let mut cfg = NodeConfig::server(c, SigningKey::from_seed([2; 32]));
-        cfg.first_statement_seq = 0;
+        cfg.stated = 0;
         let mut server = SyncNode::from_store(cfg, store.clone());
         let host = SigningKey::from_seed([2; 32]).public();
         let cfg = NodeConfig::member(PeerId(host.0), host);

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pooch_crypto::PublicKey;
 use pooch_identity::IdOp;
-use pooch_wire::body::{Body, Role};
-use pooch_wire::{EntryId, IdentityId};
+use pooch_wire::IdentityId;
+use pooch_wire::body::{Body, Role, RoleSet};
 
 use crate::{CommunityState, MembershipView};
 
@@ -26,21 +26,17 @@ impl MembershipView {
         !self.effective_matching(listed).is_empty()
     }
 
-    /// Whether `identity` is a sequencer ([`sequencers`]) with `device` in
-    /// the state at `heads`, by what is known today.
-    pub fn sequencer_at(
-        &self,
-        identity: &IdentityId,
-        device: &PublicKey,
-        heads: &[EntryId],
-    ) -> bool {
-        let set = self.graph().closure_of_ids(heads);
-        if !self.identities().device_valid_in(identity, device, &set) {
-            return false;
-        }
-        let state = self.state_in(&set);
-        let listed = state.servers.contains(identity) && state.is_member(identity);
-        listed || state.role(identity) >= Some(Role::Admin)
+    /// Whether `identity` could ever say something about the order: it was on
+    /// the server list, an admin or the owner at any time, by what counts
+    /// here.
+    pub fn was_sequencer(&self, identity: &IdentityId) -> bool {
+        let raised = |b: &Body| {
+            let admin = |r: &RoleSet| r.target == *identity && r.role >= Role::Admin;
+            matches!(b, Body::RoleSet(r) if admin(r))
+        };
+        self.state().role(identity) >= Some(Role::Admin)
+            || self.was_server(identity)
+            || !self.effective_matching(raised).is_empty()
     }
 
     /// Every entry that counts and can be a cut-off

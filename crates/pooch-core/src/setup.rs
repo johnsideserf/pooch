@@ -150,12 +150,12 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
         identity: founded.server_identity.to_hex(),
         server: server_info.clone(),
         next_seq: founded.server_next_seq,
+        stated: Default::default(),
         device_name: "community server".into(),
         host: Some(HostConfig {
             relay_port,
             quic_port,
             bind_ip: setup.bind_ip.to_string(),
-            stmt_seq_reserved: 0,
             settings: setup.settings.clone(),
             backup_relay: setup.backup_relay.clone(),
             port_mapping: setup.port_mapping,
@@ -193,6 +193,7 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
         identity: founded.community.to_hex(),
         server: server_info,
         next_seq: founded.owner_next_seq,
+        stated: Default::default(),
         device_name: setup.device_name.clone(),
         max_file: None,
         ended: None,
@@ -302,6 +303,7 @@ pub fn create_member_profile(
         community_name: community_name(&welcomed.genesis),
         identity: welcomed.identity.to_hex(),
         server,
+        stated: Default::default(),
         // A joiner signed its identity_genesis with seq 1 and its key
         // package entry with seq 2.
         next_seq: match (&welcomed.identity_genesis, &welcomed.key_package) {

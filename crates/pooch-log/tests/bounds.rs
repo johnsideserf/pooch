@@ -32,9 +32,15 @@ fn next(
     HeadsStatement::sign(&by.key, c, by.id, seq, prev.map(HeadsStatement::id), logs)
 }
 
-/// `logs` logs that don't exist, then `many` statements that each name
-/// another head for the membership log that nobody has.
-fn junk_statements(by: &Person, c: Hash, real: Hash, logs: u32, many: u32) -> Vec<HeadsStatement> {
+/// `logs` logs that don't exist, then a statement for each of `changes`,
+/// which it names for the membership log.
+fn junk_statements(
+    by: &Person,
+    c: Hash,
+    real: Hash,
+    logs: u32,
+    changes: impl Iterator<Item = Hash>,
+) -> Vec<HeadsStatement> {
     let list = |head: Hash| {
         let one = |n| LogHeads {
             log: made_up(0, n),
@@ -48,8 +54,8 @@ fn junk_statements(by: &Person, c: Hash, real: Hash, logs: u32, many: u32) -> Ve
         all
     };
     let mut out = vec![next(by, c, None, list(real))];
-    for n in 0..many {
-        let s = next(by, c, out.last(), list(made_up(1, n)));
+    for change in changes {
+        let s = next(by, c, out.last(), list(change));
         out.push(s);
     }
     out
@@ -65,7 +71,8 @@ fn listed(s: &CommunityStore) -> usize {
 fn an_admins_statements_cost_little() {
     let (mut w, _owner, alice, _bob, carol, ch) = community();
     let c = w.community;
-    for s in junk_statements(&alice, c, ch, 20_000, 200) {
+    let nobodys = (0..200).map(|n| made_up(1, n));
+    for s in junk_statements(&alice, c, ch, 20_000, nobodys) {
         w.store.add_statement(s);
     }
     let on = w.store.heads(&c);
@@ -108,8 +115,21 @@ fn many_short_statements_stay_within_bounds() {
     let bad = next(&owner, c, Some(&second), vec![row(c, vec![on])]);
     w.store.add_statement(first.clone());
     w.store.add_statement(second.clone());
+    let mut changes = Vec::new();
+    let mut last = on;
+    for n in 0..1_500 {
+        let body = Body::ProfileSet(ProfileSet {
+            name: format!("Alice {n}"),
+            avatar: None,
+        });
+        last = w.mem(&alice, body, &[last]);
+        changes.push(last);
+    }
     let start = Instant::now();
-    for s in junk_statements(&alice, c, on, 1_000, 3_000) {
+    // As many again name something that nobody has: few of those are kept.
+    let nobodys = (0..1_500).map(|n| made_up(1, n));
+    let all = changes.into_iter().chain(nobodys);
+    for s in junk_statements(&alice, c, on, 1_000, all) {
         w.store.add_statement(s);
     }
     println!("3,000 short ones: {:?}", start.elapsed());

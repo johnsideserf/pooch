@@ -156,9 +156,12 @@ pub struct NodeConfig {
     /// a sequencer and has had no server session for
     /// [`Limits::admin_statement_after`] ticks.
     pub signer: Option<Signer>,
-    /// The lowest statement sequence number to use next (an honest signer
-    /// never reuses one; the store's own latest statement also counts).
-    pub first_statement_seq: u64,
+    /// If this is more than the number of its last statement in the store,
+    /// this signer has lost statements, and may have used every number up to
+    /// this one. It goes on above it then, because a number used twice makes
+    /// it a liar, and if it has none at all it waits until somebody brings
+    /// one back. Otherwise its numbers have no gap ([`pooch_log::anchor`]).
+    pub stated: u64,
     /// The frame budget: the smallest `max_frame` of the transports in use.
     pub max_frame: usize,
     /// Resource limits.
@@ -175,7 +178,7 @@ impl NodeConfig {
             server_peer: Some(server),
             server_key: Some(server_key),
             signer: None,
-            first_statement_seq: 0,
+            stated: 0,
             max_frame: MAX_FRAME,
             limits: Limits::default(),
         }
@@ -190,7 +193,7 @@ impl NodeConfig {
             server_peer: None,
             server_key: None,
             signer: None,
-            first_statement_seq: 0,
+            stated: 0,
             max_frame: MAX_FRAME,
             limits: Limits::default(),
         }
@@ -205,7 +208,7 @@ impl NodeConfig {
             server_peer: None,
             server_key: Some(key.public()),
             signer: Some(Signer { identity, key }),
-            first_statement_seq: 0,
+            stated: 0,
             max_frame: MAX_FRAME,
             limits: Limits::default(),
         }

@@ -955,11 +955,40 @@ impl Identities {
     /// device all the same: it was removed, or the device that added it was
     /// removed at that moment (spike 15). False for a device nobody added.
     pub fn device_gone(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
-        let named = self
-            .ops
-            .claims(device)
-            .any(|(n, who)| set.contains(n) && who == *identity);
-        named && !self.device_valid_in(identity, device, set)
+        self.names(identity, device, set) && !self.device_valid_in(identity, device, set)
+    }
+
+    /// Whether something in `set` says that `device` is one of `identity`'s,
+    /// counting or not.
+    pub fn names(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
+        let mut claims = self.ops.claims(device);
+        claims.any(|(n, who)| set.contains(n) && who == *identity)
+    }
+
+    /// Whether `device` was one of `identity`'s for whoever has seen `set`
+    /// and no more, if that is plain from here. Then it never changes, whatever
+    /// arrives later: a removal is judged by its own past alone, and an
+    /// addition can only stop counting. `None` if somebody has to look at the
+    /// log as it was then: after a recovery, or if an addition may have
+    /// stopped counting.
+    pub fn stood_in(
+        &self,
+        identity: &IdentityId,
+        device: &PublicKey,
+        set: &BitSet,
+    ) -> Option<bool> {
+        if !self.names(identity, device, set) {
+            return Some(false);
+        }
+        if self.recs.any(identity) {
+            return None;
+        }
+        if self.device_valid_in(identity, device, set) {
+            return Some(true);
+        }
+        let mut removals = at(&self.ops.removes, &(*identity, *device)).iter();
+        let gone = removals.any(|&n| set.contains(n) && self.is_effective(n));
+        gone.then_some(false)
     }
 
     /// Every identity with an effective genesis, sorted.

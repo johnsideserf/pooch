@@ -601,7 +601,7 @@ impl MemberCore {
     /// A member over an open profile. `connected` is true when an
     /// [`Enroll`] just authenticated on the current connection.
     pub fn new(
-        profile: Profile,
+        mut profile: Profile,
         store: CommunityStore,
         local: PeerId,
         server: DialInfo,
@@ -614,9 +614,13 @@ impl MemberCore {
         // statements) while the server is out of reach; the node checks
         // the role itself.
         let identity = profile.config.identity_id()?;
-        let cfg = NodeConfig::member(server.peer, statement_key)
+        let mut cfg = NodeConfig::member(server.peer, statement_key)
             .with_max_frame(MAX_FRAME - 1)
             .with_signer(identity, profile.device.duplicate());
+        cfg.stated = profile.stated(&store);
+        if cfg.stated > 0 {
+            profile.save_config()?;
+        }
         let mut node = SyncNode::from_store(cfg, store);
         node.enable_journal();
         node.enable_statement_journal();
@@ -1138,7 +1142,7 @@ impl MemberCore {
     /// anything: there is no limit then.)
     pub(crate) fn room_for(&self, changes: usize) -> Result<(), CoreError> {
         let waiting = self.unconfirmed(&self.profile.config.identity_id()?);
-        if waiting + changes <= MAX_UNCONFIRMED || !self.node.fork_proofs().is_empty() {
+        if waiting + changes <= MAX_UNCONFIRMED || self.node.server_lied() {
             return Ok(());
         }
         Err(CoreError::NotReady(format!(
@@ -1419,11 +1423,18 @@ impl MemberCore {
     }
 
     pub(crate) fn persist(&mut self) -> Result<(), CoreError> {
-        let changes = self.node.take_statement_changes();
-        self.profile.persist_statements(&changes)?;
         let new = self.node.take_inserted();
+        // The entries before the statements that name them, now or later.
+        if !new.is_empty()
+            && let Err(e) = self.profile.persist(&new)
+        {
+            self.node.put_back_inserted(new);
+            return Err(e);
+        }
+        let changes = self.node.take_statement_changes();
+        self.profile.persist_statements(changes)?;
+        self.profile.note_stated(&self.node)?;
         if !new.is_empty() {
-            self.profile.persist(&new)?;
             let entries: Vec<pooch_wire::SignedEntry> = new
                 .iter()
                 .filter_map(|b| pooch_wire::SignedEntry::decode(b).ok())

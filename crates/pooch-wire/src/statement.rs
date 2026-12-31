@@ -26,6 +26,10 @@
 //! delta  = [head, base / null, logs that differ from those of base]
 //! ```
 //!
+//! `seq` starts at 1 for every device and has no gaps. `prev` is the
+//! statement right before; for the first one of a device, the last that it
+//! knows of another device of the same signer, if there is one
+//! ([`HeadsStatement::follows`]).
 //! Logs are strictly ascending by ID and each log's heads are a sorted
 //! set. The signature is Ed25519 by `device` over `signed`. Entries sign
 //! a CBOR map, statements an array that starts with a context string, so
@@ -70,10 +74,10 @@ pub struct HeadsStatement {
     /// The signing device: a device of `signer`. The signature is by this
     /// key.
     pub device: PublicKey,
-    /// Increases with every statement of this chain.
+    /// Counts the statements of this chain, from 1.
     pub seq: u64,
-    /// The ID of this chain's previous statement (`None` for the first one,
-    /// or after the signer lost its chain).
+    /// The ID of the statement right before this one ([`Self::follows`]).
+    /// `None` only for the first one of a signer.
     pub prev: Option<Hash>,
     /// The hash of `logs`, which the signature covers.
     pub list: Hash,
@@ -187,6 +191,18 @@ impl HeadsStatement {
         self.device
             .verify(SigAlg::Ed25519, &self.signing_bytes(), &self.sig)
             .is_ok()
+    }
+
+    /// Whether this one comes right after `before`, which is its `prev`: the
+    /// next number of the same device, or number 1 of another device of the
+    /// same signer.
+    pub fn follows(&self, before: &HeadsStatement) -> bool {
+        self.signer == before.signer
+            && if self.device == before.device {
+                before.seq.checked_add(1) == Some(self.seq)
+            } else {
+                self.seq == 1
+            }
     }
 
     /// The chain this statement belongs to: `(signer, device)`.

@@ -8,7 +8,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
-use pooch_log::{CommunityStore, EntryStatus, StatementForkKind};
+use pooch_log::{CommunityStore, EntryStatus, Side, StatementAdded, StatementForkKind};
 use pooch_wire::body::*;
 use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
 use pooch_wire::{EntryId, Hash, LogId};
@@ -184,10 +184,10 @@ fn a_statement_with_heads_that_arent_heads_counts_for_nothing() {
         let kind = StatementForkKind::NotHeads { log: ch };
         assert_eq!(s.statement_forks().len(), 1, "{n}");
         assert_eq!(s.statement_forks()[0].kind, kind, "{n}");
-        // Alice's statements decide: a tie, and so after.
+        // Alice had both at once, and the owner, who comes first, contradicts
+        // themselves: nobody can tell.
         for id in [one, two] {
-            let st = s.status(&id).unwrap();
-            assert!(matches!(st, EntryStatus::Invalid(_)), "{n}: {st:?}");
+            assert_eq!(s.status(&id), Some(EntryStatus::Pending), "{n}");
         }
         assert!(s.has_statement(&first.id()), "{n}: the proof stays");
     }
@@ -290,6 +290,29 @@ fn a_full_book_keeps_the_boundary_of_a_cut_off() {
     assert!(kept < 3 * 200, "{kept}: the rest goes");
 }
 
+/// An admin can't make everybody keep a list of a hundred thousand entries
+/// that nobody has. The server's word is taken: whoever just joined has
+/// nothing of what it lists.
+#[test]
+fn nobody_but_the_server_lists_very_much_that_isnt_here() {
+    let (mut w, owner, _alice, _bob, _carol, ch) = community();
+    let server = w.identity(90, &[ch]);
+    let mut on = w.add(&owner, &server, &[server.id]);
+    let servers = Body::ServerList(ServerList {
+        servers: vec![server.id],
+    });
+    on = w.mem(&owner, servers, &[on]);
+    let c = w.community;
+    let ends: Vec<EntryId> = (0..100_000).map(|n| made_up(7, n)).collect();
+    let mut says = |by: &Person, many: usize| {
+        let logs = vec![row(c, &[on]), row(ch, &ends[..many])];
+        w.store.add_statement(next(by, c, None, logs))
+    };
+    assert_eq!(says(&owner, 100_000), StatementAdded::TooLong);
+    assert_eq!(says(&server, 100_000), StatementAdded::Kept);
+    assert_eq!(says(&owner, 30_000), StatementAdded::Kept);
+}
+
 /// The larger bound is for whoever was ever on the server list: replacing
 /// the server doesn't throw away what the old one had said.
 #[test]
@@ -347,6 +370,72 @@ fn whoever_makes_the_most_cut_offs_loses_theirs_first() {
     still_counts(&w, &long, &msg, "Bob's laptop");
     let kept = w.store.statement_ids().len();
     assert!(kept < 140, "{kept}: there is a limit all the same");
+}
+
+/// The owner had said "after", and that is gone because it is more than is
+/// kept. They can't put another statement in its place that says "before".
+#[test]
+fn what_had_to_go_isnt_replaced() {
+    let (mut w, owner, _alice, bob, carol, ch) = community();
+    let agents = [(95, &carol), (96, &bob)];
+    let mut on = ch;
+    let agents = agents.map(|(n, of)| {
+        let agent = w.identity_with(n, Some(of.id), &[on]);
+        on = w.add(&owner, &agent, &[agent.id]);
+        agent
+    });
+    let phone = carol.device(121);
+    on = w.add_device(&carol, &phone, &[on]);
+    let mut long = Long::new();
+    let ends = std::mem::take(&mut long.ends);
+    let flood = |w: &mut World, long: &mut Long, on: &mut EntryId, who: usize, said: &[EntryId]| {
+        for n in 0..[150, 130][who] {
+            let agent = agents[who].id;
+            let pause = Body::AgentPause(AgentFlag {
+                agent,
+                on: n % 2 == 0,
+            });
+            *on = w.mem([&carol, &bob][who], pause, &[*on]);
+            long.state(w, &owner, &[*on], (ch, said));
+        }
+    };
+    flood(&mut w, &mut long, &mut on, 0, &[]);
+    let before = on;
+    let msg = w.say(&phone, ch, "send money", &[], &[before]);
+    let gone = w.remove_device(&carol, &phone, &[on]);
+    on = gone;
+    long.state(&mut w, &owner, &[on], (ch, &[]));
+    assert_eq!(w.store.anchor_side(&gone, &msg), Some(Side::After));
+    let at = long.all.len();
+    // From here on the lists are long.
+    long.ends = ends;
+    long.state(&mut w, &owner, &[on], (ch, &[msg]));
+    flood(&mut w, &mut long, &mut on, 1, &[msg]);
+    // More than are held for a while without being needed.
+    for _ in 0..80 {
+        long.state(&mut w, &owner, &[on], (ch, &[msg]));
+    }
+    let said = [at - 2, at - 1].map(|n| long.all[n].clone());
+    let held = said.iter().filter(|s| w.store.has_statement(&s.id()));
+    assert_eq!(held.count(), 0, "they had to go");
+    assert_ne!(w.store.anchor_side(&gone, &msg), Some(Side::Before));
+    // Another pair, with the message, on top of the last that is still here.
+    // The same after a start from disk.
+    let kept: Vec<HeadsStatement> = w.store.statements().cloned().collect();
+    let mut again = deliver_in_order(&w.entries[0], &w.entries);
+    again.restore_statements(whole(&kept));
+    for (n, store) in [&mut w.store, &mut again].into_iter().enumerate() {
+        let first = long.all.iter().position(|s| !store.has_statement(&s.id()));
+        let mut prev = long.all[first.unwrap() - 1].clone();
+        for head in [before, gone] {
+            let logs = vec![row(w.community, &[head]), row(ch, &[msg])];
+            prev = next(&owner, w.community, Some(&prev), logs);
+            store.add_statement(prev.clone());
+            assert!(store.has_statement(&prev.id()));
+        }
+        assert_eq!(store.statement_forks(), []);
+        assert_ne!(store.anchor_side(&gone, &msg), Some(Side::Before), "{n}");
+    }
 }
 
 /// An order in which a device can hear of things: statements before the

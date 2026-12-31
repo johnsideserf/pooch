@@ -239,7 +239,16 @@ fn many_statements_that_name_many_logs_take_little_room() {
     // As the community's server: nobody else keeps this many.
     let on = w.store.heads(&c);
     let servers = vec![owner.id];
-    w.mem(&owner, Body::ServerList(ServerList { servers }), &on);
+    let mut on = w.mem(&owner, Body::ServerList(ServerList { servers }), &on);
+    let mut changes = Vec::new();
+    for n in 0..2000 {
+        let body = Body::ProfileSet(ProfileSet {
+            name: format!("Name {n}"),
+            avatar: None,
+        });
+        on = w.mem(&owner, body, &[on]);
+        changes.push(on);
+    }
     w.store.enable_statement_journal();
     let id = |a: u32, b: u32| {
         let mut h = [7; 32];
@@ -247,7 +256,7 @@ fn many_statements_that_name_many_logs_take_little_room() {
         h[4..8].copy_from_slice(&b.to_be_bytes());
         Hash(h)
     };
-    // Nobody here has any of these entries, which nothing here needs.
+    // Nobody here has any of these messages, which nothing here needs.
     let mut said = vec![0; 500];
     let (mut whole, mut kept) = (0, BTreeMap::new());
     let mut last: Option<HeadsStatement> = None;
@@ -255,7 +264,7 @@ fn many_statements_that_name_many_logs_take_little_room() {
         said[n as usize * 7 % 500] = n;
         let mut logs = vec![LogHeads {
             log: c,
-            heads: vec![id(u32::MAX, n / 2)],
+            heads: vec![changes[n as usize / 2]],
         }];
         logs.extend(said.iter().enumerate().map(|(log, last)| LogHeads {
             log: id(log as u32, 0),

@@ -489,8 +489,9 @@ pub struct SyncNode {
     last_statement_at: Option<u64>,
     // Member side.
     statements: BTreeMap<(u64, pooch_wire::Hash), HeadsStatement>,
-    /// Statements to compare, and the entry that each pair waits for.
-    pending_pairs: BTreeMap<Pair, Option<EntryId>>,
+    /// Statements to compare, and the entries that each pair waits for: one
+    /// of each log for which it can't be told yet.
+    pending_pairs: BTreeMap<Pair, Option<BTreeSet<EntryId>>>,
     proofs: Vec<ForkProof>,
     proof_ids: BTreeSet<(pooch_wire::Hash, pooch_wire::Hash)>,
     pending_proofs: Vec<(ForkProof, PeerId)>,
@@ -520,8 +521,12 @@ pub struct SyncNode {
     /// Entries that a statement of this node's own lists and that it
     /// doesn't hold ([`SyncNode::lost_something`]).
     lost: BTreeSet<EntryId>,
-    /// It has signed statements before and holds none of them.
+    /// It has signed statements before and holds none of them, or not the
+    /// last.
     lost_all: bool,
+    /// So many ticks with somebody connected it still waits before it signs,
+    /// because it lost statements ([`AFTER_A_LOSS`]).
+    after_loss: u64,
     /// Entries that weren't taken, so that nobody is asked for them again.
     turned_away: BTreeSet<EntryId>,
     // Limits on what one person can add.
@@ -550,6 +555,11 @@ pub struct SyncNode {
 pub const GRACE: u64 = 200;
 /// Most IDs remembered in `turned_away`.
 const MAX_TURNED_AWAY: usize = 10_000;
+/// Ticks that a signer waits after it lost statements and got one back (5 s,
+/// four rounds). It may have lost entries as well. If it went on without a
+/// later statement, and what that one lists, it would drop what it had
+/// stated and look like a liar.
+const AFTER_A_LOSS: u64 = 100;
 
 /// Two statements, each by its `seq` and ID.
 type Pair = ((u64, Hash), (u64, Hash));
@@ -595,19 +605,25 @@ impl SyncNode {
 
     /// A node over an existing store.
     pub fn from_store(cfg: NodeConfig, store: CommunityStore) -> SyncNode {
-        let stmt_seq = cfg.first_statement_seq;
         // Once is enough: what this node signs from now on lists only what
         // it holds, and what others bring is looked at when it comes
         // (`book_statement`).
         let me = cfg.signer.as_ref().map(|s| s.key.public());
         let mine = || store.statements().filter(|s| Some(s.device) == me);
-        let lost_all = me.is_some() && stmt_seq > 0 && mine().next().is_none();
+        let last = mine().map(|s| s.seq).max().unwrap_or(0);
+        let stated = cfg.stated;
+        let lost_all = me.is_some() && cfg.stated > 0 && last == 0;
         let heads = mine().flat_map(heads_in);
         let lost = heads.filter(|h| !store.contains(h)).collect();
         SyncNode {
             time: None,
             lost,
             lost_all,
+            after_loss: if me.is_some() && stated > last {
+                AFTER_A_LOSS
+            } else {
+                0
+            },
             cfg,
             store,
             now: 0,
@@ -621,7 +637,7 @@ impl SyncNode {
             last_full_heads: 0,
             next_req: 1,
             outbox: VecDeque::new(),
-            stmt_seq,
+            stmt_seq: last,
             last_statement: None,
             last_statement_at: None,
             statements: BTreeMap::new(),
@@ -742,11 +758,11 @@ impl SyncNode {
             .unwrap_or_default()
     }
 
-    /// The last heads-statement sequence number used (server). A server
-    /// persists a value at or above it and restarts from there
-    /// ([`NodeConfig::first_statement_seq`]).
+    /// The number of the last statement that it signed, or what it was told
+    /// ([`NodeConfig::stated`]). A signer keeps it, or a higher one, apart
+    /// from its store.
     pub fn statement_seq(&self) -> u64 {
-        self.stmt_seq
+        self.stmt_seq.max(self.cfg.stated)
     }
 
     // ------------------------------------------------------------------
@@ -776,6 +792,31 @@ impl SyncNode {
     /// Fork proofs held.
     pub fn fork_proofs(&self) -> &[ForkProof] {
         &self.proofs
+    }
+
+    /// Gives back what [`SyncNode::take_inserted`] took and couldn't be
+    /// written, to be taken again.
+    pub fn put_back_inserted(&mut self, entries: Vec<Vec<u8>>) {
+        if let Some(j) = self.journal.as_mut() {
+            j.splice(..0, entries);
+        }
+    }
+
+    /// Whether the server has contradicted itself, with this device or with
+    /// another one that isn't taken away yet: nothing that it says about the
+    /// order counts then.
+    pub fn server_lied(&self) -> bool {
+        let Some(key) = self.cfg.server_key else {
+            return false;
+        };
+        let (forks, view) = (self.store.statement_forks(), self.store.membership());
+        !self.proofs.is_empty()
+            || forks.iter().any(|f| {
+                let (signer, device) = &f.chain;
+                *device == key
+                    || (view.device_valid_at(signer, &key, &view.heads())
+                        && self.store.is_silent(signer))
+            })
     }
 
     /// Server statements held (members).
@@ -1110,6 +1151,10 @@ impl SyncNode {
             && self.is_ready(&server)
         {
             self.last_server_session = Some(now);
+        }
+        // Whoever is connected says in every round what they have.
+        if self.after_loss > 0 && !self.lost_all && self.peers.values().any(|p| p.ready) {
+            self.after_loss -= 1;
         }
         self.maybe_sign_statement();
         self.announce();
@@ -2489,7 +2534,7 @@ impl SyncNode {
         }
         self.dirty_logs.insert(e.entry().log);
         for on in self.pending_pairs.values_mut() {
-            if *on == Some(e.id()) {
+            if on.as_ref().is_some_and(|on| on.contains(&e.id())) {
                 *on = None;
                 self.checks_dirty = true;
             }
@@ -2519,16 +2564,10 @@ impl SyncNode {
         }
         if self.cfg.role != Role::Server {
             // An admin sequences only without the server for a while, or
-            // once the server's chain is proven forked (it then anchors
+            // once the server has contradicted itself (it then anchors
             // nothing, so someone else must).
-            let server_forked = !self.fork_proofs().is_empty()
-                || self
-                    .store
-                    .statement_forks()
-                    .iter()
-                    .any(|f| Some(f.chain.1) == self.cfg.server_key);
             if self.cfg.server_peer.is_some()
-                && !server_forked
+                && !self.server_lied()
                 && self.now < self.last_server_session.unwrap_or(0) + lim.admin_statement_after
             {
                 return;
@@ -2548,26 +2587,31 @@ impl SyncNode {
         }
         // Chain on our own last statement; the store's copy only after a
         // restart (statements relayed back to us were signed here).
-        let latest = self.last_statement.clone().or_else(|| {
-            self.store
-                .latest_statement_of(&signer.key.public())
-                .cloned()
-        });
+        let key = signer.key.public();
+        let last = self.last_statement.as_ref();
+        let latest = last.or_else(|| self.store.latest_statement_of(&key));
+        let latest = latest.cloned();
         // A signer that lost its store (it has signed before, but holds
         // none of its statements) or does not yet hold what its last
-        // statement listed waits for sync: signing now would drop heads
-        // its chain already stated, which every peer would take for a
-        // fork.
-        if self.lost_something() {
+        // statement listed waits for sync: signing now would drop heads its
+        // chain already stated, which every peer would take for a fork.
+        if self.lost_something() || self.after_loss > 0 {
             return;
         }
-        let seq = self.stmt_seq.max(latest.as_ref().map_or(0, |s| s.seq)) + 1;
+        let last = latest.as_ref().map_or(0, |s| s.seq);
+        let seq = last.max(self.cfg.stated) + 1;
+        // The first one of a device builds on what another device of the
+        // same signer stated last, as far as that is known here: about what
+        // that one covers, it has nothing to say.
+        let before = latest
+            .clone()
+            .or_else(|| self.store.statement_before(&signer.identity, &key).cloned());
         let s = HeadsStatement::sign(
             &signer.key,
             self.store.community(),
             signer.identity,
             seq,
-            latest.as_ref().map(HeadsStatement::id),
+            before.as_ref().map(HeadsStatement::id),
             self.all_heads(),
         );
         if let Some(l) = latest
@@ -2860,8 +2904,9 @@ impl SyncNode {
                 continue;
             };
             match self.store.rollback(earlier, later) {
-                // Asked again when that one arrives.
+                // Asked again when one of those arrives.
                 Err(missing) => {
+                    let missing = missing.into_iter().map(|(_, e)| e).collect();
                     self.pending_pairs.insert((a, b), Some(missing));
                 }
                 Ok(found) => {
@@ -3027,13 +3072,14 @@ mod tests {
         .sign(&key);
         let server = |seq| {
             let mut cfg = NodeConfig::server(g.id(), key.duplicate());
-            cfg.first_statement_seq = seq;
+            cfg.stated = seq;
             SyncNode::new(cfg, g.bytes()).unwrap()
         };
         let mut new = server(0);
         assert!(!new.lost_something(), "it never had anything");
         (1..100).for_each(|now| new.tick(now));
         let s = new.last_statement().unwrap().clone();
+        assert_eq!(s.seq, 1);
         let mut lost = server(100);
         assert!(lost.lost_something());
         (1..100).for_each(|now| lost.tick(now));
@@ -3041,6 +3087,108 @@ mod tests {
         // One of its own turns up, and it has all that this one lists.
         lost.book_statement(s, None);
         assert!(!lost.lost_something());
+    }
+
+    /// It has lost its entries as well, and the first who comes back brings
+    /// only an older statement. It doesn't sign on top of that: a moment
+    /// later somebody has the last one, and what that one lists.
+    #[test]
+    fn a_signer_that_lost_everything_waits_for_later_statements() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind, ProfileSet};
+        let key = SigningKey::from_seed([1; 32]);
+        let body = Body::CommunityGenesis(CommunityGenesis {
+            name: "pack".into(),
+            community_kind: CommunityKind::Standard,
+            expires_at: None,
+            recovery: SigningKey::from_seed([2; 32]).public(),
+        });
+        let g = pooch_wire::Entry {
+            kind: body.kind(),
+            body: body.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&key);
+        let c = g.id();
+        let name = Body::ProfileSet(ProfileSet {
+            name: "Ana".into(),
+            avatar: None,
+        });
+        let e = pooch_wire::Entry {
+            community: c,
+            log: c,
+            kind: name.kind(),
+            author: c,
+            seq: 1,
+            parents: vec![c],
+            body: name.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&key);
+        let mut server = SyncNode::new(NodeConfig::server(c, key.duplicate()), g.bytes()).unwrap();
+        (1..50).for_each(|now| server.tick(now));
+        let first = server.last_statement().unwrap().clone();
+        server.add_local(e.bytes()).unwrap();
+        (50..100).for_each(|now| server.tick(now));
+        let second = server.last_statement().unwrap().clone();
+        assert_eq!((first.seq, second.seq), (1, 2));
+        let mut cfg = NodeConfig::server(c, key);
+        cfg.stated = 100;
+        let mut lost = SyncNode::new(cfg, g.bytes()).unwrap();
+        lost.book_statement(first, None);
+        (1..50).for_each(|now| lost.tick(now));
+        assert!(lost.last_statement().is_none(), "there may be more");
+        lost.book_statement(second, None);
+        (50..1000).for_each(|now| lost.tick(now));
+        assert!(lost.last_statement().is_none(), "it lacks an entry");
+        assert!(lost.store().statement_forks().is_empty());
+    }
+
+    /// A server that goes on as a new device starts with number 1, on top of
+    /// what its last device had stated, also if nothing else is new.
+    #[test]
+    fn a_new_device_starts_a_line_on_the_last_one() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind, DeviceChange};
+        let keys = [1, 3].map(|n| SigningKey::from_seed([n; 32]));
+        let body = Body::CommunityGenesis(CommunityGenesis {
+            name: "pack".into(),
+            community_kind: CommunityKind::Standard,
+            expires_at: None,
+            recovery: SigningKey::from_seed([2; 32]).public(),
+        });
+        let g = pooch_wire::Entry {
+            kind: body.kind(),
+            body: body.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&keys[0]);
+        let (c, device) = (g.id(), keys[1].public());
+        let add = Body::DeviceAdd(DeviceChange { device });
+        let add = pooch_wire::Entry {
+            community: c,
+            log: c,
+            kind: add.kind(),
+            author: c,
+            seq: 1,
+            parents: vec![c],
+            body: add.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&keys[0]);
+        let of = |n: usize| NodeConfig::server(c, keys[n].duplicate());
+        let mut old = SyncNode::new(of(0), g.bytes()).unwrap();
+        (1..50).for_each(|now| old.tick(now));
+        old.add_local(add.bytes()).unwrap();
+        (50..100).for_each(|now| old.tick(now));
+        let last = old.last_statement().unwrap().clone();
+        assert_eq!(last.seq, 2);
+        let mut new = SyncNode::from_store(of(1), old.store().clone());
+        (1..100).for_each(|now| new.tick(now));
+        let s = new.last_statement().unwrap();
+        assert_eq!((s.seq, s.prev, s.device), (1, Some(last.id()), device));
+        assert_eq!(s.logs, last.logs);
+        assert!(new.store().statement_forks().is_empty());
     }
 
     #[test]

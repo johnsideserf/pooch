@@ -27,6 +27,7 @@
 //! `pooch-store`).
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use pooch_crypto::SigningKey;
@@ -87,6 +88,24 @@ impl Default for Settings {
     }
 }
 
+/// Statement numbers reserved per write of `profile.json`.
+const STMT_BLOCK: u64 = 1000;
+/// About as much of the statements is written at once.
+const ONE_WRITE: usize = 4 << 20;
+
+/// Which numbers this device has used for its heads statements. Kept apart
+/// from the statements, because whoever uses a number twice looks like a
+/// liar to everybody.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stated {
+    /// No statement has a higher number than this.
+    pub upto: u64,
+    /// The last statements were gone or couldn't be read at a start, or
+    /// weren't kept because this device had no say then; and none was signed
+    /// and kept since. So it goes on above `upto`.
+    pub lost: bool,
+}
+
 /// Host-only settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -97,9 +116,6 @@ pub struct HostConfig {
     pub quic_port: u16,
     /// IP to bind; "0.0.0.0" normally, "127.0.0.1" for local tests.
     pub bind_ip: String,
-    /// Statement sequence numbers below this are used; the next run starts
-    /// here.
-    pub stmt_seq_reserved: u64,
     /// The setup answers.
     pub settings: Settings,
     /// A member-run backup relay, if configured (ladder step 2).
@@ -152,6 +168,10 @@ pub struct ProfileConfig {
     pub server: ServerInfo,
     /// The next `seq` this device signs with (durable device state).
     pub next_seq: u64,
+    /// The numbers of its heads statements, if it signs any (the server, the
+    /// owner's and admins' devices).
+    #[serde(default)]
+    pub stated: Stated,
     /// A name for this device.
     pub device_name: String,
     /// Host settings.
@@ -200,7 +220,7 @@ pub struct ProfileConfig {
     /// Members (spike 15): what the devices added from this one call
     /// themselves, by device key (hex). Never sent.
     #[serde(default)]
-    pub device_names: std::collections::BTreeMap<String, String>,
+    pub device_names: BTreeMap<String, String>,
     /// Members (spike 17): devices of yours, by key (hex), that you removed
     /// and that the server hasn't let go of yet. This device signs the
     /// removal again until it has ([`crate::devices`]).
@@ -285,6 +305,13 @@ pub struct Profile {
     log: FileLog,
     /// Spike 8: heads statements kept durably, by statement ID.
     statements: KvStore,
+    /// Everything in that file could be read when it was opened.
+    statements_whole: bool,
+    /// Changes to them that couldn't be written yet: the last one of each.
+    unwritten: BTreeMap<Hash, StatementChange>,
+    /// The next write of entries fails.
+    #[cfg(test)]
+    pub(crate) disk_is_full: bool,
     lock: Option<ProfileLock>,
     /// Set if a torn tail was cut off when opening the log.
     pub repair: Option<Repair>,
@@ -322,12 +349,15 @@ impl NewKeys {
 }
 
 /// Spike 8: opens `statements.kv` and hands every statement in it back to
-/// the store (kept before, so only signatures are checked again).
-fn open_statements(dir: &Path, store: &mut CommunityStore) -> Result<KvStore, CoreError> {
-    let (kv, _repair) = KvStore::open(&dir.join("statements.kv"))?;
+/// the store (kept before, so only signatures are checked again). Also
+/// whether that was all: a part of the file may be damaged.
+fn open_statements(dir: &Path, store: &mut CommunityStore) -> Result<(KvStore, bool), CoreError> {
+    let (kv, repair) = KvStore::open(&dir.join("statements.kv"))?;
     let kept = kv.map().values().map(|b| StatementDelta::decode(b));
-    store.restore_statements(kept.filter_map(Result::ok).collect());
-    Ok(kv)
+    let kept: Vec<StatementDelta> = kept.filter_map(Result::ok).collect();
+    let readable = kept.len() == kv.map().len();
+    let whole = store.restore_statements(kept) && readable && repair.is_none();
+    Ok((kv, whole))
 }
 
 impl Profile {
@@ -369,7 +399,7 @@ impl Profile {
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
         log.append(&refs)?;
         let mut store = build_store(records)?;
-        let statements = open_statements(dir, &mut store)?;
+        let (statements, statements_whole) = open_statements(dir, &mut store)?;
         let p = Profile {
             dir: dir.to_path_buf(),
             config,
@@ -377,6 +407,10 @@ impl Profile {
             transport_secret: keys.transport,
             log,
             statements,
+            statements_whole,
+            unwritten: BTreeMap::new(),
+            #[cfg(test)]
+            disk_is_full: false,
             lock: Some(lock),
             repair: None,
         };
@@ -400,7 +434,7 @@ impl Profile {
         let transport_secret = read_key(dir, "transport.key")?;
         let opened = FileLog::open(&dir.join("entries.log"))?;
         let mut store = build_store(&opened.records)?;
-        let statements = open_statements(dir, &mut store)?;
+        let (statements, statements_whole) = open_statements(dir, &mut store)?;
         Ok((
             Profile {
                 dir: dir.to_path_buf(),
@@ -409,6 +443,10 @@ impl Profile {
                 transport_secret,
                 log: opened.log,
                 statements,
+                statements_whole,
+                unwritten: BTreeMap::new(),
+                #[cfg(test)]
+                disk_is_full: false,
                 lock: Some(lock),
                 repair: opened.repair,
             },
@@ -416,20 +454,78 @@ impl Profile {
         ))
     }
 
-    /// Spike 8: records changes to the statements the store keeps, in one
-    /// transaction. Call before sending anything that depends on them.
-    pub fn persist_statements(&mut self, changes: &[StatementChange]) -> Result<(), CoreError> {
-        if changes.is_empty() {
-            return Ok(());
+    /// Spike 8: records changes to the statements the store keeps. Call
+    /// before sending anything that depends on them: a signer that sent a
+    /// statement and has lost it uses its number again, and looks like a
+    /// liar. So what couldn't be written is tried again, and nothing may go
+    /// out before that.
+    ///
+    /// Not all in one transaction: whoever is an admin can make many long
+    /// ones at once. What is to be kept comes first, earlier numbers before
+    /// later ones, so what each one builds on is always there.
+    pub fn persist_statements(&mut self, changes: Vec<StatementChange>) -> Result<(), CoreError> {
+        self.unwritten.extend(changes.into_iter().map(|c| match &c {
+            StatementChange::Keep(d) => (d.id(), c),
+            StatementChange::Drop(id) => (*id, c),
+        }));
+        while !self.unwritten.is_empty() {
+            let mut order: Vec<_> = self.unwritten.iter().collect();
+            order.sort_by_key(|(_, c)| match c {
+                StatementChange::Keep(d) => (false, d.seq()),
+                StatementChange::Drop(_) => (true, 0),
+            });
+            let (mut ops, mut ids, mut size) = (Vec::new(), Vec::new(), 0);
+            for (id, c) in order {
+                ops.push(match c {
+                    StatementChange::Keep(d) => {
+                        let bytes = d.encode();
+                        size += bytes.len();
+                        KvOp::Put(id.0.to_vec(), bytes)
+                    }
+                    StatementChange::Drop(_) => KvOp::Delete(id.0.to_vec()),
+                });
+                ids.push(*id);
+                if size > ONE_WRITE {
+                    break;
+                }
+            }
+            self.statements.commit(ops)?;
+            for id in ids {
+                self.unwritten.remove(&id);
+            }
         }
-        let ops = changes
-            .iter()
-            .map(|c| match c {
-                StatementChange::Keep(d) => KvOp::Put(d.id().0.to_vec(), d.encode()),
-                StatementChange::Drop(id) => KvOp::Delete(id.0.to_vec()),
-            })
-            .collect();
-        self.statements.commit(ops)?;
+        Ok(())
+    }
+
+    /// For [`pooch_sync::NodeConfig::stated`]: the last number that this
+    /// device may have used, if its last statements aren't here. Saves
+    /// nothing by itself.
+    pub fn stated(&mut self, store: &CommunityStore) -> u64 {
+        let me = self.device.public();
+        let mine = store.statements().any(|s| s.device == me);
+        let stated = &mut self.config.stated;
+        stated.lost |= stated.upto > 0 && !(mine && self.statements_whole);
+        if stated.lost { stated.upto } else { 0 }
+    }
+
+    /// Notes which numbers `node` has used. Call before sending anything.
+    pub fn note_stated(&mut self, node: &pooch_sync::SyncNode) -> Result<(), CoreError> {
+        let Some(last) = node.last_statement() else {
+            return Ok(());
+        };
+        let mut now = self.config.stated;
+        if last.seq > now.upto {
+            now.upto = last.seq + STMT_BLOCK;
+        }
+        if !node.store().has_statement(&last.id()) {
+            now.lost = true;
+        } else if last.seq > node.config().stated {
+            now.lost = false;
+        }
+        if now != self.config.stated {
+            self.config.stated = now;
+            self.save_config()?;
+        }
         Ok(())
     }
 
@@ -453,6 +549,10 @@ impl Profile {
 
     /// Appends entries durably.
     pub fn persist(&mut self, records: &[Vec<u8>]) -> Result<(), CoreError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.disk_is_full) {
+            return Err(CoreError::corrupt("entries.log", "no room (test)"));
+        }
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
         self.log.append(&refs)?;
         Ok(())
