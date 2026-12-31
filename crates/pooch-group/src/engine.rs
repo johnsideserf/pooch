@@ -898,18 +898,29 @@ impl Engine {
                 // never order the real one, and whoever has just made the
                 // first would throw it away. The same anywhere for a Commit
                 // whose author doesn't count today: it may never have been
-                // allowed. (A server has looked before it orders.)
+                // allowed. (A server has looked before it orders.) Who has
+                // made a group and hasn't applied anything there is
+                // outside too: another first Commit may have won.
                 if let Some(rec) = log.commits.get(&c)
                     && (matches!(kind, GroupKind::Dm(_)) || !rec.counts)
                     && !by_server.contains_key(&c)
-                    && self.groups.get(&g).is_none_or(|l| {
-                        let made = e == 0 && l.applied.is_empty();
-                        made || !l.group.is_active()
-                    })
+                    && self
+                        .groups
+                        .get(&g)
+                        .is_none_or(|l| l.applied.is_empty() || !l.group.is_active())
                 {
+                    let new = !self.looks.contains_key(&c);
                     match self.looks_right(view, log, rec, kind) {
                         Some(true) => {}
-                        Some(false) => continue,
+                        Some(false) => {
+                            // (Only new ones: those that are known don't
+                            // hold it up.)
+                            wrong += usize::from(new);
+                            if wrong >= AT_ONCE {
+                                return false;
+                            }
+                            continue;
+                        }
                         None => return false,
                     }
                 }

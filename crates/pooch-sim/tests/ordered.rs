@@ -12,11 +12,11 @@
 
 #![allow(clippy::unwrap_used)]
 
-use pooch_group::{Engine, GroupKind};
+use pooch_group::{Config, Engine, GroupKind};
 use pooch_log::CommunityStore;
 use pooch_sim::{Author, Sim, SimBuilder, T0};
 use pooch_wire::body::{Blob, Body, ChannelSet, DeviceChange, MlsCommit, MlsOrder, Role};
-use pooch_wire::{EntryId, SignedEntry};
+use pooch_wire::{EntryId, Kind, SignedEntry};
 
 fn settle(sim: &mut Sim) {
     sim.run_until_quiet(4000).unwrap();
@@ -42,6 +42,9 @@ enum Junk {
     /// read. They cite states of the community without the phone: they
     /// never were allowed.
     Never,
+    /// The same, but each says in its bytes that it is for another epoch:
+    /// everybody can see that.
+    Blunt,
 }
 
 impl Junk {
@@ -89,7 +92,7 @@ fn pack(what: Junk, by: &str, n: usize, long: usize) -> Pack {
         Junk::Channel => (channel("general"), &[]),
         Junk::Signed => (channel("general"), &["carl"]),
         Junk::SignedDen => (channel("den"), &["bob"]),
-        Junk::Never => (channel("den"), &[]),
+        Junk::Never | Junk::Blunt => (channel("den"), &[]),
     };
     let mut store = sim.store("server").unwrap().clone();
     let (c, keys) = (store.community(), store.key_log());
@@ -125,7 +128,7 @@ fn pack(what: Junk, by: &str, n: usize, long: usize) -> Pack {
         // (The newest always: a Commit has to know what the one before it
         // knew.)
         let mut heads = vec![older[0], older[i], older[j]];
-        if !what.is_alices() && what != Junk::Never {
+        if !what.is_alices() && !matches!(what, Junk::Never | Junk::Blunt) {
             heads.push(add.id());
         }
         heads.sort();
@@ -133,6 +136,9 @@ fn pack(what: Junk, by: &str, n: usize, long: usize) -> Pack {
         if what == Junk::Dm && last.is_some() {
             commit = for_epoch(&template, template.epoch + k as u64);
             commit.prev = last;
+        }
+        if what == Junk::Blunt {
+            commit.commit = for_epoch(&template, template.epoch + 1).commit;
         }
         let (group, epoch) = (commit.group, commit.epoch);
         let parents = store.heads(&keys);
@@ -264,6 +270,53 @@ fn whoever_never_was_allowed_is_in_no_chain() {
     }
 }
 
+/// Dave's app has made the group of #den itself when it was open to him, but
+/// somebody else's first Commit counts, and that doesn't let him in. So he
+/// is outside, and has to judge the junk like others who are, although he
+/// has a group.
+#[test]
+fn who_lost_the_first_slot_judges_like_others() {
+    let p = pack(Junk::Never, "bob", 20, 60);
+    let mut e = p.load("dave");
+    p.work_off("dave", &mut e, &p.store);
+    let others = e.chain(p.kind);
+
+    // What there was before the first Commit.
+    let (c, keys) = (p.base.community(), p.base.key_log());
+    let mut early = CommunityStore::new(p.base.get(&c).unwrap().bytes()).unwrap();
+    for id in p.base.display_order(&c).unwrap() {
+        let x = p.base.get(&id).unwrap();
+        if id != c {
+            early.insert_signed(x.clone()).unwrap();
+        }
+        let body = Body::decode(x.entry().kind, &x.entry().body).unwrap();
+        if matches!(body, Body::ChannelCreate(b) if b.name == "den") {
+            break;
+        }
+    }
+    for id in p.base.display_order(&keys).unwrap() {
+        let x = p.base.get(&id).unwrap();
+        // (Without those that build on a Commit.)
+        if x.entry().kind == Kind::KEY_PACKAGE {
+            let _ = early.insert_signed(x.clone());
+        }
+    }
+    let dave = p.sim.author("dave").unwrap();
+    let mut e = Engine::new(c, dave.id(), dave.key(), Config::default()).unwrap();
+    let g = p.kind.group_ref(&c);
+    let now = T0 + p.sim.now() * 1000;
+    let made = (0..100).any(|s| {
+        let out = e.step(&early, dave.key(), now + s * 1000);
+        out.iter()
+            .any(|b| matches!(b, Body::MlsCommit(b) if b.group == g))
+    });
+    assert!(made);
+    for _ in 0..10 {
+        e.step(&p.store, dave.key(), now + 100_000);
+    }
+    assert_eq!(e.chain(p.kind), others);
+}
+
 /// Working out an old state of the community takes about as long as opening
 /// it. An app does that for a few such Commits at a time, so that it goes on
 /// answering, and never again once it has: not after a start either.
@@ -291,20 +344,32 @@ fn ordered_junk_is_looked_at_in_turns_and_once() {
 /// millisecond each, and more in a large group: not all in one step either.
 #[test]
 fn what_is_easily_seen_to_be_wrong_has_its_turn_too() {
-    let p = pack(Junk::Channel, "bob", 150, 60);
-    for who in ["dave", "server"] {
+    for (what, who) in [
+        (Junk::Channel, "dave"),
+        (Junk::Channel, "server"),
+        // (He isn't in that group.)
+        (Junk::Blunt, "dave"),
+    ] {
+        let p = pack(what, "bob", 150, 60);
         let mut e = p.load(who);
+        p.work_off(who, &mut e, &p.base);
         let found = |e: &Engine| {
             let records = e.records();
-            records.keys().filter(|k| k.starts_with(b"i/")).count()
+            let known = |k: &&Vec<u8>| k.starts_with(b"i/") || k.starts_with(b"l/");
+            records.keys().filter(known).count()
         };
+        let start = found(&e);
         for steps in 1..=3 {
             let before = found(&e);
             p.step(who, &mut e, &p.store);
             let now = found(&e) - before;
-            assert!(now <= 64, "{who}: {now} in one step");
-            assert_eq!(found(&e) == 150, steps == 3, "{who}");
+            assert!(now <= 64, "{what:?}, {who}: {now} in one step");
+            assert_eq!(found(&e) == start + 150, steps == 3, "{what:?}, {who}");
         }
+        // Then it is through.
+        p.step(who, &mut e, &p.store);
+        let general = GroupKind::Channel(p.sim.channel("general").unwrap());
+        assert!(!e.chain(general).is_empty() && !e.chain(p.kind).is_empty());
     }
 }
 
