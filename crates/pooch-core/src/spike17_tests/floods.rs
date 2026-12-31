@@ -124,6 +124,121 @@ fn j6_made_up_devices_write_nothing() {
     goes_on(&mut t, "300 made-up devices");
 }
 
+impl Town {
+    /// `who`'s app starts `many` threads and writes in each, whatever it
+    /// would be allowed. How many of them the server has then.
+    fn threads(&mut self, who: &str, many: usize) -> usize {
+        let general = self.general;
+        self.c.wait_can_post(who, &general, MAX).unwrap();
+        let core = self.core(who);
+        let root = core.say(general, "a message").unwrap();
+        let mut logs = Vec::new();
+        for n in 0..many {
+            let title = format!("Thread {n}");
+            let open = Body::ThreadOpen(ThreadOpen { root, title });
+            let thread = core.sign_and_add(Some(general), &open).unwrap();
+            let body = Body::Message(Message {
+                text: "a reply".into(),
+                ..Message::default()
+            });
+            core.sign_and_add(Some(thread), &body).unwrap();
+            logs.push(thread);
+        }
+        self.steps_of(200);
+        let s = self.c.host.store();
+        logs.iter().filter(|l| !s.heads(l).is_empty()).count()
+    }
+
+    fn room_for(&mut self, used: usize, ever: usize) {
+        let limits = pooch_log::LogLimits { used, ever };
+        self.c.host.node_mut().limit_logs(limits);
+        for n in self.c.nodes.values_mut() {
+            n.core.node.limit_logs(limits);
+        }
+    }
+
+    /// What `who` is told who starts a thread the usual way, or nothing.
+    fn starts_one(&mut self, who: &str) -> Option<String> {
+        let general = self.general;
+        self.c.wait_can_post(who, &general, MAX).unwrap();
+        let root = self.core(who).say(general, "another message").unwrap();
+        let draft = crate::send::Draft::Thread {
+            root: crate::send::Target::Entry(root),
+            title: "Another".into(),
+        };
+        let err = self.core(who).queue(general, draft).err();
+        err.map(|e| e.to_string())
+    }
+}
+
+/// The server's list is longer than anybody keeps, because somebody started
+/// that many threads before there was a limit. Whoever connects then can
+/// write all the same.
+#[test]
+fn j6_a_list_that_nobody_keeps_stops_nobody() {
+    let mut t = town(3941);
+    assert_eq!(t.threads("carl", 40), 40);
+    for n in t.c.nodes.values_mut() {
+        n.core.node.limit_statements(pooch_log::StatementLimits {
+            longest: 2_000,
+            ..Default::default()
+        });
+    }
+    for who in ["owner", "bob", "carl"] {
+        t.cut(who);
+        t.c.step().unwrap();
+        t.c.reconnect(who);
+    }
+    for who in ["bob", "carl", "owner"] {
+        assert_eq!(t.writes(who, &format!("{who} again")), Ok(()));
+    }
+}
+
+/// One person can't use up the threads of all: an eighth of what is free is
+/// theirs. What else they write is taken, their own app says why, and the
+/// others start theirs.
+#[test]
+fn j6_whoever_starts_threads_without_end_takes_only_a_share() {
+    let mut t = town(3942);
+    t.room_for(90, 180);
+    let carls = t.threads("carl", 40);
+    assert!((9..=11).contains(&carls), "{carls}");
+    assert_eq!(t.writes("carl", "me again"), Ok(()));
+    let said = t.starts_one("carl").unwrap();
+    assert!(said.contains("no room for more threads"), "{said}");
+    assert_eq!(t.starts_one("bob"), None);
+    assert_eq!(t.threads("bob", 1), 1);
+    goes_on(&mut t, "too many threads");
+}
+
+/// Everybody who came in by one link together has half of what is free, also
+/// after the server started again. Once one of them is banned, there is room
+/// for what the others had waiting.
+#[test]
+fn j6_one_link_takes_only_a_share_of_the_threads() {
+    let mut t = town(3943);
+    let link = t.c.invite(None).unwrap();
+    let helpers: Vec<String> = (0..6).map(|n| format!("helper{n}")).collect();
+    for h in &helpers {
+        t.c.join(h, &link, None).unwrap();
+    }
+    t.settle();
+    t.c.restart_host().unwrap();
+    t.room_for(90, 180);
+    let theirs: Vec<usize> = helpers.iter().map(|h| t.threads(h, 12)).collect();
+    let sum: usize = theirs.iter().sum();
+    assert!((27..=30).contains(&sum), "{theirs:?}");
+    assert_eq!(t.threads("owner", 1), 1, "the owner has room");
+    let logs = |t: &Town| t.c.host.store().content_logs().len();
+    let before = logs(&t);
+    let first = t.id("helper0");
+    t.core("owner")
+        .ban_member(first, Default::default())
+        .unwrap();
+    t.steps_of(400);
+    assert!(logs(&t) > before + 5, "{before} {}", logs(&t));
+}
+
 /// Honest threads, and enough of them that no list of all fits a message.
 #[test]
 fn j6_a_thousand_threads_stop_nobody() {

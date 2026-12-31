@@ -179,7 +179,8 @@ fn whoever_is_new_takes_the_servers_long_list() {
     };
     for (who, many, taken) in [
         (&owner, 3_000, true),
-        (&owner, 20_000, false),
+        (&owner, 24_000, true),
+        (&owner, 30_000, false),
         (&alice, 900, true),
         (&alice, 3_000, false),
     ] {

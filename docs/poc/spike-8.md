@@ -235,12 +235,17 @@ logs somebody spreads them over: see "Loose ends in channels" in the
   node doesn't have, and 32,000 entries that aren't in the log it lists them
   for. An honest admin lists only what they hold, and what is missing here
   arrives sooner or later; then it is asked for again. A server may list twice
-  as many logs as are here and 10,000 more, because somebody who just joined
+  as many logs as are here and 25,000 more, because somebody who just joined
   has none, and must hear the server's word before they can write. Whoever was
   on the server list once counts as a server here for good, so what was taken
   once is taken again after a restart.
-- No list may take more than 4 MB (about 55,000 logs), whoever signed it. So
+- No list may take more than 4 MB (about 54,000 logs), whoever signed it. So
   it can always be written to disk. What is written at once is split.
+- **None of these limits stops anybody from writing.** An app sends once it has
+  heard from the server that nothing is missing, and the server's statement
+  says that also if it isn't kept. Only the order around a ban is undecided
+  then. And the server lets nobody start so many threads and DMs that its list
+  gets that long ([protocol outline](../protocol-outline.md), §5).
 - **There is one limit in bytes for everything that is kept of a signer**: the
   lists in memory and on disk, open comparisons and what is set aside. It is
   144 MiB for whoever ever was a server and 24 MiB for anybody else, and all of
@@ -253,8 +258,9 @@ logs somebody spreads them over: see "Loose ends in channels" in the
   nobody was put out (joins, names, channels). Then the boundaries of a ban, a
   removal, a removed device or a paused agent go, the newest first of whoever
   signed the most of them. That is normally the busiest honest moderator. What
-  a device stated that was taken away since goes before the others'. If all of
-  that isn't enough, the signer has no word left at all.
+  is set aside goes before all of that, and what a device stated that was taken
+  away since before the others'. If that isn't enough, the signer has no word
+  left at all.
 - **Whatever a signer had said in something that had to go is undecided on
   their part, for good.** That is written down, so it is the same after a
   restart. They aren't skipped: otherwise the next one would be asked, who may
@@ -263,19 +269,23 @@ logs somebody spreads them over: see "Loose ends in channels" in the
   beyond the limit: its number is written down, and until that one or a later
   one of the device is here, the signer is undecided about whatever the device
   would say nothing about.
+- That a device contradicted itself is written down by itself. The proof can go
+  for want of room, but nobody is believed again because of that.
 - If all who never were a server take too much together, whoever takes the most
-  is cut down first. So many of them can leave an honest admin only an equal
-  part: with 40 of them 1.3 MiB, about 45 changes. That matters for what was
-  stated while the server was away.
+  is cut down first, but not below what their devices said last. If that isn't
+  enough, whoever takes the most loses their word, the owner last. So many of
+  them can leave an honest admin only an equal part: with 40 of them 1.3 MiB,
+  about 45 changes. That matters for what was stated while the server was away.
 
 Measured in a release build, at the peak and beside the 11 MB that the same
 program takes without it, with statements made to be as large as possible:
 
 | Who | While they come in | After a restart |
 |---|---|---|
-| One admin | 43 MB | 23 MB |
-| 5, 6 or 40 admins together | 97 MB, once 143 MB for a moment | 52 MB |
-| The server | 241 MB | 104 MB |
+| One admin | 45 MB | 22 MB |
+| 5, 6 or 40 admins together | 97 MB | 52 MB |
+| The same, with 30 devices connected that take nothing | 103 MB | 52 MB |
+| The server | 235 MB | 117 MB |
 
 - To see whether a later statement drops what an earlier one listed, each log
   is compared by itself, so what is missing in one hides nothing in another.
@@ -487,6 +497,16 @@ so B's order still decides.
   nobody earlier in the order has decided about them. Two devices that got the
   statements in another order can let go of different ones. Then one can say
   "undecided" where the other has an answer, but never the opposite.
+- **Somebody new doesn't hear what others had to let go of.** They get what the
+  others still have. If all of a signer's word is gone there, or that of a
+  device that was taken away, the newcomer finds nothing of it and asks the next
+  one. Many hostile admins can so decide for newcomers what the owner had
+  decided. It is as with a server that shows somebody less than others.
+- **A number that was refused can be used again** for another statement. No fork
+  shows then, because nobody here has the first one. Nobody had an answer from
+  it either, so nothing is turned round.
+- **There is no limit for all servers together,** only for each that was ever
+  listed. Only the owner can list one.
 - **A server that is started before the owner has listed it** must not be
   restarted before that. It has to state something, because nobody sends
   anything until they have heard it, but nobody keeps that. After a restart it
@@ -495,12 +515,14 @@ so B's order still decides.
   two machines needs an answer to this first: numbers that count only once the
   server is listed would be used twice and look like a fork.
 - **An admin can make others admins,** so a few invited accounts have all the
-  room there is for whoever never was a server.
+  room there is for whoever never was a server. An honest admin who isn't the
+  owner and whose lists are longer than those of each of them can lose their
+  word that way: one list takes 0.7 MB with 3,000 threads.
 - **Whoever has a device of an honest signer can use up that one's room,** and
   so their word. What the device stated goes first once it is taken away, but
   if everything had to go before that, it stays so.
-- **A list of over 4 MB is never taken,** so an honest server with more than
-  about 55,000 logs could state nothing any more, and nobody could write.
+- **A list never gets shorter.** Threads of somebody who was banned stay in it.
+  Leaving out logs in which nothing changed needs a change of what is signed.
 - **An entry that the server first listed together with a cut-off** (0.15 s
   apart) is a tie on the server's chain. The admins' statements are asked
   then. If it was accepted on one admin's word alone and that admin later

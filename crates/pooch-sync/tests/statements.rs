@@ -194,6 +194,58 @@ fn a_statement_with_any_number_of_logs_arrives() {
     }
 }
 
+/// The server's statement is longer than any that is kept. It still says
+/// that nothing is missing here, or nobody could write any more.
+#[test]
+fn a_statement_that_is_too_long_to_keep_still_confirms() {
+    let mut t = Two::new();
+    let logs = t.wide();
+    let key = t.member.config().server_key.unwrap();
+    t.member.limit_statements(pooch_log::StatementLimits {
+        longest: 10_000,
+        ..Default::default()
+    });
+    t.run(5);
+    t.connect();
+    t.run(60);
+    let last = t.server.last_statement().unwrap().clone();
+    assert!(!t.member.store().has_statement(&last.id()));
+    let missed = t.member.store().missed_statement(&(t.c, key));
+    assert_eq!(missed, Some(last.seq), "it is known that there is one");
+    assert!(t.member.caught_up_with(&SERVER));
+    // And so with every other one.
+    let at = t.server.store().heads(&logs[1]);
+    let e = t.message(logs[1], at);
+    t.server.add_local(e.bytes()).unwrap();
+    t.run(10);
+    assert!(t.up_to_date() && t.member.caught_up_with(&SERVER));
+}
+
+/// Many are connected and take nothing for a while. What waits for them is
+/// there once, not once for each.
+#[test]
+fn what_waits_for_many_is_there_once() {
+    let mut t = Two::new();
+    t.wide();
+    t.run(5);
+    let community = t.c;
+    for n in 0..30 {
+        let peer = PeerId([100 + n; 32]);
+        t.server.peer_up(peer);
+        t.server.room(&peer, 0);
+        let hello = Msg::Hello {
+            community,
+            role: pooch_sync::Role::Member,
+            direct: false,
+        };
+        t.server.handle_frame(peer, &hello.encode());
+    }
+    let one = t.server.last_statement().unwrap().encode().len();
+    let (waiting, there) = t.server.waiting_bytes();
+    assert!(waiting > 30 * one, "{waiting}");
+    assert!(there < 3 * one, "{there} for {one}");
+}
+
 /// A statement that was lost, whole or in part, is missed when the next one
 /// builds on it.
 #[test]

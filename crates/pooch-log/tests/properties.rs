@@ -467,8 +467,10 @@ proptest! {
 
         // Off the disk again, in any order.
         let mut disk: HashMap<_, Vec<u8>> = HashMap::new();
+        let forks = store.statement_forks();
         for c in store.take_statement_changes() {
             match c {
+                StatementChange::Forked(c) if forks.iter().any(|f| f.chain == c) => continue,
                 StatementChange::Keep(d) => disk.insert(d.id(), d.encode()),
                 StatementChange::Drop(id) => disk.remove(&id),
                 other => panic!("nothing had to go: {other:?}"),

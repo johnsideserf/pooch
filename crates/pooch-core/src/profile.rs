@@ -357,13 +357,17 @@ const FORGOTTEN: u8 = b'f';
 /// a statement that wasn't taken in.
 const MISSED: u8 = b'm';
 
-fn read_missed(key: &[u8], seq: &[u8]) -> Option<(pooch_log::Chain, u64)> {
+/// The same: that device contradicted itself.
+const FORKED: u8 = b'k';
+
+fn read_chain(key: &[u8]) -> Option<pooch_log::Chain> {
     let (signer, device) = key.split_first_chunk::<32>()?;
-    let chain = (
-        Hash(*signer),
-        pooch_crypto::PublicKey(device.try_into().ok()?),
-    );
-    Some((chain, u64::from_le_bytes(seq.try_into().ok()?)))
+    let device = pooch_crypto::PublicKey(device.try_into().ok()?);
+    Some((Hash(*signer), device))
+}
+
+fn read_missed(key: &[u8], seq: &[u8]) -> Option<(pooch_log::Chain, u64)> {
+    Some((read_chain(key)?, u64::from_le_bytes(seq.try_into().ok()?)))
 }
 
 /// All of them if there is nothing, or something that can't be read.
@@ -383,6 +387,7 @@ fn open_statements(
     let (kv, repair) = KvStore::open(&dir.join("statements.kv"))?;
     store.signs_with(SigningKey::from_seed(device).public());
     let (mut kept, mut readable) = (Vec::new(), true);
+    let mut forked = Vec::new();
     for (key, bytes) in kv.map() {
         if let Some((&FORGOTTEN, signer)) = key.split_first()
             && let Ok(signer) = <[u8; 32]>::try_from(signer)
@@ -396,12 +401,19 @@ fn open_statements(
             store.restore_missed(chain, seq);
             continue;
         }
+        if let Some((&FORKED, chain)) = key.split_first()
+            && let Some(chain) = read_chain(chain)
+        {
+            forked.push(chain);
+            continue;
+        }
         match StatementDelta::decode(bytes) {
             Ok(d) => kept.push(d),
             Err(_) => readable = false,
         }
     }
     let whole = store.restore_statements(kept) && readable && repair.is_none();
+    forked.into_iter().for_each(|c| store.restore_forked(c));
     Ok((kv, whole))
 }
 
@@ -518,12 +530,18 @@ impl Profile {
                 let key = [signer.0, device.0].concat();
                 (pooch_crypto::hash_blake3(&key), c)
             }
+            StatementChange::Forked((signer, device)) => {
+                let key = [&[FORKED][..], &signer.0, &device.0].concat();
+                (pooch_crypto::hash_blake3(&key), c)
+            }
         }));
         while !self.unwritten.is_empty() {
             let mut order: Vec<_> = self.unwritten.iter().collect();
             order.sort_by_key(|(_, c)| match c {
                 StatementChange::Keep(d) => (0, d.seq()),
-                StatementChange::Forgotten(..) | StatementChange::Missed(..) => (1, 0),
+                StatementChange::Forgotten(..)
+                | StatementChange::Missed(..)
+                | StatementChange::Forked(_) => (1, 0),
                 StatementChange::Drop(_) => (2, 0),
             });
             let (mut ops, mut ids, mut size) = (Vec::new(), Vec::new(), 0);
@@ -544,6 +562,10 @@ impl Profile {
                     StatementChange::Missed((signer, device), seq) => {
                         let key = [&[MISSED][..], &signer.0, &device.0].concat();
                         KvOp::Put(key, seq.to_le_bytes().to_vec())
+                    }
+                    StatementChange::Forked((signer, device)) => {
+                        let key = [&[FORKED][..], &signer.0, &device.0].concat();
+                        KvOp::Put(key, Vec::new())
                     }
                 });
                 ids.push(*id);

@@ -66,7 +66,7 @@
 //! come after the device was taken away. One statement is enough if its
 //! heads in one log are ancestors of each other (`NotHeads`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pooch_crypto::PublicKey;
@@ -111,6 +111,8 @@ pub struct StatementLimits {
     pub others: usize,
     /// For what is set aside of one signer. That is part of the others.
     pub aside: usize,
+    /// For the list of one statement, whoever signed it.
+    pub longest: usize,
 }
 
 impl Default for StatementLimits {
@@ -120,6 +122,7 @@ impl Default for StatementLimits {
             other: 24 << 20,
             others: 52 << 20,
             aside: 4 << 20,
+            longest: LONGEST,
         }
     }
 }
@@ -143,9 +146,9 @@ const LONGEST: usize = 4_000_000;
 /// asked for again.
 const UNKNOWN_LOGS: usize = 1_000;
 /// The same for the community's server, besides twice the logs that are
-/// known. Somebody who just joined knows none, and has to hear the server's
-/// word before they can write.
-const UNKNOWN_LOGS_SERVER: usize = 10_000;
+/// known. Somebody who just joined knows none. More than people can start
+/// ([`crate::LogLimits`]), with the channels.
+const UNKNOWN_LOGS_SERVER: usize = 25_000;
 /// Heads unknown here that a statement may list, but for the server's: 1 MB.
 /// More than anybody has loose ends that somebody else lacks.
 const UNKNOWN_HEADS: usize = 32_000;
@@ -212,6 +215,9 @@ pub enum StatementChange {
     /// A statement of this chain with this number wasn't taken in
     /// ([`CommunityStore::restore_missed`]).
     Missed(Chain, u64),
+    /// This chain has forked ([`CommunityStore::restore_forked`]). The proof
+    /// is among the statements, as long as there is room for it.
+    Forked(Chain),
 }
 
 /// What nobody here can know any more of a signer's word, because it was
@@ -260,6 +266,9 @@ pub enum StatementForkKind {
         /// The log.
         log: LogId,
     },
+    /// It was shown once. The proof took too much room, so it is gone, and
+    /// the IDs of its statements are zero.
+    ProofGone,
 }
 
 /// Evidence that a chain forked. Both statements are kept durably.
@@ -512,6 +521,8 @@ pub(crate) struct Book {
     missed: BTreeMap<Chain, u64>,
     /// Which of those have to be written down.
     missed_new: BTreeSet<Chain>,
+    /// Which forks are written down.
+    forks_noted: BTreeSet<Chain>,
     /// Changes to the durable set, when journaling.
     journal: Option<Vec<StatementChange>>,
     /// How many statements were taken in (see [`CommunityStore::standing`]).
@@ -569,10 +580,16 @@ impl Book {
     fn count(&mut self, signer: &IdentityId) -> usize {
         let (held, mut sum) = (&self.held, 0);
         if let Some(open) = self.open.get_mut(signer) {
+            // (The journal may still hold a list whose statements are gone.)
+            let all = self.chains.range(of_signer(signer));
+            let all = all.flat_map(|(_, seqs)| seqs.values().flatten());
+            let lists = all.filter_map(|id| held.get(id)).flat_map(|s| &s.logs);
+            let several = lists.filter(|l| l.heads.len() > 1);
+            let here: HashSet<*const LogHeads> = several.map(Arc::as_ptr).collect();
             open.waits
                 .retain(|(_, _, b, a)| held.contains_key(b) && held.contains_key(a));
             open.unsure.retain(|_, of| {
-                of.retain(|(l, _)| Arc::strong_count(l) > 1);
+                of.retain(|(l, _)| here.contains(&Arc::as_ptr(l)));
                 !of.is_empty()
             });
             let unsure = open.unsure.values().map(Vec::len);
@@ -640,6 +657,18 @@ impl Book {
         self.loose.remove(chain);
     }
 
+    /// Lets go of what is set aside of `signer`'s, but for this device's own.
+    fn let_go_aside(&mut self, signer: &IdentityId) {
+        let mut all = self.aside_of(signer);
+        all.retain(|s| Some(s.device) != self.me);
+        let all: Vec<_> = all.iter().map(|s| (s.id(), s.chain(), s.seq)).collect();
+        for (id, chain, seq) in all {
+            self.aside.remove(&id);
+            self.held.remove(&id);
+            self.miss(chain, seq);
+        }
+    }
+
     /// Lets go of everything that `signer` had said, and takes nothing more.
     fn forget_all(&mut self, signer: &IdentityId) {
         let chains = self.chains.range(of_signer(signer)).map(|(c, _)| *c);
@@ -702,6 +731,7 @@ impl Book {
                 self.chains.entry(chain).or_default().insert(seq, ids);
             }
         }
+        stay.retain(|id| self.held.contains_key(id));
         self.pinned.extend(stay);
         self.loose.remove(&chain);
     }
@@ -941,6 +971,11 @@ impl Book {
                 changes.push(StatementChange::Forgotten(*who, about));
             }
         }
+        for chain in self.forks.keys() {
+            if self.forks_noted.insert(*chain) {
+                changes.push(StatementChange::Forked(*chain));
+            }
+        }
         for chain in std::mem::take(&mut self.missed_new) {
             if let Some(seq) = self.missed.get(&chain) {
                 changes.push(StatementChange::Missed(chain, *seq));
@@ -1092,7 +1127,7 @@ impl CommunityStore {
     /// is never too much later: logs and entries only come in, and whoever was
     /// a server stays one here.
     pub fn lists_too_much(&self, s: &HeadsStatement) -> bool {
-        if s.list_bytes() > LONGEST {
+        if s.list_bytes() > self.book().limits.longest {
             return true;
         }
         let unknown = s.logs.iter().filter(|l| self.graph_of(&l.log).is_none());
@@ -1112,6 +1147,12 @@ impl CommunityStore {
         (unknown > UNKNOWN_LOGS || many)
             && (unknown > 2 * self.content_logs().len() + UNKNOWN_LOGS_SERVER
                 || !self.membership().was_server(&s.signer))
+    }
+
+    /// Whether nothing is taken any more of what `signer` states, because it
+    /// was too much.
+    pub fn takes_nothing_of(&self, signer: &IdentityId) -> bool {
+        self.book().is_full(signer)
     }
 
     /// Says which device this is, if it signs statements. What it signed is
@@ -1153,6 +1194,17 @@ impl CommunityStore {
     /// Adds what [`StatementChange::Missed`] had said.
     pub fn restore_missed(&mut self, chain: Chain, seq: u64) {
         self.book_mut().missed.insert(chain, seq);
+    }
+
+    /// Adds what [`StatementChange::Forked`] had said. That comes after
+    /// [`CommunityStore::restore_statements`], which finds the proof if it is
+    /// still there.
+    pub fn restore_forked(&mut self, chain: Chain) {
+        let book = self.book_mut();
+        book.forks_noted.insert(chain);
+        let none = Hash::ZERO;
+        book.fork(chain, none, none, StatementForkKind::ProofGone);
+        book.changes += 1;
     }
 
     /// Adds everything that [`CommunityStore::take_statement_changes`] had
@@ -1201,6 +1253,10 @@ impl CommunityStore {
                 self.book_mut().forget(&signer, lost);
                 read -= 1;
                 continue;
+            }
+            if self.waits_for(&s).is_some() {
+                // It had its place, before the end of the entries was lost.
+                self.book_mut().miss(s.chain(), s.seq);
             }
             self.take_statement(s);
             self.keep_within(&signer);
@@ -1297,7 +1353,7 @@ impl CommunityStore {
         let near = |n: usize| n - n / 8;
         let mut any = false;
         if used(self, signer) > most && self.book_mut().count(signer) > near(most) {
-            self.shrink(signer, most - most / 4);
+            self.shrink(signer, most - most / 4, false);
             any = true;
         }
         if self.book().used.values().sum::<usize>() <= limits.others {
@@ -1319,11 +1375,30 @@ impl CommunityStore {
         for who in self.book().grown.clone() {
             self.book_mut().count(&who);
         }
-        while sum(&others(self)) > near(limits.others)
-            && let Some((most, who)) = others(self).into_iter().max()
-            && most > 0
-        {
-            self.shrink(&who, most / 2);
+        // Whoever has the most goes down first, but not below what their
+        // devices said last: what they say next is worth nothing without it.
+        // If that isn't enough, whoever has the most then loses all of it,
+        // the owner last: somebody could make any number of admins, each with
+        // a little less.
+        let owner = self.membership().owner();
+        let mut down: BTreeSet<IdentityId> = BTreeSet::new();
+        while sum(&others(self)) > near(limits.others) {
+            let mut all = others(self);
+            all.retain(|(n, _)| *n > 0);
+            let left = all.iter().filter(|(_, who)| !down.contains(who));
+            if let Some((most, who)) = left.max().copied() {
+                self.shrink(&who, most / 2, true);
+                if self.book_mut().count(&who) > most / 2 {
+                    down.insert(who);
+                }
+            } else if let Some((_, who)) = all.iter().max_by_key(|(n, who)| (*who != owner, *n)) {
+                let book = self.book_mut();
+                book.forget_all(who);
+                book.count(who);
+                book.changes += 1;
+            } else {
+                break;
+            }
             any = true;
         }
         any
@@ -1331,8 +1406,11 @@ impl CommunityStore {
 
     /// Lets go of what is needed least of `signer`'s, until it takes no more
     /// than `goal`. Whatever goes that could have decided something is
-    /// forgotten for good.
-    fn shrink(&mut self, signer: &IdentityId, goal: usize) {
+    /// forgotten for good. If that isn't enough, all of it goes, unless the
+    /// `last` statement of each device is to stay.
+    fn shrink(&mut self, signer: &IdentityId, goal: usize, last: bool) {
+        // What is set aside says nothing yet.
+        self.book_mut().let_go_aside(signer);
         // What waits for its other half. (If that comes, it is undecided:
         // the latest one stays, and covers what this one did.)
         for chain in self.book().open_chains(signer) {
@@ -1379,7 +1457,7 @@ impl CommunityStore {
             book.forget(signer, lost);
             book.let_go(&chain);
         }
-        if self.book_mut().count(signer) > goal {
+        if !last && self.book_mut().count(signer) > goal {
             self.book_mut().forget_all(signer);
             self.book_mut().count(signer);
         }
@@ -1400,8 +1478,9 @@ impl CommunityStore {
                 };
                 let before = s.prev.and_then(|p| book.placed(&p));
                 let before = before.filter(|b| is_step(b, s, &community));
-                if (before.is_some() || s.prev.is_none())
-                    && (goes(a) || s.prev.is_some_and(|p| goes(&p)))
+                // (A device's first one is a step by itself, also when the one
+                // that it builds on went before it.)
+                if (before.is_some() || s.seq == 1) && (goes(a) || s.prev.is_some_and(|p| goes(&p)))
                 {
                     out.extend(self.stated_first(s));
                 }

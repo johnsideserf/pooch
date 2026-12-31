@@ -377,6 +377,15 @@ fn what_wasnt_taken_in_is_known_after_a_start() {
     let open = || pooch_core::profile::Profile::open(&host_dir).unwrap();
     let (mut profile, store) = open();
     assert_eq!(store.missed_statement(&s.chain()), Some(1));
+    // A device of theirs contradicted itself, and the proof is gone.
+    assert!(store.statement_forks().is_empty());
+    let forked = StatementChange::Forked(s.chain());
+    profile.persist_statements(vec![forked]).unwrap();
+    drop((profile, store));
+    let (mut profile, store) = open();
+    let chains = store.statement_forks().into_iter().map(|f| f.chain);
+    assert_eq!(chains.collect::<Vec<_>>(), [s.chain()]);
+    assert_eq!(store.missed_statement(&s.chain()), Some(1));
     // Everything that the owner had said was too much.
     let gone = StatementChange::Forgotten(id, None);
     profile.persist_statements(vec![gone]).unwrap();

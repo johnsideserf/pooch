@@ -64,6 +64,8 @@ pub struct Limits {
     /// What a server that is getting its lost history back takes from each
     /// person and each device beside what they may add anyway.
     pub given_back: GivenBack,
+    /// How many threads and DMs people can start, as a server sees it.
+    pub logs: pooch_log::LogLimits,
 }
 
 /// How much of each kind of log somebody can give back, in points: one per
@@ -121,6 +123,7 @@ impl Default for Limits {
             max_proofs: 16,
             max_pending_proofs: 16,
             given_back: GivenBack::default(),
+            logs: pooch_log::LogLimits::default(),
         }
     }
 }

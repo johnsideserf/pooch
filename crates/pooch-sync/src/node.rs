@@ -67,6 +67,7 @@
 //! rejected.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 
 use pooch_crypto::PublicKey;
 use pooch_log::{CommunityStore, InsertError, LogRef, Receipt, StatementAdded, StatementChange};
@@ -204,6 +205,9 @@ pub enum NotTaken {
     /// [`KEY_BURST`]), or the person left too many loose ends
     /// ([`LOOSE_ENDS`]). It is taken later.
     TooMuch,
+    /// The first entry in a log, by somebody who has started as many as they
+    /// may ([`pooch_log::LogLimits`]). Everything else of theirs is taken.
+    NoRoom,
 }
 
 // How much one person may add to each kind of log. All of it
@@ -339,6 +343,15 @@ impl Used {
     }
 }
 
+/// The frames of a long message to one peer. Whoever else gets the same
+/// message shares them.
+#[derive(Debug)]
+struct Later {
+    frames: Arc<Vec<Frame>>,
+    /// How many of them have gone out.
+    sent: usize,
+}
+
 /// Counters, for tests and diagnostics.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncStats {
@@ -411,7 +424,7 @@ struct Peer {
     parts: Parts,
     /// What goes to it and takes more than one frame, as there is room
     /// ([`SyncNode::room`]).
-    later: VecDeque<Vec<Frame>>,
+    later: VecDeque<Later>,
     /// How many more frames it can take now.
     room: usize,
     /// When it was last sent the lists that a [`Message::Summary`] stands
@@ -559,6 +572,9 @@ pub struct SyncNode {
     paused: BTreeMap<(PeerId, LogClass), u64>,
     /// Who was paused since the last [`SyncNode::take_limited`].
     limited: BTreeSet<(IdentityId, PublicKey)>,
+    /// By which invite link people came in, as far as a server knows
+    /// ([`SyncNode::came_in_by`]).
+    links: BTreeMap<IdentityId, usize>,
     /// Messages that were too big to send, since the last
     /// [`SyncNode::take_unsent`].
     unsent: Vec<(&'static str, usize)>,
@@ -643,7 +659,11 @@ impl SyncNode {
         let mine = || store.statements().filter(|s| Some(s.device) == me);
         let last = mine().map(|s| s.seq).max().unwrap_or(0);
         let stated = cfg.stated;
-        let lost_all = me.is_some() && cfg.stated > 0 && last == 0;
+        // (If all of its word was too much to keep, it won't come back, and
+        // the entries aren't lost.)
+        let full = cfg.signer.as_ref();
+        let full = full.is_some_and(|s| store.takes_nothing_of(&s.identity));
+        let lost_all = me.is_some() && cfg.stated > 0 && last == 0 && !full;
         let heads = mine().flat_map(heads_in);
         let lost = heads.filter(|h| !store.contains(h)).collect();
         SyncNode {
@@ -692,8 +712,47 @@ impl SyncNode {
             given_back: BTreeMap::new(),
             paused: BTreeMap::new(),
             limited: BTreeSet::new(),
+            links: BTreeMap::new(),
             unsent: Vec::new(),
         }
+    }
+
+    /// Says by which invite link each person came in: whoever came in by
+    /// the same one shares some of the limits.
+    pub fn came_in_by(&mut self, links: BTreeMap<IdentityId, usize>) {
+        self.links = links;
+    }
+
+    /// Other limits than the usual ones, for tests.
+    #[doc(hidden)]
+    pub fn limit_logs(&mut self, limits: pooch_log::LogLimits) {
+        self.cfg.limits.logs = limits;
+    }
+
+    /// The same.
+    #[doc(hidden)]
+    pub fn limit_statements(&mut self, limits: pooch_log::StatementLimits) {
+        self.store.limit_statements(limits);
+    }
+
+    /// How many bytes wait for all peers together until they have room, and
+    /// how many are there for that, for tests.
+    #[doc(hidden)]
+    pub fn waiting_bytes(&self) -> (usize, usize) {
+        let all = || self.peers.values().flat_map(|p| &p.later);
+        let bytes = |l: &Later| l.frames.iter().map(|f| f.as_bytes().len()).sum::<usize>();
+        let once: BTreeMap<*const Vec<Frame>, usize> =
+            all().map(|l| (Arc::as_ptr(&l.frames), bytes(l))).collect();
+        (all().map(bytes).sum(), once.values().sum())
+    }
+
+    /// Whether `author` may start another log with `device`, by what this
+    /// node knows. A server also knows who came in together.
+    pub fn may_start_a_log(&self, author: &IdentityId, device: &PublicKey) -> bool {
+        let link = |who: &IdentityId| self.links.get(who);
+        let with = |a: &IdentityId, b: &IdentityId| link(a).is_some() && link(a) == link(b);
+        let limits = self.cfg.limits.logs;
+        self.store.may_start_a_log(author, device, limits, with)
     }
 
     /// Says whose device `peer` is, and which, before
@@ -1214,11 +1273,13 @@ impl SyncNode {
                 .iter_mut()
                 .find(|(_, p)| p.room > 0 && !p.later.is_empty());
             let (to, p) = ready?;
-            let frames = p.later.front_mut()?;
-            let frame = frames.remove(0);
-            if frames.is_empty() {
+            let l = p.later.front_mut()?;
+            let frame = l.frames.get(l.sent).cloned();
+            l.sent += 1;
+            if l.sent >= l.frames.len() {
                 p.later.pop_front();
             }
+            let frame = frame?;
             p.room = p.room.saturating_sub(usize::from(p.room != usize::MAX));
             Some(Output::Send { to: *to, frame })
         })
@@ -1329,10 +1390,15 @@ impl SyncNode {
         }
         let framed = |m: &Message| self.framed(m.name(), m.encode());
         let frames: Vec<Frame> = msgs.iter().filter_map(framed).collect();
+        // The same for everybody most of the time, and megabytes long.
+        let mut others = self.peers.values().flat_map(|p| &p.later);
+        let same = others.find(|l| *l.frames == frames);
+        let frames = same.map_or_else(|| Arc::new(frames), |l| l.frames.clone());
         if let Some(p) = self.peers.get_mut(&to)
-            && !p.later.contains(&frames)
+            && !frames.is_empty()
+            && !p.later.iter().any(|l| l.sent == 0 && l.frames == frames)
         {
-            p.later.push_back(frames);
+            p.later.push_back(Later { frames, sent: 0 });
         }
     }
 
@@ -2265,9 +2331,11 @@ impl SyncNode {
     /// - Whoever pays must have points left ([`allowance`]).
     /// - A person may have only [`LOOSE_ENDS`] beyond what honest apps
     ///   leave. All heads are in the server's list, so that stays short.
+    /// - And so many logs ([`pooch_log::LogLimits`]), for the same reason.
     ///
-    /// What the last two hold back isn't lost: it waits on the device that
-    /// has it, and is taken later.
+    /// What the points and the ends hold back isn't lost: it waits on the
+    /// device that has it, and is taken later. So is the start of a log once
+    /// there is room again, after a ban or a restart.
     fn closed_for(&mut self, e: &SignedEntry, by: Option<Bringer>) -> Option<NotTaken> {
         let f = e.entry();
         if !f.auth_heads.iter().all(|h| self.store.contains(h)) {
@@ -2293,6 +2361,11 @@ impl SyncNode {
                 self.pay(class, brought, REFUSED_POINTS);
             }
             return Some(NotTaken::TooMuch);
+        }
+        if self.store.is_unstarted(&f.log) && !self.may_start_a_log(&e.author_identity(), &f.device)
+        {
+            self.pay(class, brought, REFUSED_POINTS);
+            return Some(NotTaken::NoRoom);
         }
         let mut points = points(e);
         if f.kind == Kind::THREAD_OPEN {
@@ -2498,6 +2571,11 @@ impl SyncNode {
                 self.pause(from, class);
                 return Inserted::Known;
             }
+            Some(NotTaken::NoRoom) => {
+                self.limited.insert(by);
+                self.turn_away(id);
+                return Inserted::Known;
+            }
             Some(NotTaken::Waits) => {
                 let mark = hold_mark(&e.entry().author);
                 if self.park(e, from, by, BTreeSet::from([mark])) {
@@ -2607,6 +2685,10 @@ impl SyncNode {
         self.missing.remove(&e.id());
         self.lost.remove(&e.id());
         if self.cfg.role == Role::Server && e.entry().log == self.store.community() {
+            if e.entry().kind == Kind::BAN {
+                // There may be room again ([`NotTaken::NoRoom`]).
+                self.turned_away.clear();
+            }
             let now = self.time();
             self.recent.retain(|(at, _)| now < at + GRACE);
             self.recent.push_back((now, e.id()));
@@ -2714,7 +2796,11 @@ impl SyncNode {
             // A server states its view even if nobody listed it (then nobody
             // anchors on it): until it was heard, nobody sends anything.
             _ if self.cfg.role == Role::Server => {}
-            _ => return,
+            _ => {
+                // Not again on every tick.
+                self.last_statement_at = Some(self.now);
+                return;
+            }
         }
         self.stmt_seq = seq;
         self.stats.statements_signed += 1;
@@ -2873,6 +2959,12 @@ impl SyncNode {
             // Don't echo it back.
             p.sent_statements.insert(id);
         }
+        // Spike 2: the server's own chain, watched for forks. Whether nothing
+        // is missing here goes by it too, and without that nobody writes. So
+        // it comes before any limit on what is kept.
+        if self.cfg.role != Role::Server && self.cfg.server_key == Some(s.device) {
+            self.on_server_statement(from, s.clone());
+        }
         if self.store.lists_too_much(&s) {
             // Perhaps not any more, once this node has more of the logs. The
             // store notes that there is one.
@@ -2880,10 +2972,6 @@ impl SyncNode {
             self.wanted_statements.remove(&id);
             self.skip_statement(id);
             return;
-        }
-        // Spike 2: the server's own chain, watched for forks.
-        if self.cfg.role != Role::Server && self.cfg.server_key == Some(s.device) {
-            self.on_server_statement(from, s.clone());
         }
         // Spike 8: every sequencer's statements anchor entries.
         self.book_statement(s, Some(from));
@@ -3228,6 +3316,44 @@ mod tests {
         (50..1000).for_each(|now| lost.tick(now));
         assert!(lost.last_statement().is_none(), "it lacks an entry");
         assert!(lost.store().statement_forks().is_empty());
+    }
+
+    /// Everything that it had said was more than is kept, so nobody has one
+    /// of its statements to give back. It doesn't wait for that: without its
+    /// word nobody could write.
+    #[test]
+    fn a_server_whose_word_is_gone_still_states_what_it_has() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind};
+        let key = SigningKey::from_seed([1; 32]);
+        let body = Body::CommunityGenesis(CommunityGenesis {
+            name: "pack".into(),
+            community_kind: CommunityKind::Standard,
+            expires_at: None,
+            recovery: SigningKey::from_seed([2; 32]).public(),
+        });
+        let g = pooch_wire::Entry {
+            kind: body.kind(),
+            body: body.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&key);
+        let mut store = CommunityStore::new(g.bytes()).unwrap();
+        store.restore_forgotten(g.id(), None);
+        let mut cfg = NodeConfig::server(g.id(), key);
+        cfg.stated = 100;
+        let mut node = SyncNode::from_store(cfg, store);
+        // (It waits a moment with somebody there.)
+        let peer = PeerId([5; 32]);
+        node.peer_up(peer);
+        let hello = Message::Hello {
+            community: g.id(),
+            role: Role::Member,
+            direct: false,
+        };
+        node.handle_frame(peer, &hello.encode());
+        (1..200).for_each(|now| node.tick(now));
+        assert_eq!(node.last_statement().map(|s| s.seq), Some(101));
     }
 
     /// A server that goes on as a new device starts with number 1, on top of

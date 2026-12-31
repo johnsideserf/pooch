@@ -101,7 +101,7 @@ pub struct CommunityStore {
     view: OnceLock<MembershipView>,
     /// The last one, from before the newest entries.
     earlier: Earlier,
-    content: BTreeMap<LogId, ContentLog>,
+    pub(crate) content: BTreeMap<LogId, ContentLog>,
     /// Which log each entry is in.
     location: HashMap<EntryId, LogRef>,
     /// `channel_create` entries seen (valid or not): IDs of channel logs.

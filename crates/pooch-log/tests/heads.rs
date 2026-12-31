@@ -15,7 +15,7 @@ use pooch_log::{
 };
 use pooch_wire::body::*;
 use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
-use pooch_wire::{EntryId, Hash, LogId};
+use pooch_wire::{EntryId, Hash, LogId, SignedEntry};
 
 /// An ID that is nobody's.
 fn made_up(kind: u8, n: u32) -> Hash {
@@ -293,6 +293,7 @@ fn little_room(store: &mut CommunityStore) {
         other,
         others: 3 * other,
         aside: other / 10,
+        ..StatementLimits::default()
     });
 }
 
@@ -689,6 +690,296 @@ fn the_last_word_of_a_device_isnt_nothing_when_it_goes() {
     assert!(a.w.store.latest_statement_of(&first).is_none(), "it went");
     assert!(a.w.store.statements().any(|s| s.signer == owner.id));
     assert_eq!(a.side(), Side::Undecided);
+}
+
+/// A store that starts again from what `store` has on its disk.
+fn started_again(
+    store: &mut CommunityStore,
+    mut notes: Vec<StatementChange>,
+    entries: &[SignedEntry],
+) -> CommunityStore {
+    let kept: Vec<HeadsStatement> = store.statements().cloned().collect();
+    let mut again = deliver_in_order(&entries[0], entries);
+    notes.extend(store.take_statement_changes());
+    let mut forked = Vec::new();
+    for c in notes {
+        match c {
+            StatementChange::Forgotten(who, about) => again.restore_forgotten(who, about),
+            StatementChange::Missed(chain, seq) => again.restore_missed(chain, seq),
+            StatementChange::Forked(chain) => forked.push(chain),
+            _ => {}
+        }
+    }
+    again.restore_statements(whole(&kept));
+    forked.into_iter().for_each(|c| again.restore_forked(c));
+    again
+}
+
+/// The owner has six devices, sorted by key. Carol's phone was taken away at
+/// `gone`, and `msg` is by it.
+struct Six {
+    w: World,
+    owner: Person,
+    d: Vec<Person>,
+    start: EntryId,
+    gone: EntryId,
+    msg: EntryId,
+    ch: LogId,
+    /// Whether everything is written at once, and what was besides the
+    /// statements.
+    writes: bool,
+    notes: Vec<StatementChange>,
+}
+
+fn six() -> Six {
+    let (mut w, owner, _alice, _bob, carol, ch) = community();
+    let phone = carol.device(121);
+    let mut on = w.add_device(&carol, &phone, &[ch]);
+    let mut d: Vec<Person> = (0..6).map(|n| owner.device(130 + n)).collect();
+    d.sort_by_key(|d| d.key.public());
+    for d in &d {
+        on = w.add_device(&owner, d, &[on]);
+    }
+    let msg = w.say(&phone, ch, "send money", &[], &[on]);
+    let gone = w.remove_device(&carol, &phone, &[on]);
+    w.store.enable_statement_journal();
+    Six {
+        w,
+        owner,
+        d,
+        start: on,
+        gone,
+        msg,
+        ch,
+        writes: true,
+        notes: Vec::new(),
+    }
+}
+
+impl Six {
+    /// A list with 990 logs that nobody has, `k` of them made up like this.
+    fn long(&self, on: EntryId, k: u32, each: u32) -> Vec<LogHeads> {
+        let heads = |l| (0..each).map(move |h| made_up(9, 10_000 * k + 10 * l + h));
+        let mut logs = vec![row(self.w.community, &[on])];
+        logs.extend((0..990).map(|l| row(made_up(8, l), &heads(l).collect::<Vec<_>>())));
+        logs
+    }
+
+    fn says(
+        &mut self,
+        d: usize,
+        on: Option<&HeadsStatement>,
+        logs: Vec<LogHeads>,
+    ) -> HeadsStatement {
+        let s = next(&self.d[d], self.w.community, on, logs);
+        self.w.store.add_statement(s.clone());
+        if self.writes {
+            let is_note = |c: &StatementChange| {
+                !matches!(c, StatementChange::Keep(_) | StatementChange::Drop(_))
+            };
+            let all = self.w.store.take_statement_changes().into_iter();
+            self.notes.extend(all.filter(is_note));
+        }
+        s
+    }
+
+    fn with_msg(&self, on: EntryId) -> Vec<LogHeads> {
+        vec![row(self.w.community, &[on]), row(self.ch, &[self.msg])]
+    }
+
+    fn room(&mut self, other: usize) {
+        self.w.store.limit_statements(StatementLimits {
+            other,
+            ..StatementLimits::default()
+        });
+    }
+
+    fn side(&self) -> Side {
+        self.w.store.anchor_side(&self.gone, &self.msg).unwrap()
+    }
+}
+
+/// A device contradicted itself and was taken away. The proof goes for want
+/// of room, but not that there was one: after a start another device can't
+/// say anything in its place.
+#[test]
+fn a_fork_whose_proof_had_to_go_is_still_one() {
+    let mut t = six();
+    t.room(1_000_000);
+    let (start, gone) = (t.start, t.gone);
+    let s1 = t.says(0, None, t.long(start, 1, 1));
+    t.says(0, Some(&s1), t.long(gone, 1, 1));
+    assert_eq!(t.side(), Side::After);
+    t.says(0, None, t.long(start, 2, 1));
+    assert_eq!(t.w.store.statement_forks().len(), 1);
+    let owner = dup(&t.owner);
+    t.w.remove_device(&owner, &dup(&t.d[0]), &[gone]);
+    for n in 1..4 {
+        t.says(n, None, t.long(start, 2 + n as u32, 1));
+    }
+    let first = t.d[0].key.public();
+    assert!(t.w.store.latest_statement_of(&first).is_none(), "it went");
+    t.w.store = started_again(&mut t.w.store, t.notes.clone(), &t.w.entries);
+    let p = t.says(5, None, t.with_msg(start));
+    t.says(5, Some(&p), t.with_msg(gone));
+    assert_ne!(t.side(), Side::Before);
+}
+
+/// The first statement of a new device goes after the one it builds on. What
+/// it had said is noted all the same.
+#[test]
+fn a_first_statement_whose_base_went_isnt_replaced() {
+    let mut t = six();
+    t.room(1_000_000);
+    let (c, start, gone) = (t.w.community, t.start, t.gone);
+    let p = t.says(0, None, vec![row(c, &[start])]);
+    t.says(0, Some(&p), t.long(start, 1, 3));
+    let list = vec![row(c, &[gone])];
+    let first = HeadsStatement::sign(&t.d[1].key, c, t.owner.id, 1, Some(p.id()), list);
+    t.w.store.add_statement(first.clone());
+    let last = t.says(1, Some(&first), t.with_msg(gone));
+    assert_eq!(t.side(), Side::After);
+    let owner = dup(&t.owner);
+    let mut on = t.w.remove_device(&owner, &dup(&t.d[0]), &[gone]);
+    for n in 2..4 {
+        t.says(n, None, t.long(start, n as u32, 1));
+    }
+    assert!(t.w.store.statement(&p.id()).is_none(), "it went");
+    assert!(t.w.store.statement(&first.id()).is_some(), "still here");
+    assert_eq!(t.side(), Side::Undecided);
+    for n in 2..4 {
+        on = t.w.remove_device(&owner, &dup(&t.d[n]), &[on]);
+    }
+    t.room(100_000);
+    let mut more = t.with_msg(gone);
+    more.push(row(made_up(7, 0), &[made_up(7, 1)]));
+    t.says(1, Some(&last), more);
+    assert!(t.w.store.statement(&first.id()).is_none(), "it went too");
+    let x = t.says(1, None, t.with_msg(start));
+    t.says(1, Some(&x), t.with_msg(gone));
+    assert_ne!(t.side(), Side::Before);
+}
+
+/// What went is still in the journal until that is written. It mustn't count
+/// any more, or everything that the signer ever said goes with it.
+#[test]
+fn what_isnt_written_yet_doesnt_count_twice() {
+    let mut t = six();
+    t.writes = false;
+    t.room(1_000_000);
+    let (c, start, gone) = (t.w.community, t.start, t.gone);
+    let s1 = t.says(1, None, vec![row(c, &[start])]);
+    t.says(1, Some(&s1), t.with_msg(gone));
+    t.says(0, None, t.long(start, 1, 3));
+    let owner = dup(&t.owner);
+    t.w.remove_device(&owner, &dup(&t.d[0]), &[gone]);
+    for n in 2..4 {
+        t.says(n, None, t.long(start, n as u32, 1));
+    }
+    let first = t.d[0].key.public();
+    assert!(t.w.store.latest_statement_of(&first).is_none(), "it went");
+    assert_eq!(t.side(), Side::After);
+}
+
+/// The honest admin's lists are long, and there are many others. What the
+/// admin says from then on still counts.
+#[test]
+fn an_honest_admin_keeps_a_word_among_many() {
+    let (mut w, owner, alice, bob, carol, ch) = community();
+    let c = w.community;
+    let phones = [121, 122].map(|n| carol.device(n));
+    let on = w.add_device(&carol, &phones[0], &[ch]);
+    let start = w.add_device(&carol, &phones[1], &[on]);
+    let msgs = [0, 1].map(|n| w.say(&phones[n], ch, "send money", &[], &[start]));
+    let gone = w.remove_device(&carol, &phones[0], &[start]);
+    let mut on = gone;
+    let mut admins = vec![alice, bob];
+    for n in 0..8 {
+        let more = w.identity(90 + n, &[on]);
+        on = w.add(&owner, &more, &[more.id]);
+        on = w.role(&owner, &more, Role::Admin, &[on]);
+        admins.push(more);
+    }
+    let gone_too = w.remove_device(&carol, &phones[1], &[on]);
+    let list = |on| {
+        // (Longer than any of the others'.)
+        let two = |l| [made_up(6, l), made_up(7, l)];
+        let mut logs: Vec<LogHeads> = (0..990).map(|l| row(made_up(5, l), &two(l))).collect();
+        logs.push(row(c, &[on]));
+        logs
+    };
+    w.store.limit_statements(StatementLimits {
+        others: 1_500_000,
+        ..StatementLimits::default()
+    });
+    let mut last = None;
+    for on in [start, gone] {
+        let s = next(&owner, c, last.as_ref(), list(on));
+        w.store.add_statement(s.clone());
+        last = Some(s);
+    }
+    assert_eq!(w.store.anchor_side(&gone, &msgs[0]), Some(Side::After));
+    let changes = vec![on; 4];
+    for a in &admins {
+        for s in flood(a, c, None, &changes) {
+            assert_ne!(w.store.add_statement(s), StatementAdded::NotSequencer);
+        }
+    }
+    let all: usize = admins.iter().map(|a| w.store.statement_cost(&a.id).0).sum();
+    assert!(all + w.store.statement_cost(&owner.id).0 <= 1_500_000);
+    assert_ne!(w.store.anchor_side(&gone, &msgs[0]), Some(Side::Before));
+    let s = next(&owner, c, last.as_ref(), list(gone));
+    w.store.add_statement(s.clone());
+    w.store
+        .add_statement(next(&owner, c, Some(&s), list(gone_too)));
+    assert_eq!(w.store.anchor_side(&gone_too, &msgs[1]), Some(Side::After));
+}
+
+/// A removed device of the owner's keeps handing out statements that wait for
+/// something nobody has. They go first, and the owner's word stays.
+#[test]
+fn what_is_set_aside_goes_before_anything_that_counts() {
+    let mut t = six();
+    let (c, start, gone) = (t.w.community, t.start, t.gone);
+    let s1 = t.says(1, None, vec![row(c, &[start])]);
+    t.says(1, Some(&s1), vec![row(c, &[gone])]);
+    assert_eq!(t.side(), Side::After);
+    let owner = dup(&t.owner);
+    t.w.remove_device(&owner, &dup(&t.d[0]), &[gone]);
+    t.room(1_000_000);
+    let mut last: Option<HeadsStatement> = None;
+    for n in 0..20 {
+        let mut logs = t.long(start, n, 1);
+        logs[0].heads.push(made_up(7, n));
+        logs[0].heads.sort();
+        last = Some(t.says(0, last.as_ref(), logs));
+    }
+    assert!(t.w.store.statement_cost(&t.owner.id).0 <= 1_000_000);
+    assert_eq!(t.side(), Side::After);
+    // It is known that there was more.
+    let chain = (t.owner.id, t.d[0].key.public());
+    assert!(t.w.store.missed_statement(&chain).is_some());
+}
+
+/// The end of the file of entries is damaged, so a statement that was taken
+/// lists one that isn't here any more. Alice isn't asked instead.
+#[test]
+fn what_has_to_wait_after_a_start_isnt_nothing() {
+    let mut a = alice_says_before();
+    let s1 = next(&a.owner, a.c, None, vec![row(a.c, &[a.start])]);
+    let owner = dup(&a.owner);
+    let late = renamed(&mut a.w, &owner, 0, a.gone);
+    let s2 = next(&a.owner, a.c, Some(&s1), vec![row(a.c, &[late])]);
+    for s in [s1, s2] {
+        a.w.store.add_statement(s);
+    }
+    assert_eq!(a.side(), Side::After);
+    let lost = a.w.entries.pop().unwrap();
+    a.w.store.enable_statement_journal();
+    a.w.store = started_again(&mut a.w.store, Vec::new(), &a.w.entries);
+    assert_eq!(a.side(), Side::Undecided);
+    a.w.store.insert(lost.bytes()).unwrap();
+    assert_eq!(a.side(), Side::After);
 }
 
 /// Whoever was put out by it isn't asked about it.

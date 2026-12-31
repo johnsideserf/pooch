@@ -138,49 +138,61 @@ impl Theft {
     ) -> Vec<HeadsStatement> {
         let mut signed: Vec<HeadsStatement> = Vec::new();
         for (n, a) in plan.iter().enumerate() {
-            let there = n >= written;
-            let mine = signed
-                .iter()
-                .rev()
-                .find(|s| s.device == devices[a.by].key.public());
-            let of = |i: &Option<prop::sample::Index>| {
-                let i = i.as_ref().filter(|_| !signed.is_empty())?;
-                Some(signed[i.index(signed.len())].id())
-            };
-            // Mostly the next one of its device, as an honest one would be.
-            let (seq, prev) = match mine {
-                Some(s) if a.next => (s.seq + 1, Some(s.id())),
-                None if a.next => (1, of(&a.prev)),
-                _ => (a.seq, of(&a.prev)),
-            };
-            let c = self.w.community;
-            let mut logs = vec![LogHeads {
-                log: c,
-                heads: heads[a.heads].clone(),
-            }];
-            if a.with_msg && there {
-                logs.push(LogHeads {
-                    log: self.ch,
-                    heads: vec![self.msg],
-                });
-            }
-            let nobodys = Hash([a.hides; 32]);
-            match a.hides {
-                0..5 => {}
-                5 => logs[0].heads.push(nobodys),
-                6 => logs.push(LogHeads {
-                    log: self.ch,
-                    heads: vec![nobodys],
-                }),
-                _ => logs.push(LogHeads {
-                    log: Hash([200; 32]),
-                    heads: vec![nobodys],
-                }),
-            }
-            let by = &devices[a.by];
-            signed.push(HeadsStatement::sign(&by.key, c, by.id, seq, prev, logs));
+            let s = self.sign_next(a, &signed, n >= written, devices, heads);
+            signed.push(s);
         }
         signed
+    }
+
+    /// The next one of them. The message is `there` or not.
+    fn sign_next(
+        &self,
+        a: &Any,
+        signed: &[HeadsStatement],
+        there: bool,
+        devices: &[Person],
+        heads: &[Vec<EntryId>; 4],
+    ) -> HeadsStatement {
+        let mine = signed
+            .iter()
+            .rev()
+            .find(|s| s.device == devices[a.by].key.public());
+        let of = |i: &Option<prop::sample::Index>| {
+            let i = i.as_ref().filter(|_| !signed.is_empty())?;
+            Some(signed[i.index(signed.len())].id())
+        };
+        // Mostly the next one of its device, as an honest one would be.
+        let (seq, prev) = match mine {
+            Some(s) if a.next => (s.seq + 1, Some(s.id())),
+            None if a.next => (1, of(&a.prev)),
+            _ => (a.seq, of(&a.prev)),
+        };
+        let c = self.w.community;
+        let mut logs = vec![LogHeads {
+            log: c,
+            heads: heads[a.heads].clone(),
+        }];
+        if a.with_msg && there {
+            logs.push(LogHeads {
+                log: self.ch,
+                heads: vec![self.msg],
+            });
+        }
+        let nobodys = Hash([a.hides; 32]);
+        match a.hides {
+            0..5 => {}
+            5 => logs[0].heads.push(nobodys),
+            6 => logs.push(LogHeads {
+                log: self.ch,
+                heads: vec![nobodys],
+            }),
+            _ => logs.push(LogHeads {
+                log: Hash([200; 32]),
+                heads: vec![nobodys],
+            }),
+        }
+        let by = &devices[a.by];
+        HeadsStatement::sign(&by.key, c, by.id, seq, prev, logs)
     }
 
     /// The message isn't believed.
@@ -313,6 +325,7 @@ struct Disk {
     kept: BTreeMap<Hash, StatementDelta>,
     gone: BTreeMap<Hash, Option<BTreeSet<EntryId>>>,
     missed: BTreeMap<pooch_log::Chain, u64>,
+    forked: BTreeSet<pooch_log::Chain>,
 }
 
 impl Disk {
@@ -323,6 +336,7 @@ impl Disk {
                 StatementChange::Drop(id) => drop(self.kept.remove(&id)),
                 StatementChange::Forgotten(who, about) => drop(self.gone.insert(who, about)),
                 StatementChange::Missed(chain, seq) => drop(self.missed.insert(chain, seq)),
+                StatementChange::Forked(chain) => drop(self.forked.insert(chain)),
             }
         }
     }
@@ -335,6 +349,7 @@ impl Disk {
             store.restore_missed(*chain, *seq);
         }
         store.restore_statements(self.kept.values().cloned().collect());
+        self.forked.iter().for_each(|c| store.restore_forked(*c));
         store.enable_statement_journal();
     }
 }
@@ -381,7 +396,7 @@ proptest! {
         devices.extend(if alone { [dup(&t.server), dup(&t.server)] } else { [dup(&t.owner), dup(&t.alice)] });
         let heads = [vec![t.before], vec![t.removed], vec![high], vec![t.removed, high]];
         let signed = t.sign_all(&plan, written, &devices, &heads);
-        let limits = StatementLimits { server, other, others, aside: other / 3 };
+        let limits = StatementLimits { server, other, others, aside: other / 3, ..StatementLimits::default() };
         let side = |s: &CommunityStore| s.anchor_side(&t.removed, &t.msg).unwrap();
         let differ = |a: Side, b: Side| a != b && a != Side::Undecided && b != Side::Undecided;
         let new_store = || deliver_in_order(&t.w.entries[0], &t.w.entries);
@@ -416,6 +431,241 @@ proptest! {
             hands_over(&few, &mut all);
         }
         prop_assert!(!differ(side(&few), side(&all)), "{:?} {:?}", side(&few), side(&all));
+    }
+}
+
+/// What happens in the next test, in its order.
+#[derive(Clone, Debug)]
+enum Act {
+    /// A device states something, with so many logs that nobody has.
+    States(Any, u32),
+    /// A device is taken away.
+    Removes(usize),
+    /// Somebody tries to bring it back.
+    Returns(usize),
+    /// Somebody becomes an admin.
+    Admin,
+    /// The app is started again, with room for so many bytes.
+    Starts(usize),
+}
+
+/// The way to replace what a device had said, with something left out or
+/// more or less of it: a device covers the removal, maybe another one builds
+/// on it, maybe it contradicts itself. It is taken away, the others say so
+/// much that something has to go, the app starts again, and one of them says
+/// something else in its place.
+fn thefts() -> impl Strategy<Value = Vec<Act>> {
+    let says = |by, next, prev, heads, with_msg, logs| {
+        let a = Any {
+            by,
+            next,
+            seq: 1,
+            prev,
+            heads,
+            with_msg,
+            hides: 0,
+        };
+        Act::States(a, logs)
+    };
+    let maybe = |p: f64| prop::bool::weighted(p);
+    let logs = || prop_oneof![1 => Just(0u32), 3 => 300..990u32];
+    let what = (maybe(0.5), maybe(0.5), maybe(0.9), maybe(0.3), maybe(0.6));
+    let sizes = (
+        logs(),
+        logs(),
+        prop::collection::vec((2..5usize, 300..990u32), 1..6),
+        logs(),
+    );
+    let rooms = (
+        prop::option::weighted(0.8, 60_000..1_000_000usize),
+        1..6usize,
+    );
+    let which = (
+        any::<prop::sample::Index>(),
+        prop::option::weighted(0.3, 0..12usize),
+    );
+    (what, sizes, rooms, which).prop_map(
+        move |(
+            (builds, forks, gone, more_gone, again),
+            (one, two, long, fork),
+            (room, by),
+            (on, without),
+        )| {
+            let mut out = vec![says(0, true, None, 0, false, one)];
+            out.push(says(0, true, None, if builds { 0 } else { 1 }, false, two));
+            if builds {
+                out.push(says(1, true, Some(on), 1, false, 0));
+                out.push(says(1, true, None, 1, true, 0));
+            }
+            if forks {
+                out.push(says(0, false, None, 0, false, fork));
+            }
+            if gone {
+                out.push(Act::Removes(0));
+            }
+            out.extend(
+                long.iter()
+                    .map(|(by, n)| says(*by, true, None, 0, false, *n)),
+            );
+            if more_gone {
+                out.extend([2, 3, 4].map(Act::Removes));
+            }
+            out.extend(room.map(Act::Starts));
+            if again {
+                out.push(says(1, true, None, 1, true, 300));
+            }
+            out.push(says(by, false, None, 0, true, 0));
+            out.push(says(by, true, None, 1, true, 0));
+            if let Some(n) = without.filter(|n| *n < out.len()) {
+                out.remove(n);
+            }
+            out
+        },
+    )
+}
+
+/// A few statements of the devices from `by` on, then maybe a removal, long
+/// statements of others, a start, and statements again: all in any order
+/// only now and then, because hardly anything happens then.
+fn acts() -> impl Strategy<Value = Vec<Act>> {
+    let some = |by: std::ops::Range<usize>, many| {
+        let one = any_statement(by.len()).prop_map(move |mut a| {
+            a.by += by.start;
+            Act::States(a, 0)
+        });
+        prop::collection::vec(one, many)
+    };
+    let long = |many| {
+        let one = (any_statement(3), 300..990u32).prop_map(|(mut a, logs)| {
+            (a.by, a.next, a.hides) = (a.by + 2, true, 0);
+            Act::States(a, logs)
+        });
+        prop::collection::vec(one, many)
+    };
+    let changes = prop_oneof![
+        4 => (0..5usize).prop_map(Act::Removes),
+        1 => (0..5usize).prop_map(Act::Returns),
+        1 => Just(Act::Admin),
+    ];
+    let changes = || prop::collection::vec(changes.clone(), 0..3);
+    let start = prop::option::of((30_000..1_000_000usize).prop_map(Act::Starts));
+    let parts = (
+        some(0..2, 1..7),
+        changes(),
+        long(0..6),
+        start.clone(),
+        changes(),
+        long(0..3),
+        start,
+        some(0..6, 0..7),
+    );
+    let all = parts.prop_map(|(a, b, c, d, e, f, g, h)| {
+        let d = d.into_iter().collect();
+        let g = g.into_iter().collect();
+        [a, b, c, d, e, f, g, h].concat()
+    });
+    let all = all.boxed();
+    prop_oneof![5 => all.clone(), 1 => all.prop_shuffle(), 4 => thefts()]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// A signer with six devices loses some of them and takes more room than
+    /// there is, in whatever order. If it had stated the removal before the
+    /// message was written, no app ever hears "before" from it, also after a
+    /// start, and an app with little room never says the opposite of one with
+    /// a lot.
+    #[test]
+    fn whoever_loses_devices_and_room_turns_nothing_round(
+        acts in acts(),
+        room in 60_000..1_000_000usize,
+        message in 0..8usize,
+    ) {
+        let mut t = theft();
+        let mut devices = vec![dup(&t.server)];
+        devices.extend((0..5).map(|n| t.server.device(210 + n)));
+        let mut on = t.before;
+        for d in &devices[1..] {
+            on = t.adds(d, on);
+        }
+        let limits = |server| StatementLimits { server, other: server, ..StatementLimits::default() };
+        let side = |s: &CommunityStore| s.anchor_side(&t.removed, &t.msg).unwrap();
+        let mut end = vec![t.removed, on];
+        let store = |t: &Theft| deliver_in_order(&t.w.entries[0], &t.w.entries);
+        let (mut all, mut few, mut disk) = (store(&t), store(&t), Disk::default());
+        few.limit_statements(limits(room));
+        few.enable_statement_journal();
+        let mut signed: Vec<HeadsStatement> = Vec::new();
+        let (mut after, mut written) = ([false; 2], false);
+        for (n, act) in acts.iter().enumerate() {
+            if n == message {
+                // (An "after" that comes later can be a tie, and then the
+                // next one is asked.)
+                (after, written) = ([side(&all), side(&few)].map(|s| s == Side::After), true);
+            }
+            let mut change = None;
+            match act {
+                Act::States(a, junk) => {
+                    let latest = [end.clone(), vec![on]];
+                    let heads = [vec![on], vec![t.removed, on], latest[0].clone(), latest[1].clone()];
+                    let mut s = t.sign_next(a, &signed, written, &devices, &heads);
+                    if *junk > 0 {
+                        let made_up = |l: u32| {
+                            let mut h = [150; 32];
+                            h[..4].copy_from_slice(&l.to_be_bytes());
+                            let mut e = h;
+                            e[4..8].copy_from_slice(&(n as u32).to_be_bytes());
+                            LogHeads { log: Hash(h), heads: vec![Hash(e)] }
+                        };
+                        let mut logs: Vec<LogHeads> = s.logs.iter().map(|l| (**l).clone()).collect();
+                        logs.extend((0..*junk).map(made_up));
+                        let key = &devices[a.by].key;
+                        s = HeadsStatement::sign(key, s.community, s.signer, s.seq, s.prev, logs);
+                    }
+                    signed.push(s.clone());
+                    all.add_statement(s.clone());
+                    few.add_statement(s);
+                }
+                Act::Removes(d) => {
+                    let by = dup(&devices[(d + 1) % 6]);
+                    change = Some(t.w.remove_device(&by, &devices[*d], &end));
+                }
+                Act::Returns(d) => {
+                    let by = dup(&devices[(d + 1) % 6]);
+                    change = Some(t.w.add_device(&by, &devices[*d], &end));
+                }
+                Act::Admin => {
+                    let (owner, carol) = (dup(&t.owner), dup(&t.carol));
+                    change = Some(t.w.role(&owner, &carol, Role::Admin, &end));
+                }
+                Act::Starts(room) => {
+                    few = store(&t);
+                    few.limit_statements(limits(*room));
+                    disk.read(&mut few);
+                }
+            }
+            if let Some(id) = change {
+                let e = t.w.entries.last().unwrap().bytes().to_vec();
+                all.insert(&e).unwrap();
+                few.insert(&e).unwrap();
+                end = vec![id];
+            }
+            disk.write(&mut few);
+            let now = [side(&all), side(&few)];
+            prop_assert!(now != [Side::After, Side::Before], "the opposite, at {n}");
+            prop_assert!(now != [Side::Before, Side::After], "the opposite, at {n}");
+            for (now, after) in now.iter().zip(after) {
+                prop_assert!(!(after && *now == Side::Before), "turned round at {n}");
+            }
+        }
     }
 }
 

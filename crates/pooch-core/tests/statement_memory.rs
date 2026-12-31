@@ -269,15 +269,29 @@ fn run(dir: &Path, feed: bool) {
             direct: false,
         };
         node.handle_frame(peer, &hello.encode());
+        // So many others are connected and take nothing.
+        let many = std::env::var("PEERS").map_or(0, |n| n.parse().unwrap());
+        for n in 0..many {
+            let other = PeerId([100 + n; 32]);
+            node.peer_up(other);
+            node.room(&other, 0);
+            let hello = Message::Hello {
+                community: node.store().community(),
+                role: Role::Member,
+                direct: false,
+            };
+            node.handle_frame(other, &hello.encode());
+        }
         let file = std::fs::File::open(dir.join("frames")).unwrap();
         let (mut file, mut len, mut tick) = (BufReader::new(file), [0; 4], 0);
-        let (mut frames, mut slowest) = (0, 0.0_f64);
+        let (mut frames, mut slowest, mut waited) = (0, 0.0_f64, (0, 0));
         while file.read_exact(&mut len).is_ok() {
             let mut frame = vec![0; u32::from_le_bytes(len) as usize];
             file.read_exact(&mut frame).unwrap();
             let at = Instant::now();
             node.handle_frame(peer, &frame);
             slowest = slowest.max(at.elapsed().as_secs_f64());
+            waited = waited.max(node.waiting_bytes());
             frames += 1;
             if frames % 16 == 0 {
                 tick += 1;
@@ -293,8 +307,10 @@ fn run(dir: &Path, feed: bool) {
         let changes = node.take_statement_changes();
         let end = profile.persist_statements(changes);
         println!(
-            "{frames} frames, the slowest {:.0} ms, end {end:?}, refused {:?}",
+            "{frames} frames, the slowest {:.0} ms, end {end:?}, waiting for others {:.0} MB, there {:.0} MB, refused {:?}",
             slowest * 1e3,
+            waited.0 as f64 / 1e6,
+            waited.1 as f64 / 1e6,
             node.rejected().len()
         );
     }

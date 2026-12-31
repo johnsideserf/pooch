@@ -318,6 +318,17 @@ fn refuse(code: &str, message: &str) -> Control {
     }
 }
 
+/// By which link each person came in: the first one they used.
+fn links(book: &InviteBook) -> BTreeMap<IdentityId, usize> {
+    let mut by = BTreeMap::new();
+    for (n, r) in book.records.iter().enumerate() {
+        for who in &r.used_by {
+            by.entry(*who).or_insert(n);
+        }
+    }
+    by
+}
+
 impl HostCore {
     /// Starts a server over an open host profile. `local` is the server's
     /// transport identity; `dials` go into invite links.
@@ -355,6 +366,7 @@ impl HostCore {
         node.enable_journal();
         node.enable_statement_journal();
         let book = profile.read_invites()?;
+        node.came_in_by(links(&book));
         let groups = Groups::load(&profile)?;
         Ok(HostCore {
             groups,
@@ -493,6 +505,12 @@ impl HostCore {
     #[cfg(test)]
     pub(crate) fn store_past_the_door(&mut self, entry: &[u8]) {
         let _ = self.node.add_local(entry);
+    }
+
+    /// The node, for its limits.
+    #[cfg(test)]
+    pub(crate) fn node_mut(&mut self) -> &mut SyncNode {
+        &mut self.node
     }
 
     /// Hands an entry over at the door, as the control channel does.
@@ -1186,6 +1204,7 @@ impl HostCore {
         let say = |e: CoreError| (e.code(), e.to_string());
         if self.book.record_use(invite, identity) {
             self.profile.write_invites(&self.book).map_err(say)?;
+            self.node.came_in_by(links(&self.book));
         }
         self.events.push_back(HostEvent::Joined { identity, agent });
         self.run_groups().map_err(say)

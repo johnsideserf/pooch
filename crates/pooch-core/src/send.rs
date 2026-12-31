@@ -130,6 +130,9 @@ impl MemberCore {
         if !files.is_empty() && !matches!(draft, Draft::Message { .. }) {
             return Err(CoreError::Rejected("only a message can have files".into()));
         }
+        if matches!(draft, Draft::Thread { .. }) || self.store().is_unstarted(&log) {
+            self.check_room()?;
+        }
         let now = (self.clock)();
         let resolve = |core: &MemberCore, t: Target| -> Result<(EntryId, Option<u64>), CoreError> {
             match t {
@@ -306,6 +309,20 @@ impl MemberCore {
             ))),
             _ => Ok(()),
         }
+    }
+
+    /// Fails if this person has started as many threads and DMs as they may
+    /// ([`pooch_log::LogLimits`]). The server would hold back what is
+    /// written in another one.
+    fn check_room(&self) -> Result<(), CoreError> {
+        let (me, device) = (self.identity(), self.profile.device.public());
+        if self.node.may_start_a_log(&me, &device) {
+            return Ok(());
+        }
+        Err(CoreError::Cannot(
+            "This community has no room for more threads or direct messages from you.".into(),
+            "Go on in one that's already there. Everything else works as before.",
+        ))
     }
 
     /// The outbox.
