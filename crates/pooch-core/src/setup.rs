@@ -73,16 +73,32 @@ impl Created {
     }
 }
 
+/// The ports to choose from. The system gives those from 32768 (Linux) or
+/// 49152 (Windows, macOS) to whatever program connects somewhere, and the
+/// server is to have the same one for years.
+const PORTS: std::ops::Range<u16> = 20_000..32_768;
+
+/// A port that nobody has right now, from [`PORTS`]; any free one if a
+/// hundred of those are taken.
 fn free_port(ip: IpAddr, tcp: bool) -> Result<u16, CoreError> {
-    let addr = SocketAddr::new(ip, 0);
-    let port = if tcp {
-        std::net::TcpListener::bind(addr).and_then(|l| l.local_addr())
-    } else {
-        std::net::UdpSocket::bind(addr).and_then(|s| s.local_addr())
+    let try_port = |port: u16| {
+        let addr = SocketAddr::new(ip, port);
+        if tcp {
+            std::net::TcpListener::bind(addr).and_then(|l| l.local_addr())
+        } else {
+            std::net::UdpSocket::bind(addr).and_then(|s| s.local_addr())
+        }
+    };
+    for _ in 0..100 {
+        let r = pooch_crypto::random_bytes().map_err(|e| CoreError::Network(e.to_string()))?;
+        let port = PORTS.start + u16::from_be_bytes(r) % (PORTS.end - PORTS.start);
+        if try_port(port).is_ok() {
+            return Ok(port);
+        }
     }
-    .map_err(|e| CoreError::Network(format!("no free port on {ip}: {e}")))?
-    .port();
-    Ok(port)
+    let any = try_port(0);
+    let any = any.map_err(|e| CoreError::Network(format!("no free port on {ip}: {e}")))?;
+    Ok(any.port())
 }
 
 /// The address the host itself (and the owner on the same machine) uses
@@ -388,5 +404,23 @@ pub fn pick_community(data: &Path, want: Option<&str>) -> Result<String, CoreErr
         None => Err(CoreError::NotFound(
             "You're in more than one community; say which with --community.".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server's port isn't one that the system hands to any program that
+    /// connects somewhere: from 32768 on Linux, from 49152 on Windows and
+    /// macOS.
+    #[test]
+    fn a_port_is_none_that_the_system_hands_out() {
+        for tcp in [true, false] {
+            for _ in 0..50 {
+                let p = free_port(Ipv4Addr::LOCALHOST.into(), tcp).unwrap();
+                assert!((20_000..32_768).contains(&p), "{p}");
+            }
+        }
     }
 }
