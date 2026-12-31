@@ -94,14 +94,22 @@ async fn search_page_by_page_then_go_to_an_old_message() {
     }
     let mut q = typed("note from:ana in:#general");
     let mut page = until(&p.bob, &q, 60).await;
-    let mut all = texts(&page);
+    let of = |p: &SearchPage| -> Vec<(u64, String)> {
+        p.hits.iter().map(|h| h.ts).zip(texts(p)).collect()
+    };
+    let mut all = of(&page);
     assert!(page.searched && page.hits[0].channel.label == "#general");
     assert_eq!(page.filters.len(), 2);
     while let Some(next) = page.next.take() {
         q.before = Some(next);
         page = p.bob.search(&q).await.unwrap();
-        all.extend(texts(&page));
+        all.extend(of(&page));
     }
+    // By time. Two that were written in the same millisecond may come either
+    // way round.
+    assert!(all.is_sorted_by(|a, b| a.0 >= b.0), "{all:?}");
+    all.sort_by(|a, b| b.cmp(a));
+    let all: Vec<String> = all.into_iter().map(|(_, text)| text).collect();
     let want: Vec<String> = (0..60).rev().map(|i| format!("note {i:02}")).collect();
     assert_eq!(all, want);
 
