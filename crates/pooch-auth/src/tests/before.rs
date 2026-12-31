@@ -3,10 +3,10 @@
 //! at again. Slow, and kept as it was: every answer that counts must stay
 //! what it was then ([`super::same`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 
-use pooch_wire::body::Body;
+use pooch_wire::body::{Body, Role};
 use pooch_wire::dag::{BitSet, LogGraph};
 use pooch_wire::label::Label;
 use pooch_wire::{EntryId, Kind, LogClass, SignedEntry};
@@ -20,7 +20,7 @@ pub(crate) mod identity;
 pub(crate) mod permissions;
 
 use identity::Identities;
-use permissions::{Labelling, Policy, ResolverInput, fold, run};
+use permissions::{Labelling, Policy, ResolverInput, at_most, check_device, fold, run};
 
 /// The graph of the membership log, with a whole set for each entry.
 #[derive(Clone, Debug, Default)]
@@ -78,6 +78,60 @@ pub(crate) struct Before {
     parsed: Vec<Parsed>,
     labels: Labelling<Facts, Reason>,
     owner: EntryId,
+    declared: HashMap<usize, Reason>,
+}
+
+/// What the owner declared void, and which voids don't count. That came
+/// after 51ee012. It is worked out here as the rule is written down
+/// (protocol-outline §5.4), one after the other, whatever it costs.
+fn declared(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
+    let (g, mut out) = (input.graph, HashMap::new());
+    let body = |n: usize| match &input.parsed[n] {
+        Parsed::Checked(b) => Some(b.as_ref()),
+        _ => None,
+    };
+    let mut void: Vec<Option<Reason>> = (0..g.len())
+        .map(|n| body(n).and_then(|_| check_device(input, n).err()))
+        .collect();
+    // By each entry, the voids that list it.
+    let mut listed: BTreeMap<usize, Vec<EntryId>> = BTreeMap::new();
+    for n in 0..g.len() {
+        let Some(Body::Void(b)) = body(n) else {
+            continue;
+        };
+        if void[n].is_some() {
+            continue;
+        }
+        if input.entries[n].author_identity() != input.owner {
+            out.insert(n, Reason::InsufficientRank);
+            continue;
+        }
+        let fits = |id: &&EntryId| {
+            let there = g.idx(id).filter(|&i| g.before(i, n));
+            there.and_then(body).is_some_and(|b| match b {
+                Body::Ban(_) | Body::MemberRemove(_) => true,
+                Body::RoleSet(r) => r.role == Role::Member || r.role == Role::Mod,
+                _ => false,
+            })
+        };
+        if let Some(bad) = b.entries.iter().find(|id| !fits(id)) {
+            out.insert(n, Reason::NotVoidable(*bad));
+            continue;
+        }
+        for i in b.entries.iter().filter_map(|id| g.idx(id)) {
+            listed.entry(i).or_default().push(g.id(n));
+        }
+    }
+    // Whether it takes anything from anybody depends only on what was
+    // written before it.
+    for (n, by) in listed {
+        if void[n].is_none() && at_most(input, &void).1[n].is_some() {
+            let first = by.into_iter().min().expect("one at least");
+            out.insert(n, Reason::DeclaredVoid(first));
+            void[n] = out.get(&n).cloned();
+        }
+    }
+    out
 }
 
 fn parse(e: &SignedEntry) -> Parsed {
@@ -116,7 +170,9 @@ impl Before {
             parsed,
             labels: nothing,
             owner: entries[0].id(),
+            declared: HashMap::new(),
         };
+        out.declared = declared(&out.input(entries));
         let input = out.input(entries);
         out.labels = run(&out.graph, &Policy::new(&input));
         out
@@ -130,6 +186,7 @@ impl Before {
             parsed: &self.parsed,
             identities: &self.identities,
             owner: self.owner,
+            declared: &self.declared,
         }
     }
 

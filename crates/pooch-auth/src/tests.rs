@@ -24,6 +24,7 @@ mod quarrels;
 mod recovery;
 mod same;
 mod servers;
+mod voids;
 
 /// A participant: a device key and the identity it signs for.
 pub(crate) struct Who {
