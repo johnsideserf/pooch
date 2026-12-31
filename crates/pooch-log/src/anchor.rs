@@ -50,10 +50,11 @@
 //! ([`CommunityStore::statement_forks`]). One statement is enough if its
 //! heads in one log are ancestors of each other (`NotHeads`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pooch_crypto::PublicKey;
-use pooch_wire::dag::CausalGraph;
+use pooch_wire::dag::BitSet;
 use pooch_wire::statement::{HeadsStatement, StatementDelta};
 use pooch_wire::{EntryId, Hash, IdentityId, LogId};
 
@@ -198,6 +199,90 @@ enum Boundary<'a> {
     Pair(Option<&'a HeadsStatement>, &'a HeadsStatement),
 }
 
+/// What a statement covers in one log ([`CommunityStore::covers`]).
+struct Cover {
+    /// Those of its heads that are here, and all before them.
+    past: BitSet,
+    /// How many of its heads are here.
+    heads: usize,
+    /// None is missing.
+    complete: bool,
+}
+
+/// Boundary pairs by the IDs of their statements ([`CommunityStore::boundaries`]).
+type Pairs = Vec<Option<(Option<Hash>, Hash)>>;
+
+/// How many statements were taken in, forks found and membership entries
+/// there were when something was worked out.
+type Stamp = (u64, usize, usize);
+
+/// Answers worked out before.
+#[derive(Default)]
+struct CoverTable {
+    /// Of [`CommunityStore::cover`], by the statement's signature.
+    covers: HashMap<([u8; 64], LogId), Arc<Cover>>,
+    /// How many bytes all of this takes.
+    bytes: usize,
+    /// Of [`CommunityStore::boundaries`].
+    pairs: HashMap<usize, (Stamp, Arc<Pairs>)>,
+}
+
+#[derive(Default)]
+struct Covers(Mutex<CoverTable>);
+
+/// Bytes kept of them, for all logs of a community. One about 200,000
+/// entries takes 25 kB.
+const MAX_COVERS: usize = 64 << 20;
+
+/// What the place of one in its table takes.
+const PLACE: usize = 250;
+
+impl Covers {
+    fn table(&self) -> MutexGuard<'_, CoverTable> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep(&self, key: ([u8; 64], LogId), c: &Arc<Cover>) {
+        let mut table = self.table();
+        let size = |c: &Arc<Cover>| PLACE + c.past.bytes();
+        let old = table.covers.remove(&key);
+        table.make_room(old.as_ref().map(size), size(c));
+        table.covers.insert(key, c.clone());
+    }
+
+    fn keep_pairs(&self, y: usize, at: Stamp, pairs: &Arc<Pairs>) {
+        let mut table = self.table();
+        let size = |p: &Arc<Pairs>| PLACE + p.len() * size_of::<Option<(Option<Hash>, Hash)>>();
+        let old = table.pairs.remove(&y);
+        table.make_room(old.map(|(_, p)| size(&p)), size(pairs));
+        table.pairs.insert(y, (at, pairs.clone()));
+    }
+}
+
+impl CoverTable {
+    /// Counts something new in, in place of something `old`. If there is no
+    /// room for it, everything else goes: it is all quickly worked out again.
+    fn make_room(&mut self, old: Option<usize>, new: usize) {
+        self.bytes -= old.unwrap_or(0);
+        if self.bytes + new > MAX_COVERS {
+            *self = CoverTable::default();
+        }
+        self.bytes += new;
+    }
+}
+
+impl Clone for Covers {
+    fn clone(&self) -> Self {
+        Covers::default()
+    }
+}
+
+impl std::fmt::Debug for Covers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Covers")
+    }
+}
+
 /// The statements a store keeps (see the module docs).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Book {
@@ -233,6 +318,7 @@ pub(crate) struct Book {
     journal: Option<Vec<StatementChange>>,
     /// How many statements were taken in (see [`CommunityStore::standing`]).
     pub(crate) changes: u64,
+    covers: Covers,
 }
 
 /// The chains of `signer`.
@@ -464,35 +550,50 @@ fn seqs_after<'a>(
     after.flat_map(|(_, ids)| ids)
 }
 
-/// True if `node` is one of `heads` or in their causal past in `graph`.
-/// `None` if a head is not stored anywhere (it could be a descendant).
-fn covers_in(
-    store: &CommunityStore,
-    graph: Option<&CausalGraph>,
-    heads: &[EntryId],
-    node: usize,
-) -> Option<bool> {
-    let mut unknown = false;
-    for h in heads {
-        match graph.and_then(|g| g.idx(h).map(|i| (g, i))) {
-            Some((g, i)) => {
-                if i == node || g.past(i).contains(node) {
-                    return Some(true);
-                }
-            }
-            // A head stored in another log is not one of this log's: a
-            // malformed statement, ignored. One not stored is unknown.
-            None => unknown |= !store.contains(h),
+impl CommunityStore {
+    /// Does statement `s` cover the entry at `node` of `log`: is that one of
+    /// the heads it lists for the log, or in their past? `None` if a head
+    /// that isn't stored here yet could tell.
+    pub(crate) fn covers(&self, s: &HeadsStatement, log: &LogId, node: usize) -> Option<bool> {
+        let c = self.cover(s, log);
+        if c.past.contains(node) {
+            Some(true)
+        } else {
+            c.complete.then_some(false)
         }
     }
-    if unknown { None } else { Some(false) }
-}
 
-impl CommunityStore {
-    /// Does statement `s` cover the entry at `node` of `log`? `None` if a
-    /// head it lists for that log is not stored here yet.
-    pub(crate) fn covers(&self, s: &HeadsStatement, log: &LogId, node: usize) -> Option<bool> {
-        covers_in(self, self.graph_of(log), s.heads_of(log), node)
+    /// Everything in `log` that `s` covers. Whoever looks at a channel asks
+    /// that about each entry of somebody who was put out, so it is worked out
+    /// once. What is before a head never changes; only heads that were
+    /// missing can arrive.
+    fn cover(&self, s: &HeadsStatement, log: &LogId) -> Arc<Cover> {
+        let key = (s.sig.0, *log);
+        let kept = self.book().covers.table().covers.get(&key).cloned();
+        if let Some(c) = &kept
+            && c.complete
+        {
+            return c.clone();
+        }
+        let heads = s.heads_of(log);
+        let graph = self.graph_of(log);
+        let here = graph.into_iter();
+        let known = here.flat_map(|g| heads.iter().filter_map(|h| g.idx(h)));
+        let known: Vec<usize> = known.collect();
+        let complete = heads.iter().all(|h| self.contains(h));
+        if let Some(c) = kept
+            && c.heads == known.len()
+            && !complete
+        {
+            return c;
+        }
+        let c = Arc::new(Cover {
+            past: graph.map(|g| g.closure(&known)).unwrap_or_default(),
+            heads: known.len(),
+            complete,
+        });
+        self.book().covers.keep(key, &c);
+        c
     }
 
     /// Is the signer of `s` a sequencer at the membership heads that `s`
@@ -942,47 +1043,74 @@ impl CommunityStore {
     /// Was the entry at `node` of `log` seen before or after the
     /// membership entry at node `y`? See the module docs.
     pub(crate) fn side(&self, y: usize, log: &LogId, node: usize) -> Side {
+        let held = &self.book().held;
+        let mut tie = false;
+        for pair in self.boundaries(y).iter() {
+            let Some((b, a)) = pair else {
+                return Side::Undecided;
+            };
+            let covers = |id: &Hash| held.get(id).and_then(|s| self.covers(s, log, node));
+            let before = match b {
+                Some(b) => covers(b),
+                None => Some(false),
+            };
+            match before {
+                Some(true) => return Side::Before,
+                None => return Side::Undecided,
+                Some(false) => {}
+            }
+            match covers(a) {
+                Some(true) => tie = true,
+                Some(false) => return Side::After,
+                None => return Side::Undecided,
+            }
+        }
+        if tie { Side::After } else { Side::Undecided }
+    }
+
+    /// The boundary pairs that decide about the membership entry at node
+    /// `y`, in the order in which they are asked, by ID. A `None` ends them:
+    /// what would come next isn't known yet. The same for every entry of
+    /// whoever that one is about, so worked out once, until there is another
+    /// statement, fork or membership entry.
+    fn boundaries(&self, y: usize) -> Arc<Pairs> {
         let view = self.membership();
         let graph = view.graph();
         let community = self.community();
+        let book = self.book();
+        let now = (book.changes, book.forks.len(), graph.len());
+        let kept = book.covers.table().pairs.get(&y).cloned();
+        if let Some((at, pairs)) = kept
+            && at == now
+        {
+            return pairs;
+        }
         let mut at_y = graph.past(y).clone();
         at_y.insert(y);
-        let order = pooch_auth::sequencers(view, &view.state_in(&at_y));
-        let book = self.book();
-        let mut tie = false;
-        for signer in order {
-            let chains = book
-                .chains
-                .range((signer, PublicKey([0; 32]))..=(signer, PublicKey([0xff; 32])));
-            for (chain, _) in chains {
+        let mut pairs = Vec::new();
+        'all: for signer in pooch_auth::sequencers(view, &view.state_in(&at_y)) {
+            for (chain, _) in book.chains.range(of_signer(&signer)) {
                 if book.forks.contains_key(chain) {
                     continue;
                 }
                 let (b, a) = match self.boundary(chain, y) {
                     Boundary::None => continue,
-                    Boundary::Unknown => return Side::Undecided,
+                    Boundary::Unknown => {
+                        pairs.push(None);
+                        break 'all;
+                    }
                     Boundary::Pair(b, a) => (b, a),
                 };
                 let signed_at = graph.closure_of_ids(a.heads_of(&community));
-                if !view
-                    .identities()
-                    .device_valid_in(&chain.0, &chain.1, &signed_at)
-                {
-                    continue;
-                }
-                let before = match b {
-                    Some(b) => self.covers(b, log, node),
-                    None => Some(false),
-                };
-                match (before, self.covers(a, log, node)) {
-                    (Some(true), _) => return Side::Before,
-                    (Some(false), Some(false)) => return Side::After,
-                    (Some(false), Some(true)) => tie = true,
-                    (None, _) | (Some(false), None) => return Side::Undecided,
+                let ids = view.identities();
+                if ids.device_valid_in(&chain.0, &chain.1, &signed_at) {
+                    pairs.push(Some((b.map(HeadsStatement::id), a.id())));
                 }
             }
         }
-        if tie { Side::After } else { Side::Undecided }
+        let pairs = Arc::new(pairs);
+        book.covers.keep_pairs(y, now, &pairs);
+        pairs
     }
 
     /// Statements kept durably: each chain's latest, boundary-candidate
@@ -1094,5 +1222,53 @@ impl CommunityStore {
         let log = self.content_log_of(entry)?;
         let node = self.graph_of(&log)?.idx(entry)?;
         Some(self.side(y, &log, node))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// About `n` entries.
+    fn cover(n: usize) -> Arc<Cover> {
+        let mut past = BitSet::default();
+        past.insert(n - 1);
+        Arc::new(Cover {
+            past,
+            heads: 1,
+            complete: true,
+        })
+    }
+
+    /// What all of it really takes, but for its place in the tables.
+    fn taken(covers: &Covers) -> usize {
+        let table = covers.table();
+        let sets = table.covers.values().map(|c| c.past.bytes());
+        let pairs = table.pairs.values();
+        let pairs = pairs.map(|(_, p)| p.len() * size_of::<Option<(Option<Hash>, Hash)>>());
+        sets.sum::<usize>() + pairs.sum::<usize>()
+    }
+
+    /// Everything that is kept counts, and never comes to more than the
+    /// limit, for all logs and all bans together.
+    #[test]
+    fn what_statements_cover_stays_within_its_room() {
+        let covers = Covers::default();
+        let pairs: Arc<Pairs> = Arc::new(vec![None; 20_000]);
+        let one = cover(8 << 20);
+        for n in 0..100u8 {
+            covers.keep(([n; 64], Hash([n; 32])), &one);
+            covers.keep_pairs(usize::from(n), (0, 0, 0), &pairs);
+            assert!(taken(&covers) <= MAX_COVERS, "{} bytes", taken(&covers));
+            assert!(taken(&covers) <= covers.table().bytes);
+        }
+        // What replaces something doesn't count twice.
+        let covers = Covers::default();
+        for n in 0..100 {
+            covers.keep(([1; 64], Hash([1; 32])), &one);
+            covers.keep_pairs(1, (n, 0, 0), &pairs);
+        }
+        let twice = 2 * taken(&covers);
+        assert!(covers.table().bytes < twice);
     }
 }

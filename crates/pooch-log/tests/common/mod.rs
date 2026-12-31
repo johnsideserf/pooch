@@ -433,7 +433,15 @@ pub fn deliver_mixed(
     items.sort_by_key(|(p, i, _)| (*p, *i));
     let mut store = CommunityStore::new(genesis.bytes()).unwrap();
     let mut parked: HashMap<EntryId, Vec<&SignedEntry>> = HashMap::new();
-    for (_, _, item) in items {
+    for (n, (_, _, item)) in items.into_iter().enumerate() {
+        // What was worked out before mustn't stand in the way of what comes:
+        // a copy starts without any of that.
+        if n % 4 == 0 {
+            let of = |s: &CommunityStore| -> Vec<Option<EntryStatus>> {
+                entries.iter().map(|e| s.status(&e.id())).collect()
+            };
+            assert_eq!(of(&store), of(&store.clone()), "an old answer");
+        }
         let e = match item {
             Item::S(s) => {
                 store.add_statement(s.clone());

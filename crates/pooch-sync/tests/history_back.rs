@@ -1,0 +1,402 @@
+//! A server that lost its store takes back what the members bring, beyond
+//! what each may otherwise add. That has a limit too: somebody who keeps one
+//! of the lost entries back could make it last for ever.
+
+#![allow(clippy::unwrap_used)]
+
+use std::time::{Duration, Instant};
+
+use pooch_crypto::SigningKey;
+use pooch_log::CommunityStore;
+use pooch_sync::{GivenBack, LocalError, NodeConfig, NotTaken, SyncNode, WRITE_BURST, WRITE_EVERY};
+use pooch_transport::PeerId;
+use pooch_wire::body::{
+    Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, MemberAdd, Message,
+    ProfileSet,
+};
+use pooch_wire::{Entry, Hash, IdentityId, LogId, SignedEntry};
+
+/// Points for one of [`Bringer::large`]: 25 KiB and a bit.
+const EACH: u64 = 26;
+/// What these servers take beside the ordinary allowance.
+const GIVEN_BACK: u64 = 100 * EACH;
+/// How many of them the ordinary allowance of one device is good for.
+const ORDINARY: usize = (WRITE_BURST / 2).div_ceil(EACH) as usize;
+
+fn genesis(key: &SigningKey) -> SignedEntry {
+    let body = Body::CommunityGenesis(CommunityGenesis {
+        name: "pack".into(),
+        community_kind: CommunityKind::Standard,
+        expires_at: None,
+        recovery: SigningKey::from_seed([9; 32]).public(),
+    });
+    Entry {
+        kind: body.kind(),
+        body: body.encode(),
+        ..Entry::default()
+    }
+    .sign(key)
+}
+
+/// Whoever hands the entries over, first the owner with a device of theirs.
+struct Bringer {
+    key: SigningKey,
+    who: IdentityId,
+    genesis: SignedEntry,
+    seq: u64,
+}
+
+impl Bringer {
+    fn new() -> Bringer {
+        let key = SigningKey::from_seed([1; 32]);
+        let genesis = genesis(&key);
+        Bringer {
+            key,
+            who: genesis.id(),
+            genesis,
+            seq: 1,
+        }
+    }
+
+    /// A server of the community. It signed 100 statements (`lost`: and
+    /// holds none of them, nor anything else).
+    fn server(&self, lost: bool, given_back: u64) -> SyncNode {
+        let c = self.genesis.id();
+        // (Its key is its own: what it signed itself is let in anyway.)
+        let mut cfg = NodeConfig::server(c, SigningKey::from_seed([2; 32]));
+        cfg.first_statement_seq = if lost { 100 } else { 0 };
+        cfg.limits.given_back = GivenBack {
+            membership: 100,
+            content: given_back,
+            keys: 100,
+        };
+        let node = SyncNode::new(cfg, self.genesis.bytes()).unwrap();
+        assert_eq!(node.lost_something(), lost);
+        node
+    }
+
+    fn sign(&mut self, on: &SyncNode, log: LogId, body: &Body) -> SignedEntry {
+        let c = self.genesis.id();
+        self.seq += 1;
+        let auth_heads = if log == c {
+            Vec::new()
+        } else {
+            on.store().heads(&c)
+        };
+        Entry {
+            community: c,
+            log,
+            kind: body.kind(),
+            author: self.who,
+            seq: self.seq,
+            parents: on.store().heads(&log),
+            auth_heads,
+            body: body.encode(),
+            ..Entry::default()
+        }
+        .sign(&self.key)
+    }
+
+    fn channel(&mut self, on: &mut SyncNode) -> LogId {
+        let body = Body::ChannelCreate(ChannelCreate {
+            name: "general".into(),
+            topic: String::new(),
+        });
+        let e = self.sign(on, self.genesis.id(), &body);
+        on.take_in(e.bytes()).unwrap();
+        e.id()
+    }
+
+    /// A large message.
+    fn message(&mut self, on: &SyncNode, log: LogId) -> SignedEntry {
+        let body = Body::Message(Message {
+            text: "x".repeat(25 * 1024),
+            ..Message::default()
+        });
+        self.sign(on, log, &body)
+    }
+
+    /// Hands over large messages until the server takes no more, or 2,000.
+    fn large(&mut self, on: &mut SyncNode, log: LogId) -> usize {
+        self.some(on, log, 2000)
+    }
+
+    fn some(&mut self, on: &mut SyncNode, log: LogId, most: usize) -> usize {
+        for n in 0..most {
+            let e = self.message(on, log);
+            match on.take_in(e.bytes()) {
+                Ok(_) => {}
+                Err(LocalError::NotTaken(NotTaken::TooMuch)) => return n,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        most
+    }
+
+    /// Somebody else, whom the owner lets in.
+    fn member(&mut self, on: &mut SyncNode, seed: u8) -> (SigningKey, IdentityId) {
+        let c = self.genesis.id();
+        let key = SigningKey::from_seed([seed; 32]);
+        let recovery = SigningKey::from_seed([seed + 100; 32]).public();
+        let body = Body::IdentityGenesis(IdentityGenesis::Person { recovery });
+        let mut e = self.sign(on, c, &body).entry().clone();
+        e.author = Hash::ZERO;
+        let e = e.sign(&key);
+        on.take_in(e.bytes()).unwrap();
+        let add = Body::MemberAdd(MemberAdd { identity: e.id() });
+        let add = self.sign(on, c, &add);
+        on.take_in(add.bytes()).unwrap();
+        (key, e.id())
+    }
+}
+
+/// It gets a good deal beyond the ordinary allowance, and then that, and
+/// then no more, although it still misses something. What waits comes in
+/// with time, as always.
+#[test]
+fn a_server_that_lost_its_history_doesnt_take_without_end() {
+    let mut b = Bringer::new();
+    let mut whole = b.server(false, GIVEN_BACK);
+    let log = b.channel(&mut whole);
+    assert_eq!(b.large(&mut whole, log), ORDINARY);
+
+    let mut lost = b.server(true, GIVEN_BACK);
+    lost.time_is(1_000_000);
+    let log = b.channel(&mut lost);
+    let taken = b.large(&mut lost, log);
+    let most = ORDINARY + (GIVEN_BACK / EACH) as usize;
+    assert!((most - 1..=most).contains(&taken), "{taken}, not {most}");
+    assert!(lost.lost_something());
+
+    lost.time_is(1_000_000 + 2 * 3 * EACH * WRITE_EVERY);
+    assert_eq!(b.large(&mut lost, log), 3);
+}
+
+/// The same for the history of the membership, which has a share of its own:
+/// everybody works all of it out again with each entry, so far less of it
+/// fits than of messages.
+#[test]
+fn nor_of_the_membership() {
+    let mut b = Bringer::new();
+    let mut lost = b.server(true, GIVEN_BACK);
+    let c = b.genesis.id();
+    let log = b.channel(&mut lost);
+    let mut taken = 1;
+    let why = loop {
+        let name = format!("n{taken}");
+        let e = b.sign(
+            &lost,
+            c,
+            &Body::ProfileSet(ProfileSet { name, avatar: None }),
+        );
+        match lost.take_in(e.bytes()) {
+            Ok(_) => taken += 1,
+            Err(e) => break e,
+        }
+        assert!(taken < 800, "it goes on and on");
+    };
+    assert!(matches!(why, LocalError::NotTaken(NotTaken::TooMuch)));
+    assert_eq!(taken, 100 + pooch_sync::DEVICE_BURST);
+    // Messages come in all the same.
+    assert!(b.large(&mut lost, log) > 0);
+}
+
+/// By default that share is what somebody may add at once anyway. More of it
+/// would cost everybody for good: with 20,000 names in the log each change
+/// to the community takes seconds on every device
+/// (`what_a_change_costs_with_junk_in_the_log`).
+#[test]
+fn the_share_of_the_membership_stays_quick_to_work_out() {
+    let mut b = Bringer::new();
+    let c = b.genesis.id();
+    let mut cfg = NodeConfig::server(c, SigningKey::from_seed([2; 32]));
+    cfg.first_statement_seq = 100;
+    let mut lost = SyncNode::new(cfg, b.genesis.bytes()).unwrap();
+    let mut taken = 0;
+    loop {
+        let name = format!("n{taken}");
+        let body = Body::ProfileSet(ProfileSet { name, avatar: None });
+        let mut e = b.sign(&lost, c, &body).entry().clone();
+        // (Side by side, or this test would take long itself.)
+        e.parents = vec![c];
+        match lost.take_in(e.sign(&b.key).bytes()) {
+            Ok(_) => taken += 1,
+            Err(LocalError::NotTaken(NotTaken::TooMuch)) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(taken < 2 * pooch_sync::PERSON_BURST, "it goes on and on");
+    }
+    assert_eq!(taken, pooch_sync::PERSON_BURST + pooch_sync::DEVICE_BURST);
+}
+
+/// Everybody together gets twice what one can bring, but for the owner:
+/// others can neither use up the owner's share nor hold it up.
+#[test]
+fn nor_from_many_together() {
+    let mut b = Bringer::new();
+    let mut lost = b.server(true, GIVEN_BACK);
+    let log = b.channel(&mut lost);
+    let owner = b.key.duplicate();
+    let others = [3, 4, 5].map(|n| b.member(&mut lost, n));
+
+    let one = (GIVEN_BACK / EACH) as usize;
+    let mut taken = Vec::new();
+    for (n, (key, id)) in others.into_iter().enumerate() {
+        (b.key, b.who) = (key, id);
+        taken.push(b.large(&mut lost, log));
+        if n == 0 {
+            // In between the owner, who doesn't take it from the others.
+            (b.key, b.who) = (owner.duplicate(), b.genesis.id());
+            let half = one / 2;
+            assert_eq!(b.some(&mut lost, log, half), half);
+        }
+    }
+    let ordinary = ORDINARY..=ORDINARY + 1;
+    let both = one + ORDINARY - 1..=one + ORDINARY + 1;
+    assert!(
+        both.contains(&taken[0]) && both.contains(&taken[1]),
+        "{taken:?}"
+    );
+    assert!(ordinary.contains(&taken[2]), "{taken:?}");
+
+    (b.key, b.who) = (owner, b.genesis.id());
+    let rest = b.large(&mut lost, log);
+    assert!(rest >= one / 2 + ORDINARY - 1, "{rest} from the owner");
+}
+
+/// What can't be stored yet because its log isn't here costs nothing
+/// either: the first message of a thread cites nothing that is missing.
+#[test]
+fn what_has_no_log_yet_isnt_paid_twice() {
+    let mut b = Bringer::new();
+    let mut lost = b.server(true, GIVEN_BACK);
+    let log = b.channel(&mut lost);
+    let waits = b.message(&lost, Hash([7; 32]));
+    for _ in 0..200 {
+        assert!(matches!(
+            lost.take_in(waits.bytes()),
+            Err(LocalError::Insert(_))
+        ));
+    }
+    let taken = b.large(&mut lost, log);
+    let most = ORDINARY + (GIVEN_BACK / EACH) as usize;
+    assert!((most - 1..=most).contains(&taken), "{taken}, not {most}");
+}
+
+/// What can't be stored yet because it builds on something that isn't here
+/// is asked for again later, and costs nothing until then.
+#[test]
+fn what_has_to_wait_isnt_paid_twice() {
+    let mut b = Bringer::new();
+    let mut lost = b.server(true, GIVEN_BACK);
+    let log = b.channel(&mut lost);
+    let mut ahead = b.server(true, GIVEN_BACK);
+    let body = Body::ProfileSet(ProfileSet {
+        name: "n".into(),
+        avatar: None,
+    });
+    let later = b.sign(&ahead, b.genesis.id(), &body);
+    ahead.take_in(later.bytes()).unwrap();
+    let mut waits = b.message(&lost, log).entry().clone();
+    waits.auth_heads = vec![later.id()];
+    let waits = waits.sign(&b.key);
+    for _ in 0..200 {
+        assert!(matches!(
+            lost.take_in(waits.bytes()),
+            Err(LocalError::Insert(_))
+        ));
+    }
+    let taken = b.large(&mut lost, log);
+    let most = ORDINARY + (GIVEN_BACK / EACH) as usize;
+    assert!((most - 1..=most).contains(&taken), "{taken}, not {most}");
+}
+
+/// What one more change to the community costs when somebody has filled its
+/// log with names, written in a line or in several side by side: at the
+/// server's door, and in the app that signs it.
+#[test]
+#[ignore = "measures; run it in a release build"]
+fn what_a_change_costs_with_junk_in_the_log() {
+    for (lines, junk) in [1, 2, 30]
+        .into_iter()
+        .flat_map(|l| [0, 1000, 2000, 3000, 20_000].map(|n| (l, n)))
+    {
+        let mut b = Bringer::new();
+        let c = b.genesis.id();
+        let empty = b.server(false, 0);
+        let mut store = CommunityStore::new(b.genesis.bytes()).unwrap();
+        let mut tips = vec![c; lines];
+        for n in 0..junk {
+            let name = format!("n{n}");
+            let e = b.sign(
+                &empty,
+                c,
+                &Body::ProfileSet(ProfileSet { name, avatar: None }),
+            );
+            let mut f = e.entry().clone();
+            f.parents = vec![tips[n % lines]];
+            let e = f.sign(&b.key);
+            tips[n % lines] = e.id();
+            store.insert_signed(e).unwrap();
+        }
+        let start = Instant::now();
+        store.membership();
+        let once = start.elapsed();
+        let mut cfg = NodeConfig::server(c, SigningKey::from_seed([2; 32]));
+        cfg.first_statement_seq = 0;
+        let mut server = SyncNode::from_store(cfg, store.clone());
+        let host = SigningKey::from_seed([2; 32]).public();
+        let cfg = NodeConfig::member(PeerId(host.0), host);
+        let mut app = SyncNode::from_store(cfg, store);
+        let (mut door, mut signs) = (Duration::ZERO, Duration::ZERO);
+        for n in 0..3 {
+            let body = Body::ChannelCreate(ChannelCreate {
+                name: format!("c{n}"),
+                topic: String::new(),
+            });
+            let e = b.sign(&app, c, &body);
+            let start = Instant::now();
+            assert!(app.store().membership().counted_when_signed(&e));
+            app.add_local(e.bytes()).unwrap();
+            app.store().membership().state();
+            signs += start.elapsed() / 3;
+            let start = Instant::now();
+            server.take_in(e.bytes()).unwrap();
+            server.store().membership().state();
+            door += start.elapsed() / 3;
+        }
+        println!(
+            "{junk:>6} names in {lines} lines: worked out once {once:.1?}, \
+             a change at the server {door:.1?}, in the app that signs it {signs:.1?}"
+        );
+    }
+}
+
+/// What an entry cites costs too: working out what was before what takes as
+/// long as there are citations.
+#[test]
+fn whoever_cites_much_pays_for_it() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, GIVEN_BACK);
+    let log = b.channel(&mut on);
+    let mut before = Vec::new();
+    let mut points = 0;
+    loop {
+        let mut e = b.sign(&on, log, &Body::Message(Message::default()));
+        if before.len() >= 200 {
+            let mut f = e.entry().clone();
+            f.parents = before[before.len() - 200..].to_vec();
+            f.parents.sort();
+            e = f.sign(&b.key);
+        }
+        match on.take_in(e.bytes()) {
+            Ok(_) => {}
+            Err(LocalError::NotTaken(NotTaken::TooMuch)) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+        points += 1 + e.bytes().len() as u64 / 1024 + e.entry().parents.len() as u64 / 4;
+        before.push(e.id());
+    }
+    let most = WRITE_BURST / 2;
+    assert!((most..most + 60).contains(&points), "{points}, not {most}");
+}
