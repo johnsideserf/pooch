@@ -2,11 +2,17 @@
 //! cost was brought down: for every entry, all that came before it was looked
 //! at again. Slow, and kept as it was: every answer that counts must stay
 //! what it was then ([`super::same`]).
+//!
+//! **One rule is another one since:** what is void from the start (because
+//! of its device, or because the owner said so) isn't there for anybody else
+//! (protocol-outline §5.4, rule 10). Before, others waited for it, so it
+//! could still tie them into a knot. Here such entries are taken out before
+//! the old rules are asked, which are the same word for word.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 
-use pooch_wire::body::Body;
+use pooch_wire::body::{Body, Role};
 use pooch_wire::dag::{BitSet, LogGraph};
 use pooch_wire::label::Label;
 use pooch_wire::{EntryId, Kind, LogClass, SignedEntry};
@@ -20,7 +26,7 @@ pub(crate) mod identity;
 pub(crate) mod permissions;
 
 use identity::Identities;
-use permissions::{Labelling, Policy, ResolverInput, fold, run};
+use permissions::{Labelling, Policy, ResolverInput, at_most, check_device, fold, run};
 
 /// The graph of the membership log, with a whole set for each entry.
 #[derive(Clone, Debug, Default)]
@@ -78,6 +84,62 @@ pub(crate) struct Before {
     parsed: Vec<Parsed>,
     labels: Labelling<Facts, Reason>,
     owner: EntryId,
+    void: HashMap<usize, Reason>,
+}
+
+/// What is void before anybody asks who may do what: whatever wasn't signed
+/// by a device of its author, what the owner declared void, and the voids
+/// that don't count. It is worked out here as the rule is written down
+/// (protocol-outline §5.4, rules 9 and 10), one after the other, whatever it
+/// costs.
+fn void_from_the_start(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
+    let g = input.graph;
+    let body = |n: usize| match &input.parsed[n] {
+        Parsed::Checked(b) => Some(b.as_ref()),
+        _ => None,
+    };
+    let mut void: Vec<Option<Reason>> = (0..g.len())
+        .map(|n| body(n).and_then(|_| check_device(input, n).err()))
+        .collect();
+    // By each entry, the voids that list it.
+    let mut listed: BTreeMap<usize, Vec<EntryId>> = BTreeMap::new();
+    for n in 0..g.len() {
+        let Some(Body::Void(b)) = body(n) else {
+            continue;
+        };
+        if void[n].is_some() {
+            continue;
+        }
+        if input.entries[n].author_identity() != input.owner {
+            void[n] = Some(Reason::InsufficientRank);
+            continue;
+        }
+        let fits = |id: &&EntryId| {
+            let there = g.idx(id).filter(|&i| g.before(i, n));
+            there.and_then(body).is_some_and(|b| match b {
+                Body::Ban(_) | Body::MemberRemove(_) => true,
+                Body::RoleSet(r) => r.role == Role::Member || r.role == Role::Mod,
+                _ => false,
+            })
+        };
+        if let Some(bad) = b.entries.iter().find(|id| !fits(id)) {
+            void[n] = Some(Reason::NotVoidable(*bad));
+            continue;
+        }
+        for i in b.entries.iter().filter_map(|id| g.idx(id)) {
+            listed.entry(i).or_default().push(g.id(n));
+        }
+    }
+    // Whether it takes anything from anybody depends only on what was
+    // written before it.
+    for (n, by) in listed {
+        if void[n].is_none() && at_most(input, &void).1[n].is_some() {
+            let first = by.into_iter().min().expect("one at least");
+            void[n] = Some(Reason::DeclaredVoid(first));
+        }
+    }
+    let all = void.into_iter().enumerate();
+    all.filter_map(|(n, why)| Some((n, why?))).collect()
 }
 
 fn parse(e: &SignedEntry) -> Parsed {
@@ -116,7 +178,16 @@ impl Before {
             parsed,
             labels: nothing,
             owner: entries[0].id(),
+            void: HashMap::new(),
         };
+        out.void = void_from_the_start(&out.input(entries));
+        // "Everything else is judged as if they had never been written." So
+        // the rules, which are the old ones, don't get to see them: only an
+        // entry of an unknown kind stands there, that says what came before
+        // what.
+        for n in out.void.keys() {
+            out.parsed[*n] = Parsed::Unknown;
+        }
         let input = out.input(entries);
         out.labels = run(&out.graph, &Policy::new(&input));
         out
@@ -134,6 +205,9 @@ impl Before {
     }
 
     pub fn verdict_at(&self, n: usize) -> Verdict {
+        if let Some(why) = self.void.get(&n) {
+            return Verdict::Invalid(why.clone());
+        }
         match &self.parsed[n] {
             Parsed::Unknown => Verdict::Ignored,
             Parsed::Genesis | Parsed::Identity => match self.identities.label(n) {

@@ -3,8 +3,13 @@
 //! and why not, what is known of it, whose the devices are, the state at any
 //! frontier, and what a server says at its door.
 //!
-//! Here a list of three entries is a long one already, and what was before
-//! an entry is kept in small pieces, so that both ways of asking are used.
+//! Lists of three entries are long ones already in the tests of this crate.
+//! What was before an entry is kept in pieces of 512, and the lists of the
+//! identity chains are long from 32 entries: the small sizes of those hold
+//! only in the tests of the crates that they are in. So some histories here
+//! are long enough for them.
+
+use std::collections::BTreeMap;
 
 use super::before::{Before, Tally};
 use super::props::shuffled;
@@ -93,6 +98,49 @@ fn name_of(i: usize) -> Body {
 /// A random history. Anybody signs anything, with any key, on top of
 /// anything: most of it is what no honest app would.
 pub(super) fn history(seed: u64) -> Log {
+    write_history(seed, Mix::default())
+}
+
+/// The same with agents' certificates, kinds that this build doesn't know,
+/// and bodies that can't be read.
+fn history_with_all_kinds(seed: u64) -> Log {
+    let mix = Mix {
+        all_kinds: true,
+        ..Mix::default()
+    };
+    write_history(seed, mix)
+}
+
+/// The same after 500 to 1,500 names, in several lines side by side.
+fn long_history(seed: u64) -> Log {
+    let names = 500 + Dice::new(seed + 3).roll(1000);
+    let mix = Mix {
+        names,
+        voids: true,
+        all_kinds: true,
+    };
+    write_history(seed, mix)
+}
+
+/// What is in a history besides.
+#[derive(Clone, Copy, Default)]
+struct Mix {
+    voids: bool,
+    all_kinds: bool,
+    names: usize,
+}
+
+/// The same with bans, removals and demotions declared void, and other
+/// things that can't be.
+pub(super) fn history_with_voids(seed: u64) -> Log {
+    let mix = Mix {
+        voids: true,
+        ..Mix::default()
+    };
+    write_history(seed, mix)
+}
+
+fn write_history(seed: u64, mix: Mix) -> Log {
     let mut d = Dice::new(seed);
     let taste = TASTES[d.roll(TASTES.len())];
     let (mut log, owner, alice, bob, carol, head) = community();
@@ -119,6 +167,36 @@ pub(super) fn history(seed: u64) -> Log {
     // The key of everybody's next recovery code, and those used.
     let mut codes: Vec<Vec<u8>> = vec![Vec::new(); people.len()];
     let mut line: Vec<EntryId> = vec![channels[0]; people.len()];
+    for i in 0..mix.names {
+        // Everybody in a line of their own, which now and then sees another.
+        let a = d.roll(people.len());
+        let mut on = vec![line[a]];
+        if d.roll(12) == 0 {
+            on.push(line[d.roll(people.len())]);
+        }
+        on.sort();
+        on.dedup();
+        // Two of them change the same devices again and again, and one uses
+        // code after code.
+        let device = key(100 + 2 * (a % 2) as u8).public();
+        let (signer, body) = match d.roll(10) {
+            0..=2 if a < 2 => (key(seeds[a]), Body::DeviceAdd(DeviceChange { device })),
+            3 | 4 if a < 2 => (key(seeds[a]), Body::DeviceRemove(DeviceChange { device })),
+            5 | 6 if a == 2 => {
+                let used = codes[a].len();
+                let code = codes[a].last().map_or(code_of(seeds[a]), |n| key(*n));
+                let next = 120 + (8 * a + used % 8) as u8;
+                codes[a].push(next);
+                let body = Body::IdentityRecover(IdentityRecover {
+                    next: key(next).public(),
+                    devices: Some(vec![people[a].key.public()]),
+                });
+                (code, body)
+            }
+            _ => (key(seeds[a]), name_of(i)),
+        };
+        line[a] = log.write_ts(&signer, people[a].id, body, &on, 0);
+    }
     for i in 0..5 + d.roll(60) {
         // (The owner is the last one, and does a little always.)
         let a = match d.roll(8) {
@@ -127,6 +205,84 @@ pub(super) fn history(seed: u64) -> Log {
         };
         let (who, target) = (&people[a], &people[d.roll(taste.people)]);
         let len = log.entries.len();
+        if mix.all_kinds && d.roll(8) == 0 {
+            // (Dave has an agent.)
+            let a = if d.roll(3) > 0 { 3 } else { a };
+            let agent = if d.roll(4) == 0 { target } else { &people[5] };
+            let some = |d: &mut Dice| Scope {
+                everyone: d.roll(3) == 0,
+                users: (0..d.roll(2)).map(|_| people[0].id).collect(),
+                ..Scope::default()
+            };
+            let what = match d.roll(6) {
+                0 => (Kind(1001), vec![i as u8; 3]),
+                1 => (Kind::BAN, vec![0xff, i as u8]),
+                2 => (Kind::DEVICE_REMOVE, vec![i as u8]),
+                _ => {
+                    let body = Body::AgentCert(AgentCert {
+                        agent: agent.id,
+                        provider: "local".into(),
+                        memory: d.roll(2) == 0,
+                        requested: AgentCaps {
+                            can_dm: d.roll(2) == 0,
+                            ..default_agent_cap()
+                        },
+                        ask: some(&mut d),
+                        command: some(&mut d),
+                        expires_at: (d.roll(3) == 0).then_some(i as u64),
+                    });
+                    (body.kind(), body.encode())
+                }
+            };
+            let on = match d.roll(3) {
+                0 => vec![log.entries[len - 1].id()],
+                _ => vec![line[a]],
+            };
+            line[a] = log.write_raw(&key(seeds[a]), people[a].id, what, &on, 0);
+            continue;
+        }
+        if mix.voids && d.roll(6) == 0 {
+            // Mostly the owner, about something that can be void, and mostly
+            // having seen it.
+            let by = match d.roll(8) {
+                0 => a,
+                _ => people.len() - 1,
+            };
+            let out = |e: &&SignedEntry| {
+                let kind = e.entry().kind;
+                kind == Kind::BAN || kind == Kind::MEMBER_REMOVE || kind == Kind::ROLE_SET
+            };
+            let outs: Vec<EntryId> = log
+                .entries
+                .iter()
+                .filter(out)
+                .map(SignedEntry::id)
+                .collect();
+            let mut entries: Vec<EntryId> = (0..1 + d.roll(3))
+                .map(|_| match d.roll(12) {
+                    0 => d.of(&log.entries).id(),
+                    _ => outs[outs.len() - 1 - d.roll(outs.len().min(8))],
+                })
+                .collect();
+            entries.sort();
+            entries.dedup();
+            let on = match d.roll(4) {
+                0 => vec![line[by]],
+                1 => vec![log.entries[len - 1 - d.roll(6)].id()],
+                _ => log.view().heads(),
+            };
+            let signer = match d.roll(10) {
+                0 => key(100 + d.roll(14) as u8),
+                _ => key(seeds[by]),
+            };
+            let body = Body::Void(Void { entries });
+            line[by] = log.write_ts(&signer, people[by].id, body, &on, 0);
+            if d.roll(2) == 0 {
+                let to = line[by];
+                line.fill(to);
+            }
+            continue;
+        }
         if taste.power > 4 && d.roll(12) == 0 && who.id != target.id {
             // Two ban each other at once, and everybody hears of both.
             let on = [log.entries[len - 1].id()];
@@ -339,44 +495,80 @@ fn same(new: &MembershipView, old: &Before, entries: &[SignedEntry], d: &mut Dic
 }
 
 /// How many histories: more with `PROPTEST_CASES`.
-fn cases() -> u64 {
+pub(super) fn cases() -> u64 {
     let given = std::env::var("PROPTEST_CASES").ok();
     given.and_then(|v| v.parse().ok()).unwrap_or(150) * 10
 }
 
-fn first_case() -> u64 {
+pub(super) fn first_case() -> u64 {
     let given = std::env::var("POOCH_FIRST_CASE").ok();
     given.and_then(|v| v.parse().ok()).unwrap_or(1)
+}
+
+/// Everything about one history: as a whole, and in another order and in
+/// pieces as they come in.
+pub(super) fn compare(log: &Log, seed: u64, d: &mut Dice, seen: &mut Tally) {
+    let about = format!("history {seed}");
+    let old = Before::build(&log.entries);
+    (0..log.entries.len()).for_each(|n| seen.note(n, &old));
+    same(&log.view(), &old, &log.entries, d, &about);
+
+    let prio: Vec<u32> = (0..32).map(|_| d.roll(1000) as u32).collect();
+    let mixed = shuffled(&log.entries, &prio);
+    let mut view = MembershipView::build(mixed[..1].to_vec()).expect("builds");
+    let mut have = 1;
+    while have < mixed.len() {
+        let more = (1 + d.roll(3) * d.roll(6)).min(mixed.len() - have);
+        view = view
+            .with(mixed[have..have + more].to_vec())
+            .expect("builds");
+        have += more;
+        if d.roll(6) == 0 || have == mixed.len() {
+            let old = Before::build(&mixed[..have]);
+            let about = format!("{about}, {have} of {}", mixed.len());
+            same(&view, &old, &mixed[..have], d, &about);
+        }
+    }
+}
+
+/// What a server asks about an entry at its door, whatever it has seen
+/// since. `said` counts the answers.
+pub(super) fn compare_known(log: &Log, seed: u64, said: &mut [usize; 2]) {
+    let d = &mut Dice::new(seed + 9);
+    // It has all but a few, and gets those one by one.
+    let have = log.entries.len() - 1 - d.roll(12);
+    let mut view = MembershipView::build(log.entries[..have].to_vec()).expect("builds");
+    let old = Before::build(&log.entries);
+    for (n, e) in log.entries.iter().enumerate().skip(have) {
+        let was = old.counted_when_signed(&log.entries, e);
+        said[usize::from(was)] += 1;
+        assert_eq!(
+            view.counted_when_signed(e),
+            was,
+            "history {seed}, entry {n}, {:?}",
+            e.entry().kind
+        );
+        // And all that its author knew, one by one.
+        let known = view.as_known_to(e).expect("builds");
+        let set = old.graph.closure_of_ids(&[e.id()]);
+        let past: Vec<SignedEntry> = set.iter().map(|n| log.entries[n].clone()).collect();
+        let then = Before::build(&past);
+        for (m, p) in past.iter().enumerate() {
+            let about = format!("history {seed}, entry {n} about {:?}", p.entry().kind);
+            assert_eq!(known.verdict(&p.id()), Some(then.verdict_at(m)), "{about}");
+            assert_eq!(known.facts(&p.id()), then.facts(m), "{about}");
+        }
+        let all = then.graph.closure_of_ids(&[e.id()]);
+        assert_eq!(known.state_at(&[e.id()]), then.state_in(&all));
+        view = view.with([e.clone()]).expect("builds");
+    }
 }
 
 #[test]
 fn every_answer_is_the_same_as_before() {
     let mut seen = Tally::default();
     for seed in first_case()..first_case() + cases() {
-        let log = history(seed);
-        let about = format!("history {seed}");
-        let d = &mut Dice::new(seed + 7);
-        let old = Before::build(&log.entries);
-        (0..log.entries.len()).for_each(|n| seen.note(n, &old));
-        same(&log.view(), &old, &log.entries, d, &about);
-
-        // In another order, and in pieces as they come in.
-        let prio: Vec<u32> = (0..32).map(|_| d.roll(1000) as u32).collect();
-        let mixed = shuffled(&log.entries, &prio);
-        let mut view = MembershipView::build(mixed[..1].to_vec()).expect("builds");
-        let mut have = 1;
-        while have < mixed.len() {
-            let more = (1 + d.roll(3) * d.roll(6)).min(mixed.len() - have);
-            view = view
-                .with(mixed[have..have + more].to_vec())
-                .expect("builds");
-            have += more;
-            if d.roll(6) == 0 || have == mixed.len() {
-                let old = Before::build(&mixed[..have]);
-                let about = format!("{about}, {have} of {}", mixed.len());
-                same(&view, &old, &mixed[..have], d, &about);
-            }
-        }
+        compare(&history(seed), seed, &mut Dice::new(seed + 7), &mut seen);
     }
     // They do get to the hard cases.
     for what in [
@@ -397,40 +589,96 @@ fn every_answer_is_the_same_as_before() {
     }
 }
 
+/// The same with every kind of entry that there can be in this log.
+#[test]
+fn every_kind_comes_up() {
+    let (mut seen, mut said) = (Tally::default(), [0, 0]);
+    let mut kinds: BTreeMap<Kind, usize> = BTreeMap::new();
+    let mut agents = 0;
+    for seed in first_case()..first_case() + cases() / 3 {
+        let log = history_with_all_kinds(seed);
+        for e in &log.entries {
+            *kinds.entry(e.entry().kind).or_default() += 1;
+        }
+        let view = log.view();
+        let certs = view.entries().iter().filter(|e| {
+            e.entry().kind == Kind::AGENT_CERT && view.verdict(&e.id()) == Some(Verdict::Valid)
+        });
+        agents += certs.count();
+        compare(&log, seed, &mut Dice::new(seed + 7), &mut seen);
+        compare_known(&log, seed, &mut said);
+    }
+    assert!(agents > 100, "{agents} certificates count");
+    for what in ["Ignored", "BadBody", "NotAgentOwner"] {
+        assert!(seen.often(what) >= 20, "{what}: {:?}", seen.0);
+    }
+    // (`void` has a test of its own.)
+    let info = |k: &Kind| {
+        k.info()
+            .is_some_and(|i| i.log == pooch_wire::LogClass::Membership)
+    };
+    let all = (0..200).map(Kind).filter(info);
+    let never: Vec<Kind> = all
+        .filter(|k| kinds.get(k).is_none_or(|n| *n < 20))
+        .collect();
+    assert_eq!(never, [Kind::VOID], "{kinds:?}");
+    assert!(kinds[&Kind(1001)] >= 20);
+}
+
+/// The same in logs that are long enough for a second piece of the past, and
+/// for the long lists in the identity chains.
+#[test]
+fn every_answer_is_the_same_in_a_long_log() {
+    let (mut seen, mut said) = (Tally::default(), [0, 0]);
+    let mut lists = [0, 0];
+    for seed in first_case()..first_case() + cases().div_ceil(50) {
+        let log = long_history(seed);
+        // How often the same device is added, and how often one code after
+        // the other is used by the same person.
+        let mut often: BTreeMap<(Kind, Vec<u8>), usize> = BTreeMap::new();
+        for e in log.entries.iter().map(SignedEntry::entry) {
+            let whose = match e.kind {
+                Kind::DEVICE_ADD => e.body.clone(),
+                Kind::IDENTITY_RECOVER => e.author.0.to_vec(),
+                _ => continue,
+            };
+            *often.entry((e.kind, whose)).or_default() += 1;
+        }
+        for (many, kind) in lists
+            .iter_mut()
+            .zip([Kind::DEVICE_ADD, Kind::IDENTITY_RECOVER])
+        {
+            let most = often.iter().filter(|((k, _), _)| *k == kind);
+            *many += usize::from(most.map(|(_, n)| *n).max() >= Some(32));
+        }
+        let d = &mut Dice::new(seed + 7);
+        let old = Before::build(&log.entries);
+        (0..log.entries.len()).for_each(|n| seen.note(n, &old));
+        same(&log.view(), &old, &log.entries, d, "long");
+
+        // In another order, and the last ones one by one.
+        let prio: Vec<u32> = (0..64).map(|_| d.roll(1000) as u32).collect();
+        let mixed = shuffled(&log.entries, &prio);
+        let most = mixed.len() - 40;
+        let mut view = MembershipView::build(mixed[..most].to_vec()).expect("builds");
+        for e in &mixed[most..] {
+            view = view.with([e.clone()]).expect("builds");
+        }
+        same(&view, &Before::build(&mixed), &mixed, d, "long, mixed");
+        compare_known(&log, seed, &mut said);
+    }
+    assert!(lists.iter().all(|n| *n > 0), "none is long: {lists:?}");
+    for what in ["ConcurrentRemoval", "Overruled", "DeclaredVoid"] {
+        assert!(seen.often(what) > 0, "{what}: {:?}", seen.0);
+    }
+}
+
 /// What a server asks about an entry at its door, whatever it has seen since.
 #[test]
 fn what_counted_when_signed_is_the_same_as_before() {
     let mut said = [0, 0];
     for seed in first_case()..first_case() + cases() {
-        let log = history(seed);
-        let d = &mut Dice::new(seed + 9);
-        // It has all but a few, and gets those one by one.
-        let have = log.entries.len() - 1 - d.roll(12);
-        let mut view = MembershipView::build(log.entries[..have].to_vec()).expect("builds");
-        let old = Before::build(&log.entries);
-        for (n, e) in log.entries.iter().enumerate().skip(have) {
-            let was = old.counted_when_signed(&log.entries, e);
-            said[usize::from(was)] += 1;
-            assert_eq!(
-                view.counted_when_signed(e),
-                was,
-                "history {seed}, entry {n}, {:?}",
-                e.entry().kind
-            );
-            // And all that its author knew, one by one.
-            let known = view.as_known_to(e).expect("builds");
-            let set = old.graph.closure_of_ids(&[e.id()]);
-            let past: Vec<SignedEntry> = set.iter().map(|n| log.entries[n].clone()).collect();
-            let then = Before::build(&past);
-            for (m, p) in past.iter().enumerate() {
-                let about = format!("history {seed}, entry {n} about {:?}", p.entry().kind);
-                assert_eq!(known.verdict(&p.id()), Some(then.verdict_at(m)), "{about}");
-                assert_eq!(known.facts(&p.id()), then.facts(m), "{about}");
-            }
-            let all = then.graph.closure_of_ids(&[e.id()]);
-            assert_eq!(known.state_at(&[e.id()]), then.state_in(&all));
-            view = view.with([e.clone()]).expect("builds");
-        }
+        compare_known(&history(seed), seed, &mut said);
     }
     assert!(said.iter().all(|n| *n > 100), "{said:?}");
 }

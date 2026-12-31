@@ -136,6 +136,10 @@ kinds! {
     /// Raises the community's level, signed by its owner (see the
     /// module docs).
     PROTOCOL_LEVEL = 38, "protocol_level", Membership;
+    /// Declares chosen bans, removals and demotions void, as if they had
+    /// never been, signed by the community's owner. Critical: an old app
+    /// would see other members and channels.
+    VOID = 40, "void", Membership;
     /// A member's own display name and avatar (last-writer-wins; optional:
     /// an old app shows the key-derived name instead).
     PROFILE_SET = 31, "profile_set", Membership;

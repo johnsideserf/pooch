@@ -35,7 +35,16 @@ impl MembershipView {
     /// voided it falls, and a recovery that left it out would prevent that.
     fn own(&self, identity: &IdentityId) -> Vec<usize> {
         let theirs = |e: &SignedEntry| e.entry().author == *identity || e.id() == *identity;
-        let by_their_device = |n: usize| match self.resolution().labels.get(n) {
+        let all = self.entries().iter().enumerate();
+        all.filter(|(n, e)| theirs(e) && self.can_count(*n))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// Whether the entry at `n` counts, or can count again: it is void for a
+    /// reason other than its device, and that reason can fall.
+    pub(crate) fn can_count(&self, n: usize) -> bool {
+        let for_now = match self.resolution().labels.get(n) {
             Some(Some(Label::Out(why))) => !matches!(
                 why,
                 Reason::BadBody
@@ -45,11 +54,7 @@ impl MembershipView {
             ),
             _ => false,
         };
-        let all = self.entries().iter().enumerate();
-        all.filter(|(_, e)| theirs(e))
-            .map(|(n, _)| n)
-            .filter(|&n| self.verdict_at(n).is_effective() || by_their_device(n))
-            .collect()
+        for_now || self.verdict_at(n).is_effective()
     }
 
     /// Of `nodes`, those that no other one of them builds on. One pass over
@@ -93,10 +98,13 @@ impl MembershipView {
             .collect()
     }
 
-    /// What the device that `e` removes had signed that counts here and
-    /// that `e` hasn't seen. Everybody would void it, as if signed after
-    /// the removal, and a thief can write a removal as if it were years
-    /// old. Empty for anything but a `device_remove`.
+    /// What the device that `e` removes had signed that counts here, or can
+    /// count again, and that `e` hasn't seen. Everybody would void it, as if
+    /// signed after the removal, and a thief can write a removal as if it
+    /// were years old. (What is void only for now matters too: the thief
+    /// can see to that first, by demoting the person as if long ago, and
+    /// nothing would bring it back.) Empty for anything but a
+    /// `device_remove`.
     pub fn voided_by_removal(&self, e: &SignedEntry) -> Vec<EntryId> {
         let f = e.entry();
         let gone = match Body::decode(f.kind, &f.body) {
@@ -106,7 +114,7 @@ impl MembershipView {
         let past = self.closure(&f.parents);
         let by_it = |x: &SignedEntry| x.entry().author == f.author && x.entry().device == gone;
         let all = self.entries().iter().enumerate();
-        all.filter(|(n, x)| by_it(x) && !past.contains(*n) && self.verdict_at(*n).is_effective())
+        all.filter(|(n, x)| by_it(x) && !past.contains(*n) && self.can_count(*n))
             .map(|(n, _)| self.graph().id(n))
             .collect()
     }

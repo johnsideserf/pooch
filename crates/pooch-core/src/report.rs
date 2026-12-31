@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pooch_auth::{CommunityState, MembershipView};
+use pooch_auth::{CommunityState, MembershipView, ModAction, Undone};
 use pooch_crypto::PublicKey;
 use pooch_wire::body::{Body, Role};
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
@@ -44,6 +44,8 @@ const _: () = assert!(MAX_OWN + MAX_OTHERS <= pooch_wire::MAX_CITED);
 const _: () = assert!(MAX_TIED < pooch_wire::MAX_CITED);
 /// The longest line of text taken from a server.
 const MAX_TEXT: usize = 300;
+/// So many of the bans in one `void` are named, or the line would be cut.
+const MAX_VOIDS: usize = 2;
 
 /// The report.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +103,7 @@ fn name_of(state: &CommunityState, id: &IdentityId) -> String {
 
 /// What an entry did, in plain words. `None` for what isn't worth telling.
 fn describe(
+    view: &MembershipView,
     state: &CommunityState,
     e: &SignedEntry,
     devices: &BTreeSet<PublicKey>,
@@ -146,6 +149,34 @@ fn describe(
         Body::AgentMute(b) => format!("unmuted the agent {}", name(&b.agent)),
         Body::AgentCap(b) => format!("changed what the agent {} may do", name(&b.agent)),
         Body::MemberAdd(b) => format!("added {}", name(&b.identity)),
+        Body::Void(_) => {
+            // What it did, not what it lists.
+            let one = |(target, action): &(IdentityId, ModAction)| {
+                let ModAction::DeclaredVoid { by, was, .. } = action else {
+                    return None;
+                };
+                let whose = if *by == e.author_identity() {
+                    "your".into()
+                } else {
+                    format!("{}'s", name(by))
+                };
+                Some(match was {
+                    Undone::Ban => format!("{whose} ban of {}", name(target)),
+                    Undone::Removal => format!("{whose} removal of {}", name(target)),
+                    Undone::Role(_) => format!("{whose} lower role for {}", name(target)),
+                })
+            };
+            let done = view.undone_by(&e.id());
+            if done.is_empty() {
+                return Some("cancelled something that didn't count any more".into());
+            }
+            let said: Vec<String> = done.iter().filter_map(one).take(MAX_VOIDS).collect();
+            let more = match done.len().saturating_sub(said.len()) {
+                0 => String::new(),
+                n => format!(", and {n} more"),
+            };
+            format!("cancelled {}{more}", said.join(", "))
+        }
         _ => return None,
     })
 }
@@ -250,7 +281,7 @@ pub(crate) fn changes(view: &MembershipView, identity: &IdentityId) -> Vec<Told>
             id: e.id(),
             when: f.ts,
             device: f.device,
-            what: plain(&describe(&state, e, &devices, &names_before)?),
+            what: plain(&describe(view, &state, e, &devices, &names_before)?),
         })
     };
     let counted = view.entries().iter();

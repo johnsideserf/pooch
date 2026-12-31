@@ -29,6 +29,8 @@ use crate::profile::Settings;
 use crate::recovery::Undo;
 use crate::send::{Draft, Target};
 
+mod voids;
+
 const MAX: u32 = 4000;
 
 struct Town {
@@ -1413,6 +1415,7 @@ fn the_moderation_log_says_who_did_what_to_whom() {
     let did = |action| What::Action {
         action,
         held: false,
+        void: false,
     };
     let role = |from, to| did(ModAction::Role { from, to });
     let deleted = What::Deleted {

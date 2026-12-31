@@ -120,6 +120,8 @@ pub enum What {
         action: ModAction,
         /// See above.
         held: bool,
+        /// The owner declared it void since.
+        void: bool,
     },
     /// Deleted this many of their messages, one shortly after the other.
     Deleted {
@@ -354,7 +356,7 @@ impl MemberCore {
         let state = self.state();
         let mut last: BTreeMap<IdentityId, (IdentityId, u64)> = BTreeMap::new();
         for e in self.store().membership().moderation_events() {
-            if e.action == ModAction::Banned {
+            if e.action == ModAction::Banned && !e.void {
                 last.insert(e.target, (e.by, e.ts));
             }
         }
@@ -572,6 +574,7 @@ impl MemberCore {
                 what: What::Action {
                     action: e.action,
                     held: e.held,
+                    void: e.void,
                 },
             })
             .collect();

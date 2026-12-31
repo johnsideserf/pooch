@@ -88,6 +88,9 @@ pub(crate) struct Ops {
     removes: HashMap<(IdentityId, PublicKey), NodeList>,
     /// Recoveries per device key they name, of any identity (spike 17).
     named: HashMap<PublicKey, Vec<usize>>,
+    /// Who has ever claimed a device key, in any of these ways; `None` if
+    /// more than one identity did.
+    whose: HashMap<PublicKey, Option<IdentityId>>,
     /// Who names a key as an identity's recovery key: its genesis and those
     /// of its recoveries that count. (Anybody can write one that doesn't.)
     codes: HashMap<(IdentityId, PublicKey), NodeList>,
@@ -148,6 +151,7 @@ impl Ops {
                     claims.identities += usize::from(own.nodes().is_empty());
                     own.push(n, MANY);
                     claims.adds.push(n, MANY);
+                    self.claimed_by(id, *device);
                 }
                 IdOp::Remove { device, .. } => {
                     let of = self.removes.entry((id, *device)).or_default();
@@ -156,6 +160,7 @@ impl Ops {
                 IdOp::Recover { devices, .. } => {
                     for d in devices.iter().flatten() {
                         self.named.entry(*d).or_default().push(n);
+                        self.claimed_by(id, *d);
                     }
                 }
             }
@@ -168,6 +173,21 @@ impl Ops {
             }
         }
         self.ops.push(op);
+    }
+
+    fn claimed_by(&mut self, id: IdentityId, device: PublicKey) {
+        let whose = self.whose.entry(device).or_insert(Some(id));
+        if *whose != Some(id) {
+            *whose = None;
+        }
+    }
+
+    /// Whether nobody but `identity` ever claimed `device`. (Somebody can
+    /// name the same one thousands of times, so that is asked before each
+    /// claim is looked at.)
+    pub(crate) fn only_of(&self, identity: &IdentityId, device: &PublicKey) -> bool {
+        let whose = self.whose.get(device);
+        whose.is_none_or(|w| w.as_ref() == Some(identity))
     }
 
     /// Notes that the entry at `n` makes `code` one of the identity's.

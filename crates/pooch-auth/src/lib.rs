@@ -43,6 +43,7 @@ mod resolver;
 mod rules;
 mod sequencers;
 mod state;
+mod then;
 mod view;
 
 pub use agent::{MessageRef, TrustInput, TrustTag, trust_tag};
@@ -50,7 +51,7 @@ pub use content::{
     AgentAccess, ContentCheck, ContentFlag, ContentReason, ContentVerdict, agent_access,
     default_agent_cap, effective_agent_caps,
 };
-pub use modlog::{ModAction, ModEvent};
+pub use modlog::{ModAction, ModEvent, Undone};
 pub use people::{Happening, PeopleEvent};
 pub use pooch_identity::{CodeError, CodeText, GROUPS as CODE_GROUPS, RecoveryCode};
 pub use recovery::puts_out_or_demotes;
@@ -59,6 +60,7 @@ pub use sequencers::{seniority, sequencers};
 pub use state::{
     AgentInfo, ChannelInfo, CommunityState, MemberStatus, PendingBan, Profile, Readers,
 };
+pub use then::{MOST_JUDGED, Past, Then};
 pub use view::{DeviceFate, MembershipView, Verdict, ViewError};
 
 #[cfg(test)]

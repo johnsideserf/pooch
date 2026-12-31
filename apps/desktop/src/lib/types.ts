@@ -432,7 +432,10 @@ export interface NewMessage {
 /** What happened to somebody. */
 export type PeopleWhat =
   | { kind: 'joined' | 'came_back' | 'removed' | 'banned' | 'unbanned' | 'added' | 'taken_out' }
-  | { kind: 'role'; from: Role; to: Role };
+  | { kind: 'role'; from: Role; to: Role }
+  /** Something done to them doesn't count, by the owner's word:
+   * `signed_by` says who had done it. */
+  | { kind: 'declared_void'; was: 'ban' | 'removal' | 'role' };
 
 /** A quiet line between the messages, never a message. */
 export interface PeopleLine {
@@ -443,6 +446,10 @@ export interface PeopleLine {
   who: Person;
   /** Who did it; for an agent that joined, who runs it. */
   by: Person | null;
+  /** For `declared_void`: who had done what is void. */
+  signed_by?: Person | null;
+  /** The owner declared this void since: it happened, and doesn't count. */
+  void?: boolean;
 }
 
 export type ConnectionStatus =

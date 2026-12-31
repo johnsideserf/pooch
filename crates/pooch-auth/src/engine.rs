@@ -13,7 +13,9 @@
 //!
 //! ## The algorithm
 //!
-//! Until every entry is labelled:
+//! What is void from the start (it wasn't signed by a device of its author,
+//! or the owner declared it void) is `Out` before anything else, and plays
+//! no part in what follows. Until every other entry is labelled:
 //!
 //! - **Propagate.** An entry whose past is labelled gets its facts (or is
 //!   `Out` if `check` fails). It is `Out` as soon as one effective (`In` or
@@ -72,6 +74,17 @@ use crate::state::Kept;
 /// that need one must have it, and none of those may be attacked by a new
 /// one.
 pub(crate) fn run(input: &Input<'_>, res: &mut Resolution, new: &[usize]) {
+    // What is void from the start says so at once, and nobody waits for it:
+    // others are judged as if it had never been written. (If it were labelled
+    // in its turn, it could still tie others into a knot.)
+    let mut open = Vec::with_capacity(new.len());
+    for &e in new {
+        match res.conflicts.void_from_the_start(e) {
+            Some(why) => res.labels[e] = Some(Label::Out(why.clone())),
+            None => open.push(e),
+        }
+    }
+    let new = open;
     let mut run = Run {
         input,
         res,
@@ -91,7 +104,7 @@ pub(crate) fn run(input: &Input<'_>, res: &mut Resolution, new: &[usize]) {
     // attacker found, which depends on the order; the label does not, but
     // the reason would. So it names the one with the lowest entry ID.
     let mut sorted = Sorted::default();
-    for &e in new {
+    for &e in &new {
         if let (Some(Label::Out(_)), Some(fe)) = (&res.labels[e], &res.facts[e])
             && let Some(reason) = res.first_attacker(input, e, fe, &mut sorted)
         {

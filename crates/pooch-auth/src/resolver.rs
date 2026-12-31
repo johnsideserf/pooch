@@ -38,6 +38,13 @@
 //! ranks keep honest work apart: two admins who ban the same two people in
 //! opposite order can't harm each other's entries, so neither waits.
 //!
+//! **Void from the start.** An entry that wasn't signed by a device of its
+//! author, and what the owner lists in a `void`, counts for nothing. That is
+//! settled before all of the above, from the bodies, the graph and the
+//! identity chains, and everything else is judged as if these had never been
+//! written: they attack nothing, nobody waits for them, and so they are no
+//! part of any knot (protocol-outline §5.4, rules 9 and 10).
+//!
 //! This module says who attacks whom; [`crate::engine`] goes from there to
 //! a verdict for each entry.
 //!
@@ -122,7 +129,13 @@ pub(crate) struct Resolution {
     pub(crate) written: Written,
     pub(crate) registers: Registers,
     pub(crate) conflicts: Conflicts,
+    /// Every `void` with what it lists.
+    voids: Vec<(usize, Listed)>,
 }
+
+/// The entries that a `void` lists, or the first one that can't be void.
+/// Whether it counts is another matter.
+type Listed = Result<Arc<Vec<usize>>, EntryId>;
 
 impl Effective for Resolution {
     fn effective(&self, node: usize) -> Option<(&Facts, bool)> {
@@ -150,13 +163,15 @@ impl Resolution {
     pub(crate) fn extend(&mut self, input: &Input<'_>, anew: bool) {
         let before = self.labels.len();
         let len = input.graph.len();
+        let voids = self.voids.len();
         self.read(input);
         let mut all = anew || before == 0;
         if !all {
             for n in before..len {
-                self.conflicts.push(input, n);
+                self.conflicts.push(input, n, self.unfit(n));
                 all |= self.conflicts.reaches_back(input, n);
             }
+            all |= self.voids_more(input, voids);
         }
         if all {
             self.judge_all(input, &(0..len).collect());
@@ -174,11 +189,44 @@ impl Resolution {
             labels: vec![None; len],
             facts: vec![None; len],
             registers: self.registers.clone(),
+            voids: self.voids.clone(),
             ..Resolution::default()
         };
         out.read(input);
         out.judge_all(input, set);
         out
+    }
+
+    /// If the entry at `n` is a `void`: what it lists that can't be void.
+    fn unfit(&self, n: usize) -> Option<EntryId> {
+        let at = self.voids.binary_search_by_key(&n, |(m, _)| *m).ok()?;
+        self.voids[at].1.as_ref().err().copied()
+    }
+
+    /// Whether the voids that came in since there were `known` of them make
+    /// something void that wasn't. If not, only the reason can change that
+    /// is given for what was void already.
+    fn voids_more(&mut self, input: &Input<'_>, known: usize) -> bool {
+        for (n, listed) in &self.voids[known..] {
+            let Some(listed) = counting(input, *n, listed) else {
+                continue;
+            };
+            let id = input.graph.id(*n);
+            for &i in listed.iter() {
+                match &mut self.conflicts.void[i] {
+                    Some(Reason::DeclaredVoid(first)) if id < *first => {
+                        *first = id;
+                        if let Some(label) = &mut self.labels[i] {
+                            *label = Label::Out(Reason::DeclaredVoid(id));
+                        }
+                    }
+                    Some(_) => {}
+                    None if self.conflicts.may_put_out[i].is_some() => return true,
+                    None => {}
+                }
+            }
+        }
+        false
     }
 
     /// Notes what the entries that came in since can write.
@@ -187,6 +235,9 @@ impl Resolution {
             if let Some(body) = input.body(n) {
                 let (id, author) = (input.graph.id(n), input.author(n));
                 self.registers.push(n, id, author, body);
+                if let Body::Void(b) = body {
+                    self.voids.push((n, listed(input, n, &b.entries)));
+                }
             }
             self.labels.push(None);
             self.facts.push(None);
@@ -200,11 +251,22 @@ impl Resolution {
             labels: vec![None; len],
             facts: vec![None; len],
             registers: std::mem::take(&mut self.registers),
+            voids: std::mem::take(&mut self.voids),
             ..Resolution::default()
         };
-        for n in 0..len {
+        // What is declared void, by the first of those that do, by their IDs.
+        let mut declared: Vec<Option<EntryId>> = vec![None; len];
+        for (n, listed) in self.voids.iter().filter(|(n, _)| set.contains(*n)) {
+            let id = input.graph.id(*n);
+            for &i in counting(input, *n, listed).into_iter().flatten() {
+                let first = declared[i].get_or_insert(id);
+                *first = id.min(*first);
+            }
+        }
+        for (n, declared) in declared.into_iter().enumerate() {
             if set.contains(n) {
-                self.conflicts.push(input, n);
+                let about = self.unfit(n).or(declared);
+                self.conflicts.push(input, n, about);
             } else {
                 self.conflicts.skip();
             }
@@ -213,8 +275,9 @@ impl Resolution {
         engine::run(input, self, &new);
     }
 
-    /// Past-only checks (steps 3 and 4). Asked once everything that it goes
-    /// by ([`Resolution::waits_for_past`]) is labelled.
+    /// Past-only checks (step 4). Asked once everything that it goes by
+    /// ([`Resolution::waits_for_past`]) is labelled, and not about what is
+    /// void from the start.
     pub(crate) fn check(
         &self,
         input: &Input<'_>,
@@ -224,9 +287,6 @@ impl Resolution {
         let Some(body) = input.body(node) else {
             return Err(Reason::BadBody);
         };
-        if let Some(e) = &self.conflicts.void[node] {
-            return Err(e.clone());
-        }
         let signed = &input.entries[node];
         let past = input.graph.past(node);
         let state = Seen {
@@ -291,7 +351,9 @@ impl Resolution {
             Body::ChannelMembers(b) => one(&b.channel),
             Body::ProtocolLevel(_) => list(Some(self.registers.levels())),
             // Who an agent belongs to is in the identity chains, not here.
-            Body::ChannelCreate(_)
+            // What a `void` lists is settled before.
+            Body::Void(_)
+            | Body::ChannelCreate(_)
             | Body::AgentCert(_)
             | Body::AgentCap(_)
             | Body::AgentPause(_)
@@ -595,7 +657,8 @@ impl Sets {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Conflicts {
     /// Entries that weren't signed by a device of their author
-    /// ([`check_device`]).
+    /// ([`check_device`]), those that the owner declared void, and each
+    /// `void` that can't count.
     void: Vec<Option<Reason>>,
     /// Possible removals (bans, role changes) per target identity.
     removals_of: HashMap<IdentityId, ByRank>,
@@ -616,10 +679,19 @@ pub(crate) struct Conflicts {
 }
 
 impl Conflicts {
-    /// Adds the next entry.
-    fn push(&mut self, input: &Input<'_>, n: usize) {
+    /// Adds the next entry. `about` is the `void` that lists it, or if it is
+    /// one itself, what it lists that can't be void.
+    fn push(&mut self, input: &Input<'_>, n: usize, about: Option<EntryId>) {
         let body = input.body(n);
-        let void = body.and_then(|_| check_device(input, n).err());
+        let mut void = body.and_then(|_| check_device(input, n).err());
+        let is_void = matches!(body, Some(Body::Void(_)));
+        if is_void && void.is_none() {
+            void = if input.author(n) == input.owner {
+                about.map(Reason::NotVoidable)
+            } else {
+                Some(Reason::InsufficientRank)
+            };
+        }
         let past = input.graph.past(n);
         let rank_of = |who: &IdentityId| {
             if *who == input.owner {
@@ -641,13 +713,17 @@ impl Conflicts {
             // writes has to wait to find that out.
             body => rules::structural_removal(body).filter(|t| *t != input.owner),
         });
+        if void.is_none() && puts_out.is_some() {
+            void = about.map(Reason::DeclaredVoid);
+        }
         self.all.insert(n);
         self.max_rank.push(rank);
         self.may_put_out.push(puts_out);
-        // What is void can't attack anything, so nothing waits for it
-        // either. Otherwise anybody could tie valid entries into a cycle
-        // with one that isn't even signed by its author, and take them
-        // down with it: an old device after a recovery, too.
+        // What is void from the start can't attack anything, and nothing
+        // waits for it either (it has its label before the engine starts).
+        // Otherwise anybody could tie valid entries into a cycle with one
+        // that isn't even signed by its author, and take them down with it:
+        // an old device after a recovery, too.
         if let Some(body) = body.filter(|_| void.is_none()) {
             if let Body::RoleSet(b) = body
                 && rank >= Role::Admin
@@ -683,6 +759,12 @@ impl Conflicts {
         self.may_put_out.push(None);
     }
 
+    /// Why the entry at `n` is void whatever its author may do: that is
+    /// settled before anybody's permission is looked at.
+    pub(crate) fn void_from_the_start(&self, n: usize) -> Option<&Reason> {
+        self.void[n].as_ref()
+    }
+
     /// Whether the entry at `n`, the last one, can attack another one here.
     fn reaches_back(&self, input: &Input<'_>, n: usize) -> bool {
         let graph = input.graph;
@@ -716,6 +798,26 @@ impl Conflicts {
 
 /// Entries by the most that their authors can have been.
 type ByRank = [NodeList; 4];
+
+/// Finds what the `void` at `n` lists: bans, removals and demotions before
+/// it. That never changes, whatever comes in later.
+fn listed(input: &Input<'_>, n: usize, entries: &[EntryId]) -> Listed {
+    let past = input.graph.past(n);
+    let find = |id: &EntryId| {
+        let i = input.graph.idx(id).filter(|&i| past.contains(i));
+        i.filter(|&i| input.body(i).is_some_and(rules::can_be_void))
+            .ok_or(*id)
+    };
+    let all: Result<Vec<usize>, EntryId> = entries.iter().map(find).collect();
+    all.map(Arc::new)
+}
+
+/// The same if the `void` at `n` counts: the owner signed it, and all that
+/// it lists can be void.
+fn counting<'a>(input: &Input<'_>, n: usize, listed: &'a Listed) -> Option<&'a Vec<usize>> {
+    let owners = input.author(n) == input.owner && check_device(input, n).is_ok();
+    listed.as_deref().ok().filter(|_| owners)
+}
 
 /// Steps 2 and 3: was the entry at `n` signed by a device of its author?
 /// Says nothing about permission, and needs nothing but the identity

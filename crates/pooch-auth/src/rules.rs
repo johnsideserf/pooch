@@ -26,6 +26,7 @@
 //! | `agent_pause`    | the agent's owner (per its genesis)       | identity is an agent                           |
 //! | `agent_mute`     | admin+                                    | identity is an agent                           |
 //! | `protocol_level` | the community's owner                     | higher than the level so far                   |
+//! | `void`           | the community's owner                     | bans, removals and demotions before it         |
 //!
 //! `server_list`, `channel_members` and `dm_open` are spike 4 kinds;
 //! `profile_set`, `agent_pause` and `agent_mute` are spike 7 kinds.
@@ -173,6 +174,9 @@ pub enum Effect {
         /// To what.
         level: u32,
     },
+    /// Declares entries void. What that does is settled before any
+    /// permission is looked at.
+    Void,
     /// Sets the author's display name and avatar (last-writer-wins per
     /// identity).
     Profile {
@@ -273,6 +277,12 @@ pub enum Reason {
     BadTopic(crate::names::TopicError),
     /// The community has that level already, or a higher one.
     LevelNotHigher,
+    /// The owner declared it void, with this entry (the one with the lowest
+    /// ID, if several did).
+    DeclaredVoid(EntryId),
+    /// A `void` that lists this, which isn't a ban, a removal or a demotion
+    /// before it.
+    NotVoidable(EntryId),
     /// Strong removal: the author was removed or demoted concurrently.
     ConcurrentRemoval(EntryId),
     /// Rank first: a concurrent conflicting action by a higher rank wins.
@@ -460,6 +470,11 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
                 return Err(Reason::LevelNotHigher);
             }
             Ok(facts(false, None, None, Effect::Level { level: b.level }))
+        }
+        Body::Void(_) => {
+            // What it lists was looked at before.
+            need(Role::Owner)?;
+            Ok(facts(false, None, None, Effect::Void))
         }
         Body::ChannelCreate(b) => {
             need(Role::Admin)?;
@@ -672,6 +687,16 @@ pub(crate) fn structural_removal(body: &Body) -> Option<IdentityId> {
         Body::MemberRemove(b) => Some(b.target),
         Body::RoleSet(b) => Some(b.target),
         _ => None,
+    }
+}
+
+/// What a `void` can list: a ban, a removal, or a `role_set` to a role that
+/// can be lower than what somebody had.
+pub(crate) fn can_be_void(body: &Body) -> bool {
+    match body {
+        Body::Ban(_) | Body::MemberRemove(_) => true,
+        Body::RoleSet(b) => matches!(b.role, Role::Member | Role::Mod),
+        _ => false,
     }
 }
 

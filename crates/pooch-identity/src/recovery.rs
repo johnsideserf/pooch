@@ -342,7 +342,10 @@ impl Recs {
                 let mut others = seen().filter(|(_, who)| who != identity);
                 others.any(|(o, _)| own.iter().all(|&c| graph.before(o, c)))
             };
-            if devices.iter().any(taken) {
+            if devices
+                .iter()
+                .any(|d| !ops.only_of(identity, d) && taken(d))
+            {
                 return Err(IdReason::BadRecovery);
             }
             // What stood there. Without an earlier recovery: all of it.
