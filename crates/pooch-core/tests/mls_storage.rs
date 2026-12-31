@@ -295,6 +295,87 @@ fn a_damaged_log_without_a_connection_loses_no_commit() {
     say_and_check(&mut c, "owner", general, "all there again");
 }
 
+/// How far the clocks of the owner and of Bob are ahead (ms), in the next
+/// test.
+static BOTH: AtomicU64 = AtomicU64::new(0);
+
+fn both_clocks() -> u64 {
+    pooch_core::entries::now_ms() + BOTH.load(Ordering::Relaxed)
+}
+
+/// Without a connection, Bob's app makes two Commits, and then it has to go
+/// back behind them. What it had prepared for the second is set aside, in
+/// the file as well, and gone from there 72 hours later, not just marked as
+/// deleted.
+#[test]
+fn a_prepared_commit_that_was_set_aside_is_gone_from_the_disk() {
+    let (_d, mut c, _general) = community(109);
+    for who in ["carl", "dora", "erin"] {
+        let link = c.invite(None).unwrap();
+        c.join(who, &link, None).unwrap();
+    }
+    let bob = c.identity("bob").unwrap();
+    let owner = &mut c.node("owner").unwrap().core;
+    owner.set_role(bob, pooch_wire::body::Role::Admin).unwrap();
+    c.settle(3000).unwrap();
+    for who in ["owner", "bob"] {
+        c.cut(who).unwrap();
+        c.node(who).unwrap().core.set_clock(both_clocks);
+    }
+    let later = |c: &mut MemCommunity, ms: u64| {
+        for _ in 0..4 {
+            BOTH.fetch_add(ms / 4, Ordering::Relaxed);
+            for _ in 0..40 {
+                c.step().unwrap();
+            }
+        }
+    };
+    for (who, whom) in [("owner", "carl"), ("bob", "dora"), ("bob", "erin")] {
+        let whom = c.identity(whom).unwrap();
+        let app = &mut c.node(who).unwrap().core;
+        app.ban_member(whom, Default::default()).unwrap();
+        later(&mut c, 60_000);
+    }
+    let aside = |c: &mut MemCommunity| {
+        let records = c.node("bob").unwrap().core.groups().engine().records();
+        let mut there: Vec<Vec<u8>> = Vec::new();
+        there.extend(
+            records
+                .into_iter()
+                .filter_map(|(k, v)| k.starts_with(b"a/").then_some(v)),
+        );
+        there
+    };
+    assert!(aside(&mut c).is_empty());
+    // Bob hears of what the owner did, and that counts for more.
+    let store = c.node("owner").unwrap().core.store();
+    let mut theirs = store.display_order(&store.community()).unwrap();
+    theirs.extend(store.display_order(&store.key_log()).unwrap());
+    for id in theirs {
+        c.hand_over("owner", "bob", &id).unwrap();
+    }
+    later(&mut c, 1000);
+    let kept = aside(&mut c);
+    assert_eq!(kept.len(), 1);
+    let dir = c.node("bob").unwrap().dir.clone();
+    let on_disk = || {
+        let files = all_files(&dir);
+        let mut all = files.values();
+        all.any(|f| f.windows(kept[0].len()).any(|w| w == kept[0]))
+    };
+    assert!(on_disk());
+    let all = |c: &mut MemCommunity| c.node("bob").unwrap().core.groups().engine().records();
+    let before = all(&mut c);
+    c.restart("bob").unwrap();
+    assert!(all(&mut c) == before, "something wasn't saved");
+    c.node("bob").unwrap().core.set_clock(both_clocks);
+    later(&mut c, 70 * 3_600_000);
+    assert!(aside(&mut c) == kept);
+    later(&mut c, 3 * 3_600_000);
+    assert!(aside(&mut c).is_empty());
+    assert!(!on_disk());
+}
+
 /// A crash while the file was written anew left the half of it, with keys
 /// that are deleted later. It goes when the app starts the next time.
 #[test]
