@@ -698,6 +698,13 @@ impl CommunityStore {
         (answer, true)
     }
 
+    /// How many old states had to be worked out for the answers of
+    /// [`CommunityStore::look_back`] that are remembered (tests).
+    #[doc(hidden)]
+    pub fn old_states(&self) -> usize {
+        self.old_answers.table().len()
+    }
+
     /// The current status of a stored entry (steps 3 and 4, recomputed).
     pub fn status(&self, id: &EntryId) -> Option<EntryStatus> {
         let loc = *self.location.get(id)?;

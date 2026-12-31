@@ -18,8 +18,9 @@ use crate::control::PresenceStatus;
 use crate::entries::now_ms;
 use crate::member::{AuthState, MemberCore};
 use crate::memnet::MemCommunity;
+use crate::outbox::Waiting;
 use crate::people::Seen;
-use crate::send::Draft;
+use crate::send::{Draft, Target};
 
 const MAX: u32 = 3000;
 
@@ -820,6 +821,51 @@ fn paused_and_muted_agents_cannot_post_even_concurrently() {
 }
 
 // ------------------------------------------------------------ loop limit
+
+/// One agent writes its fifth entry in a row at the same moment as a person
+/// writes, and another agent answers that fifth entry. The answer has to
+/// cite it, so it has to wait for a person, and says so. It doesn't use up
+/// a number, and write to disk, each time it is tried.
+#[test]
+fn an_agents_answer_to_a_full_row_waits_for_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, general) = community(dir.path(), 79, Some("helper"));
+    let link = c.invite(None).unwrap();
+    let bob = id(&c, "bob");
+    c.join("noisy", &link, Some(bob)).unwrap();
+    let noisy = id(&c, "noisy");
+    core(&mut c, "bob").certify_agent(noisy, "noisy").unwrap();
+    c.settle(MAX).unwrap();
+    for i in 0..4 {
+        post(&mut c, "noisy", general, &format!("noise {i}"));
+    }
+    c.cut("noisy").unwrap();
+    c.run_until(MAX, |c| *c.nodes["noisy"].core.auth() == AuthState::Offline)
+        .unwrap();
+    let fifth = core(&mut c, "noisy").say(general, "noise 4").unwrap();
+    core(&mut c, "owner").say(general, "quiet, please").unwrap();
+    c.reconnect("noisy");
+    c.settle(MAX).unwrap();
+
+    let answer = Draft::Message {
+        text: "what is it?".into(),
+        reply_to: Some(Target::Entry(fifth)),
+        mentions: Vec::new(),
+    };
+    let item = core(&mut c, "helper").queue(general, answer).unwrap().item;
+    let seq = core(&mut c, "helper").profile.config.next_seq;
+    for _ in 0..100 {
+        c.step().unwrap();
+    }
+    let helper = core(&mut c, "helper");
+    assert_eq!(helper.outbox().waiting(item), Some(&Waiting::Person));
+    assert_eq!(helper.profile.config.next_seq, seq);
+    assert!(!texts(&mut c, "bob", &general).contains(&"what is it?".to_string()));
+
+    post(&mut c, "bob", general, "go on");
+    c.settle(MAX).unwrap();
+    assert!(texts(&mut c, "bob", &general).contains(&"what is it?".to_string()));
+}
 
 #[test]
 fn the_loop_limit_is_enforced_by_every_resolver() {

@@ -979,6 +979,116 @@ fn a_commit_by_somebody_who_never_counted_still_stands() {
     assert!(e.chain(g).contains(&hers));
     assert_eq!(e.epoch(g), Some(e.chain(g).len() as u64));
     assert_eq!(e.leaves(g).len(), 4, "server, owner, alice and carl");
+    // What a device has applied changes nothing about what counts.
+    let view = server.membership();
+    let seqs = pooch_group::roster::sequencers(view, &view.state());
+    let all = server.key_entries().iter().map(|e| e.id()).collect();
+    let (one, other) = (KeyLog::read(server), KeyLog::read_for(server, &seqs, &all));
+    for slot in one.slots.keys().chain(other.slots.keys()) {
+        assert_eq!(one.ranked(slot, &seqs), other.ranked(slot, &seqs));
+    }
+}
+
+/// The same without a server: Bob ordered Eve's Commit himself, and his
+/// order falls with him. The owner's app has applied it, and orders it
+/// again.
+#[test]
+fn a_commit_by_somebody_who_never_counted_still_stands_without_a_server() {
+    let mut sim = SimBuilder::new(49)
+        .mls()
+        .without_server()
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .member("eve", Role::Member)
+        .pending("eve")
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let c = sim.community();
+    let before = sim.store("owner").unwrap().heads(&c);
+    sim.partition(&[&["alice", "bob", "eve"], &["owner"]])
+        .unwrap();
+    sim.add_member("bob", "eve").unwrap();
+    while open_epoch(&sim, "eve").is_none() {
+        sim.step();
+    }
+    let body = sim.rogue_commit("eve", g, &[], None).unwrap();
+    let hers = sim.key_entry("eve", &body).unwrap();
+    sim.run(60);
+    let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);
+    assert!(chain(&sim, "bob").contains(&hers));
+    sim.heal();
+    // (Eve can't apply it herself: her app doesn't know that she made it.)
+    sim.run(100);
+    assert!(chain(&sim, "owner").contains(&hers));
+    let by_owner = sim.orders_by("owner", "owner").unwrap();
+    let ban = Body::Ban(Ban {
+        target: sim.identity("bob").unwrap(),
+        reason: None,
+    });
+    let owner = sim.author_mut("owner").unwrap();
+    let ban = owner.sign(c, c, &ban, &before, &[], pooch_sim::T0);
+    sim.inject("owner", &ban).unwrap();
+    sim.run(200);
+    let state = sim.store("alice").unwrap().membership().state();
+    assert!(!state.is_member(&sim.identity("eve").unwrap()));
+    assert!(sim.orders_by("owner", "owner").unwrap() > by_owner);
+    for who in ["owner", "alice"] {
+        assert!(chain(&sim, who).contains(&hers), "{who}");
+        assert_eq!(sim.engine(who).unwrap().leaves(g).len(), 2, "{who}");
+    }
+    post(&mut sim, "owner", "general", "just us two");
+    sim.run(50);
+    assert!(reads(&sim, "alice", "general", "just us two"));
+}
+
+/// The apps of Alice and Carl are alone, and nobody orders the Commit that
+/// Alice's makes. Carl publishes the same bytes under his name, and that is
+/// ordered. Everybody else refuses it, since it isn't his, so Alice's app
+/// must as well, although it could apply it.
+#[test]
+fn a_copy_of_ones_own_commit_is_refused() {
+    let mut sim = SimBuilder::new(50)
+        .mls()
+        .member("alice", Role::Member)
+        .member("carl", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    sim.crash("server", true).unwrap();
+    sim.crash("owner", true).unwrap();
+    let before = sim.engine("alice").unwrap().chain(g);
+    let slot = (
+        g.group_ref(&sim.community()),
+        before.len() as u64,
+        before.last().copied(),
+    );
+    sim.skip_clock(8 * 24 * 3_600_000);
+    let made = |sim: &Sim| {
+        let store = sim.store("carl").unwrap();
+        let id = KeyLog::read(store).candidates(&slot).first().copied()?;
+        store.get(&id).cloned()
+    };
+    while made(&sim).is_none() {
+        sim.step();
+    }
+    let hers = made(&sim).unwrap();
+    assert_eq!(hers.author_identity(), sim.identity("alice").unwrap());
+    let body = Body::decode(hers.entry().kind, &hers.entry().body).unwrap();
+    let copy = sim.key_entry("carl", &body).unwrap();
+    let order = Body::MlsOrder(MlsOrder {
+        group: slot.0,
+        epoch: slot.1,
+        commit: copy,
+    });
+    let heads = sim.store("alice").unwrap().heads(&sim.community());
+    let order = signed_citing(&mut sim, "server", &order, &heads);
+    sim.inject("carl", &order).unwrap();
+    sim.run(20);
+    assert!(sim.store("alice").unwrap().contains(&order.id()));
+    for who in ["alice", "carl"] {
+        assert_eq!(sim.engine(who).unwrap().chain(g), before, "{who}");
+    }
 }
 
 /// Whoever was out when they signed is out, whatever they cite.
@@ -991,6 +1101,7 @@ fn a_commit_by_somebody_who_was_out_does_not_count() {
         .build();
     settle(&mut sim);
     let g = general(&sim);
+    let epoch = sim.engine("eve").unwrap().chain(g).len() as u64;
     // She would put everybody out.
     let body = sim
         .rogue_commit("eve", g, &["owner", "server", "alice"], None)
@@ -1010,6 +1121,18 @@ fn a_commit_by_somebody_who_was_out_does_not_count() {
         // (A store without the door that a server has before it.)
         let mut store = sim.store("server").unwrap().clone();
         store.insert_signed(e.clone()).unwrap();
+        // Before the server has ordered it, nobody works out an old state.
+        let log = KeyLog::read(&store);
+        assert_eq!(log.commits.contains_key(&e.id()), taken, "{heads:?}");
+        assert_eq!(store.old_states(), 0);
+        let now = store.heads(&sim.community());
+        let order = Body::MlsOrder(MlsOrder {
+            group: g.group_ref(&sim.community()),
+            epoch,
+            commit: e.id(),
+        });
+        let order = signed_citing(&mut sim, "server", &order, &now);
+        store.insert_signed(order).unwrap();
         let log = KeyLog::read(&store);
         assert_eq!(log.commits.contains_key(&e.id()), taken, "{heads:?}");
         assert_eq!(sim.inject("server", &e).is_ok(), taken, "{heads:?}");
@@ -1294,6 +1417,52 @@ fn a_first_commit_that_no_longer_fits_is_made_anew() {
     post_in(&mut sim, "alice", dm, "hello carl");
     settle(&mut sim);
     assert_eq!(sim.texts("carl", &dm).unwrap(), ["hello carl"]);
+}
+
+/// The same, but the server has Alice's Commit and has ordered it. Back
+/// again, her app hears of the ban before it hears of that. It must not
+/// throw the Commit away yet: the group is there, she is in it for
+/// everybody else, and nobody would let her in again.
+#[test]
+fn a_first_commit_that_the_server_has_is_not_made_anew() {
+    let mut sim = SimBuilder::new(51)
+        .mls()
+        .member("alice", Role::Member)
+        .member("carl", Role::Member)
+        .member("dora", Role::Member)
+        .build();
+    settle(&mut sim);
+    let dm = sim.open_dm("alice", &["carl", "dora"]).unwrap();
+    let kind = GroupKind::Dm(dm);
+    let g = kind.group_ref(&sim.community());
+    let ordered = |sim: &Sim| {
+        let log = KeyLog::read(sim.store("server").unwrap());
+        log.orders.iter().any(|o| o.group == g)
+    };
+    while !ordered(&sim) {
+        sim.step();
+    }
+    assert!(sim.engine("alice").unwrap().chain(kind).is_empty());
+    sim.crash("alice", false).unwrap();
+    sim.ban("owner", "dora").unwrap();
+    sim.run(50);
+    sim.partition(&[&["alice"], &["server", "owner", "carl", "dora"]])
+        .unwrap();
+    sim.restart("alice").unwrap();
+    let log = sim.community();
+    let (genesis, all) = (sim.genesis().id(), sim.log_entries("server", &log).unwrap());
+    for e in all.iter().filter(|e| e.id() != genesis) {
+        sim.inject("alice", e).unwrap();
+    }
+    sim.run(1);
+    sim.heal();
+    settle(&mut sim);
+    post_in(&mut sim, "alice", dm, "hello carl");
+    post_in(&mut sim, "carl", dm, "hello alice");
+    settle(&mut sim);
+    for who in ["alice", "carl"] {
+        assert_eq!(sim.texts(who, &dm).unwrap().len(), 2, "{who}");
+    }
 }
 
 /// The apps of the owner and of Bob set up the same new channel, each
