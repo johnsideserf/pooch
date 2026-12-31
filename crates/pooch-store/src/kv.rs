@@ -267,12 +267,17 @@ impl KvStore {
 
     /// Applies `ops` as one transaction. On `Ok` they survive a crash; on
     /// `Err` none of them took effect, in memory or (after a restart) on
-    /// disk.
+    /// disk. If they are too large for one record, the file is written anew
+    /// ([`KvStore::commit_and_compact`]).
     pub fn commit(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
         if ops.is_empty() {
             return Ok(());
         }
         let txn = encode_txn(&ops).map_err(|what| self.corrupt(what))?;
+        if txn.len() > MAX_TXN {
+            drop(txn);
+            return self.commit_and_compact(ops);
+        }
         let mut buf = Vec::with_capacity(txn.len() + RECORD_HEADER);
         frame_max(&txn, MAX_TXN, &mut buf).map_err(|what| self.corrupt(what))?;
         let written = self
@@ -496,6 +501,30 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1, "no temporary files left: {names:?}");
+    }
+
+    /// A group's state for each of many channels, all in one save: more than
+    /// one record of the file holds. It is written anew then, in pieces, and
+    /// still in one go.
+    #[test]
+    fn a_transaction_larger_than_a_record_is_written_too() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.commit(vec![put("old", "1"), put("stays", "2")]).unwrap();
+        let big = vec![7; 4 << 20];
+        let name = |i: usize| format!("big/{i:02}").into_bytes();
+        let n = MAX_TXN / big.len() + 1;
+        let mut ops = vec![KvOp::Delete(b"old".to_vec())];
+        ops.extend((0..n).map(|i| KvOp::Put(name(i), big.clone())));
+        kv.commit(ops).unwrap();
+        kv.commit(vec![put("later", "3")]).unwrap();
+        let live = kv.map().clone();
+        assert_eq!(live.len(), n + 2);
+        drop(kv);
+        let (kv, r) = KvStore::open(&p).unwrap();
+        assert!(r.is_none());
+        assert!(*kv.map() == live);
+        assert_eq!(kv.get(b"old"), None);
     }
 
     #[test]
