@@ -4,10 +4,10 @@
 //! **In plain words.** Your app signs a message, seals it once for each
 //! device of everybody it is for, and hands the envelopes to the server. The
 //! server keeps an envelope until that device has it, and then wipes it. It
-//! writes down for which device something waits and on which day it came,
-//! and nothing else: not from whom, not in which order. Nobody else in the
-//! community gets anything at all, because nothing of this is in the logs
-//! that everybody has.
+//! writes down for which device something waits, how large it is and on
+//! which day it came, and how many it took in each of its runs. Not from
+//! whom, and not in which order. Nobody else in the community gets anything
+//! at all, because nothing of this is in the logs that everybody has.
 //!
 //! ```text
 //! app                         server                       other device
@@ -47,7 +47,10 @@
 //! No frame says how much private mail there is. The server's receipts can
 //! only be read by itself. Two things are left, both by handing over junk:
 //! that a mailbox is full (and so when its device emptied it), and that all
-//! mailboxes together are.
+//! mailboxes together are. The limits are partly random, so that says little
+//! about how much was in them before. A third one is a guess by the clock:
+//! when somebody is put out, the server is busy for longer if hundreds of
+//! envelopes wait.
 //!
 //! ## What makes it reliable
 //!
@@ -116,6 +119,38 @@ pub enum NotTaken {
     Full,
     /// This person has handed over as much as anybody may at once.
     Slow,
+    /// Somebody was just put out, and the server hasn't signed that yet. In
+    /// a moment.
+    Soon,
+    /// This server knows no envelopes of that size.
+    Size,
+    /// Something that this version doesn't know.
+    Other(u64),
+}
+
+impl NotTaken {
+    fn number(self) -> u64 {
+        match self {
+            NotTaken::Gone => 0,
+            NotTaken::Full => 1,
+            NotTaken::Slow => 2,
+            NotTaken::Soon => 3,
+            NotTaken::Size => 4,
+            NotTaken::Other(n) => n,
+        }
+    }
+
+    fn from_number(n: u64) -> NotTaken {
+        let known = [
+            NotTaken::Gone,
+            NotTaken::Full,
+            NotTaken::Slow,
+            NotTaken::Soon,
+            NotTaken::Size,
+        ];
+        let known = known.into_iter().find(|w| w.number() == n);
+        known.unwrap_or(NotTaken::Other(n))
+    }
 }
 
 /// A frame on [`CH_MAIL`].
@@ -143,7 +178,8 @@ pub enum MailMsg {
         /// The proof.
         receipt: Receipt,
     },
-    /// Server → app: I don't take it.
+    /// Server → app: I don't take it, or not any longer (a copy for another
+    /// device of yours, if there is no room for it).
     NotTaken {
         /// Which.
         id: EnvelopeId,
@@ -217,14 +253,6 @@ pub(crate) fn sized<const N: usize>(d: &mut Dec<'_>) -> Result<[u8; N], WireErro
     <[u8; N]>::try_from(d.bytes()?).map_err(|_| WireError::Shape(format!("not {N} bytes")))
 }
 
-fn envelope(d: &mut Dec<'_>) -> Result<Vec<u8>, WireError> {
-    let e = d.bytes()?;
-    if !SIZES.contains(&e.len()) {
-        return Err(WireError::Shape("no envelope has that size".into()));
-    }
-    Ok(e.to_vec())
-}
-
 impl MailMsg {
     /// The frame, channel byte included.
     pub fn to_frame(&self) -> Vec<u8> {
@@ -260,12 +288,7 @@ impl MailMsg {
                 e.array(3).u64(3).hash(id).bytes(receipt);
             }
             MailMsg::NotTaken { id, why } => {
-                let why = match why {
-                    NotTaken::Gone => 0,
-                    NotTaken::Full => 1,
-                    NotTaken::Slow => 2,
-                };
-                e.array(3).u64(4).hash(id).u64(why);
+                e.array(3).u64(4).hash(id).u64(why.number());
             }
             MailMsg::Mail { id, way, envelope } => {
                 e.array(4).u64(5).hash(id);
@@ -320,7 +343,7 @@ impl MailMsg {
                     1 => MailMsg::Collect,
                     2 => MailMsg::Drop {
                         to: d.key()?,
-                        envelope: envelope(d)?,
+                        envelope: d.bytes()?.to_vec(),
                     },
                     3 => MailMsg::Dropped {
                         id: d.hash()?,
@@ -328,17 +351,12 @@ impl MailMsg {
                     },
                     4 => MailMsg::NotTaken {
                         id: d.hash()?,
-                        why: match d.u64()? {
-                            0 => NotTaken::Gone,
-                            1 => NotTaken::Full,
-                            2 => NotTaken::Slow,
-                            _ => return Err(WireError::Shape("unknown reason".into())),
-                        },
+                        why: NotTaken::from_number(d.u64()?),
                     },
                     5 => MailMsg::Mail {
                         id: d.hash()?,
                         way: d.opt(Way::read)?,
-                        envelope: envelope(d)?,
+                        envelope: d.bytes()?.to_vec(),
                     },
                     6 => MailMsg::Got { ids: ids(d)? },
                     7 => MailMsg::Missed {

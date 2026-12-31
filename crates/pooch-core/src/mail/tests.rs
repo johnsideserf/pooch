@@ -26,6 +26,7 @@ use crate::send::Draft;
 mod findings;
 mod format;
 mod kinds;
+mod limits;
 mod random;
 
 const DEVICES: [&str; 4] = ["alice", "alice2", "bob", "bob2"];
@@ -821,6 +822,7 @@ fn one_abuser_cant_close_bobs_box() {
     let limits = MailLimits {
         slots: 40,
         each: 4,
+        drawn: false,
         ..MailLimits::default()
     };
     c.host.set_mail_limits(limits);
@@ -844,6 +846,7 @@ fn many_identities_can_close_it_until_bob_is_there() {
     let limits = MailLimits {
         slots: 12,
         each: 4,
+        drawn: false,
         ..MailLimits::default()
     };
     c.host.set_mail_limits(limits);

@@ -629,6 +629,12 @@ impl HostCore {
         self.mail.limits = limits;
     }
 
+    /// Whether the mailbox takes nothing until a statement is signed (tests).
+    #[cfg(test)]
+    pub(crate) fn mail_is_unstated(&self) -> bool {
+        self.mail.is_unstated()
+    }
+
     fn today(&self) -> u32 {
         u32::try_from((self.clock)() / 86_400).unwrap_or(u32::MAX)
     }
@@ -665,12 +671,20 @@ impl HostCore {
         Ok(())
     }
 
-    /// The root of the mailbox is in a statement that is on the disk.
+    /// Lets the mailbox go on once a statement is on the disk that covers
+    /// all that it knows of, with its root if it has one.
     fn mail_is_stated(&mut self) -> Result<(), CoreError> {
-        let root = self.mail.root();
-        let said = self.node.last_statement().map(|s| s.mail);
-        if root.is_some() && root == said {
-            self.mail.root_is_stated()?;
+        if !self.mail.is_unstated() {
+            return Ok(());
+        }
+        let Some((s, at)) = self.node.last_statement().zip(self.mail_at.as_ref()) else {
+            return Ok(());
+        };
+        let graph = self.node.store().membership().graph();
+        let covered = graph.closure_of_ids(s.heads_of(&self.node.store().community()));
+        let covers = |h: &EntryId| graph.idx(h).is_some_and(|n| covered.contains(n));
+        if at.iter().all(covers) && self.mail.root().is_none_or(|r| r == s.mail) {
+            self.mail.is_stated()?;
             self.node.state_mail(None);
         }
         Ok(())

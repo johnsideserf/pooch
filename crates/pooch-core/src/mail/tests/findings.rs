@@ -27,11 +27,11 @@ pub(super) fn who(d: PublicKey) -> Who {
     }
 }
 
-fn some_people(all: &[PublicKey]) -> BTreeMap<PublicKey, IdentityId> {
+pub(super) fn some_people(all: &[PublicKey]) -> BTreeMap<PublicKey, IdentityId> {
     all.iter().map(|d| (*d, whose(*d))).collect()
 }
 
-fn were(d: &mut Desk, heads: &[EntryId], before: &[PublicKey], now: &[PublicKey]) {
+pub(super) fn were(d: &mut Desk, heads: &[EntryId], before: &[PublicKey], now: &[PublicKey]) {
     let people = People {
         now: some_people(now),
         before: Some(some_people(before)),
@@ -195,6 +195,9 @@ fn what_is_never_confirmed_holds_up_nothing() {
     for n in 0..40 {
         d.handle(who(CARL), drop_for(BOB, n, SIZES[0])).unwrap();
     }
+    // It has confirmed something: it isn't still catching up.
+    let ids = vec![Hash([1; 32])];
+    d.handle(who(BOB), MailMsg::Got { ids }).unwrap();
     let mut came = BTreeMap::new();
     for _ in 0..5000 {
         d.tick(1).unwrap();
@@ -702,6 +705,7 @@ fn all_mailboxes_together_have_a_limit_and_one_person_cant_reach_it() {
     d.limits = MailLimits {
         all_slots: 40,
         each_of_all: 4,
+        drawn: false,
         ..MailLimits::default()
     };
     for n in 0..60 {

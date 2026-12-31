@@ -697,8 +697,8 @@ impl Shelf {
     /// was put out since the last time. Then what waits, here and in memory
     /// (`copies`), is put into a tree. Returns the ways of the copies.
     ///
-    /// If the last root isn't stated yet, what came since has to wait for
-    /// the next tree: one statement can only carry one.
+    /// One statement can only carry one root. Nothing new is here if the last
+    /// one isn't stated yet: until then nothing is taken (`desk.rs`).
     pub(crate) fn now_at(
         &mut self,
         heads: &[EntryId],
@@ -752,16 +752,19 @@ impl Shelf {
         all.copied().collect()
     }
 
-    /// Wipes the mailbox of `to`. Returns how many it won't get, those it
-    /// wasn't told about yet included.
-    pub(crate) fn close(&mut self, to: &PublicKey) -> Result<u64, CoreError> {
+    /// How many `to` won't get if its mailbox is closed, those it wasn't
+    /// told about yet included.
+    pub(crate) fn count(&self, to: &PublicKey) -> u64 {
+        self.waits(to).count() as u64 + self.missed(to).map_or(0, |m| m.1)
+    }
+
+    /// Wipes the mailbox of `to`.
+    pub(crate) fn close(&mut self, to: &PublicKey) -> Result<(), CoreError> {
         let all: Vec<EnvelopeId> = self.waits(to).copied().collect();
-        let count = all.len() as u64 + self.missed(to).map_or(0, |m| m.1);
         for id in all {
             self.remove(to, &id);
         }
-        self.set_missed(to, Hash::ZERO, 0)?;
-        Ok(count)
+        self.set_missed(to, Hash::ZERO, 0)
     }
 
     /// The date by the clock, when a day may have passed.
