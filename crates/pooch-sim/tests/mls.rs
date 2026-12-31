@@ -15,7 +15,8 @@ use pooch_log::EntryStatus;
 use pooch_sim::{SeedGuard, Sim, SimBuilder, SimError, seeds};
 use pooch_transport_mem::{Faults, SimRng};
 use pooch_wire::body::{
-    AgentCap, AgentCaps, Ban, Body, ChannelCreate, ChannelScope, Message, MlsCommit, MlsOrder, Role,
+    AgentCap, AgentCaps, Ban, Blob, Body, ChannelCreate, ChannelScope, KeyBlob, Message, MlsCommit,
+    MlsOrder, Role,
 };
 use pooch_wire::{EntryId, LogId, SignedEntry};
 
@@ -984,6 +985,8 @@ fn a_commit_by_somebody_who_never_counted_still_stands() {
     let seqs = pooch_group::roster::sequencers(view, &view.state());
     let all = server.key_entries().iter().map(|e| e.id()).collect();
     let (one, other) = (KeyLog::read(server), KeyLog::read_for(server, &seqs, &all));
+    assert!(!server.status(&hers).unwrap().is_accepted());
+    assert!(one.commits.contains_key(&hers), "it is ordered");
     for slot in one.slots.keys().chain(other.slots.keys()) {
         assert_eq!(one.ranked(slot, &seqs), other.ranked(slot, &seqs));
     }
@@ -1012,7 +1015,17 @@ fn a_commit_by_somebody_who_never_counted_still_stands_without_a_server() {
     while open_epoch(&sim, "eve").is_none() {
         sim.step();
     }
-    let body = sim.rogue_commit("eve", g, &[], None).unwrap();
+    // Hers comes in a piece of its own, as a large one does.
+    let Ok(Body::MlsCommit(made)) = sim.rogue_commit("eve", g, &[], None) else {
+        unreachable!()
+    };
+    let Blob::Inline(data) = made.commit.clone() else {
+        unreachable!()
+    };
+    let piece = KeyBlob { data };
+    let commit = Blob::Parts(vec![piece.address()]);
+    sim.key_entry("eve", &Body::KeyBlob(piece)).unwrap();
+    let body = Body::MlsCommit(MlsCommit { commit, ..made });
     let hers = sim.key_entry("eve", &body).unwrap();
     sim.run(60);
     let chain = |sim: &Sim, who: &str| sim.engine(who).unwrap().chain(g);

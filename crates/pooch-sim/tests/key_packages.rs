@@ -11,7 +11,7 @@ use pooch_log::CommunityStore;
 use pooch_sim::{Author, Sim, SimBuilder, SimError};
 use pooch_wire::body::{
     Blob, Body, ChannelCreate, ChannelSet, DeviceChange, KeyBlob, KeyPackageBody, Message,
-    MlsCommit, Role,
+    MlsCommit, MlsOrder, Role,
 };
 use pooch_wire::codec::Dec;
 use pooch_wire::{EntryId, Kind, LogId, SignedEntry};
@@ -450,6 +450,15 @@ fn entries_by_a_device_that_never_counted_cost_nothing() {
     while !sim.store("server").unwrap().contains(&last) {
         sim.step();
         assert!(sim.now() < start + 150, "too late for the removal");
+    }
+    // An order by somebody whose orders don't count changes nothing.
+    for e in small.iter().filter(|e| e.entry().kind == Kind::MLS_COMMIT) {
+        let order = Body::MlsOrder(MlsOrder {
+            group: c,
+            epoch: 0,
+            commit: e.id(),
+        });
+        sim.key_entry("bob", &order).unwrap();
     }
     let device = sim.author("tablet").unwrap().key().public();
     let alice = sim.author_mut("alice").unwrap();
