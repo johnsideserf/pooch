@@ -38,10 +38,12 @@
 //! ranks keep honest work apart: two admins who ban the same two people in
 //! opposite order can't harm each other's entries, so neither waits.
 //!
-//! **Declared void.** What the owner lists in a `void` counts for nothing
-//! and attacks nothing, like an entry that its author didn't sign. That is
+//! **Void from the start.** An entry that wasn't signed by a device of its
+//! author, and what the owner lists in a `void`, counts for nothing. That is
 //! settled before all of the above, from the bodies, the graph and the
-//! identity chains (protocol-outline §5.4, rule 9).
+//! identity chains, and everything else is judged as if these had never been
+//! written: they attack nothing, nobody waits for them, and so they are no
+//! part of any knot (protocol-outline §5.4, rules 9 and 10).
 //!
 //! This module says who attacks whom; [`crate::engine`] goes from there to
 //! a verdict for each entry.
@@ -273,8 +275,9 @@ impl Resolution {
         engine::run(input, self, &new);
     }
 
-    /// Past-only checks (steps 3 and 4). Asked once everything that it goes
-    /// by ([`Resolution::waits_for_past`]) is labelled.
+    /// Past-only checks (step 4). Asked once everything that it goes by
+    /// ([`Resolution::waits_for_past`]) is labelled, and not about what is
+    /// void from the start.
     pub(crate) fn check(
         &self,
         input: &Input<'_>,
@@ -284,9 +287,6 @@ impl Resolution {
         let Some(body) = input.body(node) else {
             return Err(Reason::BadBody);
         };
-        if let Some(e) = &self.conflicts.void[node] {
-            return Err(e.clone());
-        }
         let signed = &input.entries[node];
         let past = input.graph.past(node);
         let state = Seen {
@@ -719,10 +719,11 @@ impl Conflicts {
         self.all.insert(n);
         self.max_rank.push(rank);
         self.may_put_out.push(puts_out);
-        // What is void can't attack anything, so nothing waits for it
-        // either. Otherwise anybody could tie valid entries into a cycle
-        // with one that isn't even signed by its author, and take them
-        // down with it: an old device after a recovery, too.
+        // What is void from the start can't attack anything, and nothing
+        // waits for it either (it has its label before the engine starts).
+        // Otherwise anybody could tie valid entries into a cycle with one
+        // that isn't even signed by its author, and take them down with it:
+        // an old device after a recovery, too.
         if let Some(body) = body.filter(|_| void.is_none()) {
             if let Body::RoleSet(b) = body
                 && rank >= Role::Admin
@@ -756,6 +757,12 @@ impl Conflicts {
         self.void.push(None);
         self.max_rank.push(Role::Member);
         self.may_put_out.push(None);
+    }
+
+    /// Why the entry at `n` is void whatever its author may do: that is
+    /// settled before anybody's permission is looked at.
+    pub(crate) fn void_from_the_start(&self, n: usize) -> Option<&Reason> {
+        self.void[n].as_ref()
     }
 
     /// Whether the entry at `n`, the last one, can attack another one here.

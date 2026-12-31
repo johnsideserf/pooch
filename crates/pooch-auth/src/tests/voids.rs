@@ -326,6 +326,102 @@ fn a_void_ban_ties_no_knot() {
     }
 }
 
+/// Two halves work apart. Here Bob makes Alice a moderator, she bans Tom,
+/// who is one too, and the owner lifts that ban. There Kim makes Tom an
+/// admin, and he bans Bob. Each of them was right by what they knew.
+struct Halves {
+    log: Log,
+    owner: Who,
+    alice: Who,
+    bob: Who,
+    tom: Who,
+    /// Bob's demotion of Alice, her ban of Tom, and the owner's word on it.
+    here: [EntryId; 3],
+    /// Kim's promotion of Tom, and his ban of Bob.
+    there: [EntryId; 2],
+}
+
+/// Alice signs her ban with a second device, `key(11)`.
+fn two_halves() -> Halves {
+    let (mut log, owner, alice, bob, tom, head) = community();
+    let kim = log.identity(40, &[head]);
+    let on = log.add(&owner, &kim, &[kim.id]);
+    let on = log.role(&owner, &kim, Role::Admin, &[on]);
+    let on = log.role(&owner, &tom, Role::Mod, &[on]);
+    let phone = Who {
+        key: key(11),
+        id: alice.id,
+    };
+    let device = phone.key.public();
+    let start = log.write(&alice, Body::DeviceAdd(DeviceChange { device }), &[on]);
+    let down = log.role(&bob, &alice, Role::Mod, &[start]);
+    let ban = log.ban(&phone, &tom, &[down]);
+    let lifted = log.unban(&owner, &tom, &[ban]);
+    let up = log.role(&kim, &tom, Role::Admin, &[start]);
+    let theirs = log.ban(&tom, &bob, &[up]);
+    Halves {
+        log,
+        owner,
+        alice,
+        bob,
+        tom,
+        here: [down, ban, lifted],
+        there: [up, theirs],
+    }
+}
+
+/// What came of it if Alice's ban had never been written.
+fn as_without_the_ban(h: &Halves) {
+    let view = h.log.view();
+    let [down, _, lifted] = h.here;
+    for e in h.there {
+        assert_eq!(view.verdict(&e), Some(Verdict::Valid));
+    }
+    assert_eq!(
+        invalid(view.verdict(&down)),
+        Reason::ConcurrentRemoval(h.there[1])
+    );
+    assert_eq!(invalid(view.verdict(&lifted)), Reason::NotBanned);
+    assert_eq!(role_in(&h.log, &h.tom), Some(Role::Admin));
+    assert_eq!(role_in(&h.log, &h.alice), Some(Role::Admin));
+    assert!(view.state().is_banned(&h.bob.id));
+}
+
+/// All five wait for each other in a ring, and only through Alice's ban.
+/// Once that is void, nothing is left of the ring, and Kim's and Tom's work
+/// counts.
+#[test]
+fn a_void_ban_is_no_link_in_a_knot() {
+    let mut h = two_halves();
+    let view = h.log.view();
+    for e in &h.log.entries[h.log.entries.len() - 5..] {
+        assert!(view.counted_when_signed(e), "the door takes them");
+    }
+    let [_, ban, lifted] = h.here;
+    let void = h.log.void(&h.owner, &[ban], &[lifted, h.there[1]]);
+    let view = h.log.view();
+    assert_eq!(invalid(view.verdict(&ban)), Reason::DeclaredVoid(void));
+    as_without_the_ban(&h);
+}
+
+/// The same without a `void`: the ban was signed with a device that Alice
+/// had removed, as if from before.
+#[test]
+fn a_void_by_its_device_is_no_link_in_a_knot() {
+    let mut h = two_halves();
+    let [down, ban, _] = h.here;
+    let body = Body::DeviceRemove(DeviceChange {
+        device: key(11).public(),
+    });
+    h.log.write(&h.alice, body, &[down]);
+    let view = h.log.view();
+    assert_eq!(
+        invalid(view.verdict(&ban)),
+        Reason::DeviceRevokedConcurrently
+    );
+    as_without_the_ban(&h);
+}
+
 /// A void about the owner, or that names an entry which never counted, does
 /// nothing and harms nothing.
 #[test]

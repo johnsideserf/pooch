@@ -2,6 +2,12 @@
 //! cost was brought down: for every entry, all that came before it was looked
 //! at again. Slow, and kept as it was: every answer that counts must stay
 //! what it was then ([`super::same`]).
+//!
+//! **One rule is another one since:** what is void from the start (because
+//! of its device, or because the owner said so) isn't there for anybody else
+//! (protocol-outline §5.4, rule 10). Before, others waited for it, so it
+//! could still tie them into a knot. Here such entries are taken out before
+//! the old rules are asked, which are the same word for word.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
@@ -78,14 +84,16 @@ pub(crate) struct Before {
     parsed: Vec<Parsed>,
     labels: Labelling<Facts, Reason>,
     owner: EntryId,
-    declared: HashMap<usize, Reason>,
+    void: HashMap<usize, Reason>,
 }
 
-/// What the owner declared void, and which voids don't count. That came
-/// after 51ee012. It is worked out here as the rule is written down
-/// (protocol-outline §5.4), one after the other, whatever it costs.
-fn declared(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
-    let (g, mut out) = (input.graph, HashMap::new());
+/// What is void before anybody asks who may do what: whatever wasn't signed
+/// by a device of its author, what the owner declared void, and the voids
+/// that don't count. It is worked out here as the rule is written down
+/// (protocol-outline §5.4, rules 9 and 10), one after the other, whatever it
+/// costs.
+fn void_from_the_start(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
+    let g = input.graph;
     let body = |n: usize| match &input.parsed[n] {
         Parsed::Checked(b) => Some(b.as_ref()),
         _ => None,
@@ -103,7 +111,7 @@ fn declared(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
             continue;
         }
         if input.entries[n].author_identity() != input.owner {
-            out.insert(n, Reason::InsufficientRank);
+            void[n] = Some(Reason::InsufficientRank);
             continue;
         }
         let fits = |id: &&EntryId| {
@@ -115,7 +123,7 @@ fn declared(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
             })
         };
         if let Some(bad) = b.entries.iter().find(|id| !fits(id)) {
-            out.insert(n, Reason::NotVoidable(*bad));
+            void[n] = Some(Reason::NotVoidable(*bad));
             continue;
         }
         for i in b.entries.iter().filter_map(|id| g.idx(id)) {
@@ -127,11 +135,11 @@ fn declared(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
     for (n, by) in listed {
         if void[n].is_none() && at_most(input, &void).1[n].is_some() {
             let first = by.into_iter().min().expect("one at least");
-            out.insert(n, Reason::DeclaredVoid(first));
-            void[n] = out.get(&n).cloned();
+            void[n] = Some(Reason::DeclaredVoid(first));
         }
     }
-    out
+    let all = void.into_iter().enumerate();
+    all.filter_map(|(n, why)| Some((n, why?))).collect()
 }
 
 fn parse(e: &SignedEntry) -> Parsed {
@@ -170,9 +178,16 @@ impl Before {
             parsed,
             labels: nothing,
             owner: entries[0].id(),
-            declared: HashMap::new(),
+            void: HashMap::new(),
         };
-        out.declared = declared(&out.input(entries));
+        out.void = void_from_the_start(&out.input(entries));
+        // "Everything else is judged as if they had never been written." So
+        // the rules, which are the old ones, don't get to see them: only an
+        // entry of an unknown kind stands there, that says what came before
+        // what.
+        for n in out.void.keys() {
+            out.parsed[*n] = Parsed::Unknown;
+        }
         let input = out.input(entries);
         out.labels = run(&out.graph, &Policy::new(&input));
         out
@@ -186,11 +201,13 @@ impl Before {
             parsed: &self.parsed,
             identities: &self.identities,
             owner: self.owner,
-            declared: &self.declared,
         }
     }
 
     pub fn verdict_at(&self, n: usize) -> Verdict {
+        if let Some(why) = self.void.get(&n) {
+            return Verdict::Invalid(why.clone());
+        }
         match &self.parsed[n] {
             Parsed::Unknown => Verdict::Ignored,
             Parsed::Genesis | Parsed::Identity => match self.identities.label(n) {

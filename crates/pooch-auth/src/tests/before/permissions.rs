@@ -397,8 +397,6 @@ pub(crate) struct ResolverInput<'a> {
     pub parsed: &'a [Parsed],
     pub identities: &'a Identities,
     pub owner: IdentityId,
-    /// What a `void` says about entries. (Came later.)
-    pub declared: &'a HashMap<usize, Reason>,
 }
 
 pub(crate) struct Policy<'a> {
@@ -473,9 +471,6 @@ impl<'a> Policy<'a> {
         for (n, p) in input.parsed.iter().enumerate() {
             if matches!(p, Parsed::Checked(_)) {
                 void[n] = check_device(input, n).err();
-                if void[n].is_none() {
-                    void[n] = input.declared.get(&n).cloned();
-                }
             }
         }
         let (max_rank, may_put_out) = at_most(input, &void);
