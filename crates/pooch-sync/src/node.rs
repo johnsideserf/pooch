@@ -229,10 +229,11 @@ pub const PERSON_BURST: u64 = 2 * DEVICE_BURST;
 /// Ticks (20 minutes) until a device gets one point back; a person gets one
 /// in half that time, 144 a day. Honest people change a few things a day.
 pub const POINT_EVERY: u64 = 24_000;
-/// How often one person can recover at once, or replace their code, whatever
-/// else has been used up: a thief who has a stolen device sign all it may
-/// mustn't hold up the recovery that puts it out. Nobody but whoever has the
-/// person's code can use these up. Each recovery names a new code, so
+/// How often one person who was let in can recover at once, or replace their
+/// code, whatever else has been used up: a thief who has a stolen device
+/// sign all it may mustn't hold up the recovery that puts it out. Nobody but
+/// whoever has the person's code can use these up. Each recovery names a new
+/// code, so
 /// without a limit one person could go on for ever. Beyond these they cost
 /// the person's points like everything else.
 pub const RECOVERIES: u64 = 10;
@@ -2164,11 +2165,18 @@ impl SyncNode {
     /// The person pays only if the key is one that can speak for them now.
     /// A server that is getting its history back takes others too, and
     /// anybody can sign those with somebody else's name on them.
+    ///
+    /// Nor does somebody have that share whom nobody ever let in: anybody
+    /// can make up people with codes, at one point each. Unless it is
+    /// handed over and not synced: then this server has seen that it is the
+    /// person with the code, and that they are in or have an invite. So a
+    /// restored server that doesn't know yet who was let in takes it too.
     fn pays_for_recovery(&self, e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
         let f = e.entry();
         let mut payers = self.payers(e, by);
         let view = self.store.membership();
-        if view.recovery_key_open(&f.author, &f.device) == Some(true) {
+        let real = || by.is_none() || view.was_let_in(&f.author);
+        if view.recovery_key_open(&f.author, &f.device) == Some(true) && real() {
             let own = Payer::Codes(f.author);
             if self.used(LogClass::Membership, &own) <= (RECOVERIES - 1) * RECOVERY_EVERY {
                 return BTreeSet::from([own]);

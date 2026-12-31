@@ -582,6 +582,10 @@ struct Codes {
     /// What let them in, or what somebody with the device signed last.
     last: Hash,
     used: u64,
+    /// Their first code.
+    first: SigningKey,
+    /// Their first entry, if no server has it yet.
+    genesis: Option<SignedEntry>,
 }
 
 impl Codes {
@@ -592,14 +596,45 @@ impl Codes {
             device,
             last: on.store().heads(&b.genesis.id())[0],
             used: 0,
+            first: SigningKey::from_seed([150; 32]), // as `Bringer::member` has it
+            genesis: None,
         }
     }
 
-    fn key(n: u64) -> SigningKey {
-        if n == 0 {
-            return SigningKey::from_seed([150; 32]); // from `Bringer::member`
+    /// Number `n` of those whom nobody let in.
+    fn made_up(b: &mut Bringer, on: &SyncNode, n: u64) -> Codes {
+        let of = |what: u8| {
+            let mut seed = [what; 32];
+            seed[..8].copy_from_slice(&n.to_le_bytes());
+            SigningKey::from_seed(seed)
+        };
+        let (device, first) = (of(80), of(81));
+        let recovery = first.public();
+        let body = Body::IdentityGenesis(IdentityGenesis::Person { recovery });
+        let mut e = b.sign(on, b.genesis.id(), &body).entry().clone();
+        e.author = Hash::ZERO;
+        let e = e.sign(&device);
+        Codes {
+            who: e.id(),
+            device,
+            last: e.id(),
+            used: 0,
+            first,
+            genesis: Some(e),
         }
-        let mut seed = [77; 32];
+    }
+
+    /// The code that is good now.
+    fn code(&self) -> SigningKey {
+        match self.used {
+            0 => self.first.duplicate(),
+            n => self.next(n),
+        }
+    }
+
+    /// The code after `n` recoveries. (No two people have the same.)
+    fn next(&self, n: u64) -> SigningKey {
+        let mut seed = self.who.0;
         seed[..8].copy_from_slice(&n.to_le_bytes());
         SigningKey::from_seed(seed)
     }
@@ -608,7 +643,7 @@ impl Codes {
     fn signed_by(&self, on: &SyncNode, code: &SigningKey) -> SignedEntry {
         let c = on.store().community();
         let body = Body::IdentityRecover(IdentityRecover {
-            next: Codes::key(self.used + 1).public(),
+            next: self.next(self.used + 1).public(),
             devices: Some(vec![self.device.public()]),
         });
         Entry {
@@ -625,7 +660,7 @@ impl Codes {
     }
 
     fn recover(&mut self, on: &mut SyncNode) -> Result<(), LocalError> {
-        let e = self.signed_by(on, &Codes::key(self.used));
+        let e = self.signed_by(on, &self.code());
         on.take_in(e.bytes())?;
         self.used += 1;
         Ok(())
@@ -633,12 +668,17 @@ impl Codes {
 
     /// Whoever has the device writes names until the server takes no more.
     fn use_up(&mut self, b: &mut Bringer, on: &mut SyncNode) {
+        self.use_up_with(b, on, |n| {
+            let name = format!("n{n}");
+            Body::ProfileSet(ProfileSet { name, avatar: None })
+        });
+    }
+
+    fn use_up_with(&mut self, b: &mut Bringer, on: &mut SyncNode, body: impl Fn(u64) -> Body) {
         let owner = std::mem::replace(&mut b.key, self.device.duplicate());
         let was = std::mem::replace(&mut b.who, self.who);
         for n in 0.. {
-            let name = format!("n{n}");
-            let body = Body::ProfileSet(ProfileSet { name, avatar: None });
-            let mut e = b.sign(on, b.genesis.id(), &body).entry().clone();
+            let mut e = b.sign(on, b.genesis.id(), &body(n)).entry().clone();
             // (As if from before any recovery.)
             e.parents = vec![self.last];
             let e = e.sign(&b.key);
@@ -708,9 +748,130 @@ fn a_recovery_comes_in_whoever_brings_it() {
     them.use_up(&mut b, &mut on);
     let mut line = Line::new(&mut on, 50, them.who, &them.device, 1);
     let c = b.genesis.id();
-    let e = them.signed_by(&on, &Codes::key(0));
+    let e = them.signed_by(&on, &them.code());
     line.hand(&mut on, c, std::slice::from_ref(&e));
     assert!(on.store().contains(&e.id()));
+}
+
+/// Anybody can make up people, each with a code, and each costs one point. If
+/// those had recoveries for free too, a point would buy ten at once and ten
+/// more every day. So whoever brings them pays, as for anything else.
+#[test]
+fn made_up_people_have_no_recoveries_for_free() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, GIVEN_BACK);
+    let (key, who) = b.member(&mut on, 50);
+    let c = b.genesis.id();
+    let mut line = Line::new(&mut on, 50, who, &key, 0);
+    let mut taken = 0;
+    for n in 0..100 {
+        let mut made_up = Codes::made_up(&mut b, &on, n);
+        let genesis = made_up.genesis.take().unwrap();
+        let mut all = vec![genesis];
+        line.hand(&mut on, c, &all);
+        for _ in 0..pooch_sync::RECOVERIES {
+            let e = made_up.signed_by(&on, &made_up.code());
+            made_up.used += 1;
+            line.hand(&mut on, c, std::slice::from_ref(&e));
+            all.push(e);
+        }
+        taken += all.iter().filter(|e| on.store().contains(&e.id())).count() as u64;
+    }
+    // (One device is good for half of what a person may add.)
+    let most = pooch_sync::DEVICE_BURST;
+    assert!((most..=most + 1).contains(&taken), "{taken}, not {most}");
+}
+
+/// Whoever was let in and is out now has theirs all the same: they were
+/// honest, and are to get rid of a thief before they come back.
+#[test]
+fn somebody_who_was_banned_still_has_recoveries() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, GIVEN_BACK);
+    let mut them = Codes::new(&mut b, &mut on);
+    them.use_up(&mut b, &mut on);
+    let ban = Body::Ban(body::Ban {
+        target: them.who,
+        reason: None,
+    });
+    let ban = b.sign(&on, b.genesis.id(), &ban);
+    on.take_in(ban.bytes()).unwrap();
+    for _ in 0..pooch_sync::RECOVERIES {
+        them.recover(&mut on).unwrap();
+    }
+}
+
+/// An admin let them in and was banned as if from before that, so today
+/// nobody ever let them in. They are no less real.
+#[test]
+fn nor_does_a_ban_of_who_let_them_in_take_them_away() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, GIVEN_BACK);
+    let c = b.genesis.id();
+    let (admin, admin_id) = b.member(&mut on, 51);
+    let up = Body::RoleSet(body::RoleSet {
+        target: admin_id,
+        role: body::Role::Admin,
+    });
+    let up = b.sign(&on, c, &up);
+    on.take_in(up.bytes()).unwrap();
+    let owner = std::mem::replace(&mut b.key, admin);
+    b.who = admin_id;
+    let mut them = Codes::new(&mut b, &mut on);
+    (b.key, b.who) = (owner, c);
+    them.use_up(&mut b, &mut on);
+    let ban = Body::Ban(body::Ban {
+        target: admin_id,
+        reason: None,
+    });
+    let mut ban = b.sign(&on, c, &ban).entry().clone();
+    ban.parents = vec![up.id()];
+    on.take_in(ban.sign(&b.key).bytes()).unwrap();
+    assert!(!on.store().membership().ever_added().contains(&them.who));
+    for _ in 0..pooch_sync::RECOVERIES {
+        them.recover(&mut on).unwrap();
+    }
+}
+
+/// A restored server that knows them, but not yet that they were let in. A
+/// thief with their device has used up all that they and it may add, and
+/// others have used up what the server takes of its history. The recovery
+/// still goes in when the person hands it over, before what let them in and
+/// after it, and so does one that somebody else brings as history.
+#[test]
+fn a_restored_server_that_doesnt_know_them_takes_their_recovery() {
+    let mut b = Bringer::new();
+    let c = b.genesis.id();
+    // Their own app hands it over, and what let them in comes later.
+    let mut lost = b.server(true, 0);
+    let mut them = Codes::made_up(&mut b, &lost, 7);
+    let genesis = them.genesis.take().unwrap();
+    lost.take_in(genesis.bytes()).unwrap();
+    them.use_up_with(&mut b, &mut lost, |n| {
+        let mut seed = [79; 32];
+        seed[..8].copy_from_slice(&n.to_le_bytes());
+        let device = SigningKey::from_seed(seed).public();
+        Body::DeviceAdd(body::DeviceChange { device })
+    });
+    them.recover(&mut lost).unwrap();
+    let add = Body::MemberAdd(MemberAdd { identity: them.who });
+    let add = b.sign(&lost, c, &add);
+    lost.take_in(add.bytes()).unwrap();
+    for _ in 0..pooch_sync::RECOVERIES {
+        them.recover(&mut lost).unwrap();
+    }
+
+    // Somebody else brings all of it, in the order in which it happened.
+    let mut whole = b.server(false, 0);
+    let mut them = Codes::new(&mut b, &mut whole);
+    them.recover(&mut whole).unwrap();
+    let mut lost = b.server(true, 0);
+    let owner = b.key.duplicate();
+    let mut line = Line::new(&mut lost, 50, c, &owner, 0);
+    let all = whole.store().membership().entries()[1..].to_vec();
+    assert_eq!(all.len(), 3);
+    line.hand(&mut lost, c, &all);
+    assert!(all.iter().all(|e| lost.store().contains(&e.id())));
 }
 
 /// A server that is getting its history back takes recoveries that it can't

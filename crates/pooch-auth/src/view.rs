@@ -889,6 +889,15 @@ impl MembershipView {
             .filter(|owner| !state.is_member(owner))
     }
 
+    /// Whether somebody's `member_add` for `identity` is here, or it is the
+    /// owner. Also one that counts for nothing today, because whoever
+    /// signed it was banned as if from before: a server took it as right.
+    pub fn was_let_in(&self, identity: &IdentityId) -> bool {
+        let lets_in = |b: &Body| matches!(b, Body::MemberAdd(b) if b.identity == *identity);
+        *identity == self.owner()
+            || (0..self.graph.len()).any(|n| self.checked_body(n).is_some_and(lets_in))
+    }
+
     /// Everyone an effective `member_add` ever let in, whatever became of
     /// them since (spike 10).
     pub fn ever_added(&self) -> BTreeSet<IdentityId> {
