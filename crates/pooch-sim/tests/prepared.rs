@@ -1,0 +1,588 @@
+//! An app goes back past a slot for which it had a Commit prepared, and then
+//! comes back to it. openmls can apply a device's own Commit only with the
+//! state it was prepared with, so that has to be there still: nobody else
+//! can let the app in again.
+//!
+//! The server is out of reach here while the owner and Bob, an admin, each
+//! ban somebody. Bob's Commits reach the server first (from somebody else),
+//! so they count in the end. But Bob hears of the owner's before he hears
+//! that, and the owner's order counts for more than his own.
+
+#![allow(clippy::unwrap_used)]
+
+use pooch_group::chain::KeyLog;
+use pooch_group::{Config, Engine, FORK_WINDOW_MS, GroupKind, Records};
+use pooch_sim::{Sim, SimBuilder, SimError, T0};
+use pooch_wire::EntryId;
+use pooch_wire::body::Role;
+use pooch_wire::codec::Dec;
+
+const ALL: [&str; 5] = ["server", "owner", "alice", "bob", "carl"];
+
+fn settle(sim: &mut Sim) {
+    sim.run_until_quiet(4000).unwrap();
+    sim.check_converged().unwrap();
+    sim.check_groups().unwrap();
+}
+
+fn general(sim: &Sim) -> GroupKind {
+    GroupKind::Channel(sim.channel("general").unwrap())
+}
+
+fn chain(sim: &Sim, who: &str) -> Vec<EntryId> {
+    sim.engine(who).unwrap().chain(general(sim))
+}
+
+fn post(sim: &mut Sim, who: &str, text: &str) {
+    match sim.post(who, "general", text) {
+        Ok(_) | Err(SimError::Queued(_)) => {}
+        Err(e) => panic!("{who}: {e}"),
+    }
+}
+
+/// Gives `to` all that `from` has of the membership log and the key log.
+fn hand_over(sim: &mut Sim, from: &str, to: &str) {
+    let keys = sim.store(from).unwrap().key_log();
+    for log in [sim.community(), keys] {
+        for e in sim.log_entries(from, &log).unwrap() {
+            let _ = sim.inject(to, &e);
+        }
+    }
+}
+
+/// The last Commit that `who` proposed for the general channel's slot after
+/// `prev`.
+fn proposed(sim: &Sim, who: &str, prev: EntryId) -> Option<EntryId> {
+    let log = KeyLog::read(sim.store(who).unwrap());
+    let me = sim.identity(who).unwrap();
+    let mut mine = log.commits.values();
+    mine.find(|c| c.author == me && c.prev == Some(prev))
+        .map(|c| c.id)
+}
+
+/// Each of `texts` is there exactly once for each of `who`.
+fn read_once(sim: &Sim, who: &[&str], texts: &[&str]) {
+    let log = sim.channel("general").unwrap();
+    for w in who {
+        let there = sim.texts(w, &log).unwrap();
+        for text in texts {
+            let n = there.iter().filter(|t| t == text).count();
+            assert_eq!(n, 1, "{w}: {text}");
+        }
+    }
+}
+
+/// Bob has made two Commits: `first`, which he follows, and `second`, which
+/// builds on it. Bob has followed the second as well if `applied`;
+/// otherwise he has only proposed it. The server has both, or only the
+/// first without `both`. Bob is about to hear of the owner's.
+struct Before {
+    sim: Sim,
+    first: EntryId,
+    second: EntryId,
+}
+
+fn before(seed: u64, applied: bool) -> Before {
+    before_with(seed, applied, true)
+}
+
+fn before_with(seed: u64, applied: bool, both: bool) -> Before {
+    let mut sim = SimBuilder::new(seed)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .member("carl", Role::Member)
+        .member("dora", Role::Member)
+        .member("eve", Role::Member)
+        .member("fred", Role::Member)
+        .build();
+    settle(&mut sim);
+    sim.partition(&[&["owner"], &["bob", "alice"], &["server", "carl"]])
+        .unwrap();
+    let start = chain(&sim, "bob").len();
+    sim.ban("owner", "dora").unwrap();
+    sim.ban("bob", "eve").unwrap();
+    while chain(&sim, "bob").len() == start || chain(&sim, "owner").len() == start {
+        sim.step();
+    }
+    let first = *chain(&sim, "bob").last().unwrap();
+    if !both {
+        hand_over(&mut sim, "bob", "server");
+    }
+    post(&mut sim, "bob", "bob, on his own");
+    post(&mut sim, "alice", "alice, with bob");
+    sim.run(5);
+    sim.ban("bob", "fred").unwrap();
+    while proposed(&sim, "bob", first).is_none() {
+        sim.step();
+    }
+    let second = proposed(&sim, "bob", first).unwrap();
+    if applied {
+        while !chain(&sim, "bob").contains(&second) {
+            sim.step();
+        }
+    }
+    assert_eq!(chain(&sim, "bob").contains(&second), applied);
+    sim.partition(&[&["owner"], &["bob"], &["server", "carl"], &["alice"]])
+        .unwrap();
+    if both {
+        hand_over(&mut sim, "bob", "server");
+    }
+    Before { sim, first, second }
+}
+
+/// Bob hears of the owner's Commit and goes over to it.
+fn go_back(b: &mut Before) {
+    let owners = *chain(&b.sim, "owner").last().unwrap();
+    hand_over(&mut b.sim, "owner", "bob");
+    b.sim.step();
+    let bobs = chain(&b.sim, "bob");
+    assert!(bobs.contains(&owners) && !bobs.contains(&b.first));
+}
+
+/// Then the server's order comes, everybody is on Bob's two Commits, and
+/// they go on together.
+fn all_come_back(b: &mut Before) {
+    b.sim.heal();
+    settle(&mut b.sim);
+    for who in ALL {
+        let c = chain(&b.sim, who);
+        assert!(c.contains(&b.first) && c.contains(&b.second), "{who}");
+    }
+    let texts = ALL.map(|who| format!("{who} is here"));
+    for (who, text) in ALL.iter().zip(&texts) {
+        post(&mut b.sim, who, text);
+    }
+    settle(&mut b.sim);
+    read_once(&b.sim, &ALL, &texts.each_ref().map(String::as_str));
+}
+
+const BEFORE: [&str; 2] = ["bob, on his own", "alice, with bob"];
+
+#[test]
+fn an_own_commit_that_wins_after_all_is_followed() {
+    for (seed, applied) in [(9300, false), (9301, true)] {
+        let mut b = before(seed, applied);
+        go_back(&mut b);
+        all_come_back(&mut b);
+        read_once(&b.sim, &ALL, &BEFORE);
+    }
+}
+
+/// What is set aside on `e`'s disk: the epochs of the Commits, and all of it.
+fn aside(e: &Engine) -> Vec<(u64, Vec<u8>)> {
+    let records = e.records();
+    let mut there = Vec::new();
+    for (k, v) in records.iter().filter(|(k, _)| k.starts_with(b"a/")) {
+        let mut d = Dec::new(v);
+        d.array_of(3).unwrap();
+        d.list(|d| {
+            d.array_of(2)?;
+            d.bytes()?;
+            d.bytes().map(drop)
+        })
+        .unwrap();
+        d.u64().unwrap();
+        d.array_of(4).unwrap();
+        assert_eq!(k.len(), 2 + 32 + 32);
+        there.push((d.u64().unwrap(), v.clone()));
+    }
+    there.sort();
+    there
+}
+
+fn bobs_aside(b: &Before) -> Vec<(u64, Vec<u8>)> {
+    aside(b.sim.engine("bob").unwrap())
+}
+
+/// Bob's app is closed and opened again: right after it went back, and once
+/// more when it has come back to its first Commit.
+#[test]
+fn a_restart_in_between_changes_nothing() {
+    for (seed, applied) in [(9302, false), (9303, true)] {
+        let mut b = before(seed, applied);
+        go_back(&mut b);
+        for _ in 0..2 {
+            b.sim.crash("bob", true).unwrap();
+            b.sim.run(5);
+            b.sim.restart("bob").unwrap();
+            b.sim.run(20);
+            assert_eq!(bobs_aside(&b).len(), 1);
+        }
+        b.sim
+            .partition(&[&["server", "bob"], &["owner"], &["alice", "carl"]])
+            .unwrap();
+        while !chain(&b.sim, "bob").contains(&b.first) {
+            b.sim.step();
+        }
+        b.sim.crash("bob", true).unwrap();
+        b.sim.run(5);
+        b.sim.restart("bob").unwrap();
+        all_come_back(&mut b);
+        read_once(&b.sim, &ALL, &BEFORE);
+    }
+}
+
+/// Bob's app, with a disk of its own: a step is saved whole at its end, or
+/// not at all if the app dies before. (That a save writes the changes in one
+/// go is tested in `pooch-core/tests/mls_storage.rs`.)
+struct App {
+    engine: Engine,
+    disk: Records,
+}
+
+impl App {
+    fn start(disk: Records) -> App {
+        let engine = Engine::from_records(&disk, Config::default());
+        let engine = engine.unwrap().unwrap();
+        App { engine, disk }
+    }
+
+    fn step(&mut self, sim: &Sim, saves: bool) {
+        let key = sim.author("bob").unwrap().key();
+        let store = sim.store("bob").unwrap();
+        self.engine.step(store, key, T0 + sim.now() * 1000);
+        if saves {
+            self.disk = self.engine.records();
+        }
+    }
+}
+
+/// The app dies after it went back and before that is saved, or before it
+/// has saved that it came back. Its disk is as it was before the step, and
+/// the step is made again.
+#[test]
+fn a_crash_before_it_is_saved_loses_nothing() {
+    for (seed, applied) in [(9304, false), (9305, true)] {
+        let mut b = before(seed, applied);
+        let g = general(&b.sim);
+        let mut app = App::start(b.sim.engine("bob").unwrap().records());
+        go_back(&mut b);
+        for saves in [false, false, true] {
+            app = App::start(app.disk);
+            assert!(aside(&app.engine).is_empty());
+            app.step(&b.sim, saves);
+            assert!(!app.engine.chain(g).contains(&b.first));
+            assert_eq!(aside(&app.engine).len(), 1);
+        }
+        // The server has ordered both by now.
+        b.sim.run(20);
+        hand_over(&mut b.sim, "server", "bob");
+        for saves in [false, false, true] {
+            app = App::start(app.disk);
+            assert_eq!(aside(&app.engine).len(), 1);
+            app.step(&b.sim, saves);
+            let chain = app.engine.chain(g);
+            assert!(chain.ends_with(&[b.first, b.second]));
+            assert_eq!(app.engine.epoch(g), Some(chain.len() as u64));
+            assert!(aside(&app.engine).is_empty());
+            // (Then the file is written anew, without it.)
+            assert!(app.engine.take_forgot_key());
+        }
+    }
+}
+
+/// The copy from before Bob's second Commit is older than 72 hours when he
+/// goes back: it is kept for another 72 from then on.
+#[test]
+fn however_long_ago_it_was_made() {
+    let mut b = before(9314, true);
+    b.sim.skip_clock(FORK_WINDOW_MS + 60_000);
+    b.sim.run(5);
+    go_back(&mut b);
+    b.sim.skip_clock(FORK_WINDOW_MS / 2);
+    b.sim.run(5);
+    all_come_back(&mut b);
+    read_once(&b.sim, &ALL, &BEFORE);
+}
+
+/// What is set aside is there for 72 hours and then gone. It holds no
+/// private key of a key package.
+#[test]
+fn what_is_set_aside_is_gone_in_time() {
+    let mut b = before(9306, false);
+    go_back(&mut b);
+    let there = bobs_aside(&b);
+    assert_eq!(there.len(), 1);
+    let records = b.sim.engine("bob").unwrap().records();
+    let mut d = Dec::new(&records[&b"p"[..]]);
+    let privates = d
+        .list(|d| {
+            d.array_of(4)?;
+            d.bytes()?;
+            let private = d.bytes()?.to_vec();
+            d.bytes()?;
+            d.u64()?;
+            Ok(private)
+        })
+        .unwrap();
+    assert!(!privates.is_empty());
+    for private in &privates {
+        assert!(has_key(&records[&b"p"[..]], private), "a bad search");
+        assert!(!has_key(&there[0].1, private));
+    }
+    b.sim.skip_clock(FORK_WINDOW_MS - 60_000);
+    b.sim.run(30);
+    assert!(bobs_aside(&b) == there);
+    b.sim.skip_clock(60_000);
+    b.sim.run(1);
+    assert!(bobs_aside(&b).is_empty());
+}
+
+/// Whether `data` has the key `private`, as it is or the way openmls's
+/// values are stored (JSON: a list of numbers).
+fn has_key(data: &[u8], private: &[u8]) -> bool {
+    let list: Vec<String> = private.iter().map(u8::to_string).collect();
+    let list = list.join(",").into_bytes();
+    let has = |x: &[u8]| data.windows(x.len()).any(|w| w == x);
+    has(private) || has(&list)
+}
+
+/// Bob writes on the owner's side as well, before everybody is on his:
+/// all of it is read once, by everybody.
+#[test]
+fn what_is_written_meanwhile_is_read_once() {
+    for (seed, applied) in [(9307, false), (9308, true)] {
+        let mut b = before(seed, applied);
+        if applied {
+            post(&mut b.sim, "bob", "bob, after his second");
+        }
+        b.sim
+            .partition(&[&["owner", "bob"], &["server", "carl"], &["alice"]])
+            .unwrap();
+        go_back(&mut b);
+        for (who, text) in [("bob", "bob, with the owner"), ("owner", "the owner")] {
+            post(&mut b.sim, who, text);
+        }
+        post(&mut b.sim, "alice", "alice, alone");
+        post(&mut b.sim, "carl", "carl, with the server");
+        b.sim.run(60);
+        read_once(
+            &b.sim,
+            &["bob", "owner"],
+            &["bob, with the owner", "the owner"],
+        );
+        all_come_back(&mut b);
+        let mut texts = BEFORE.to_vec();
+        texts.extend([
+            "bob, with the owner",
+            "the owner",
+            "alice, alone",
+            "carl, with the server",
+        ]);
+        if applied {
+            texts.push("bob, after his second");
+        }
+        read_once(&b.sim, &ALL, &texts);
+        // And when the secrets of the side that lost are gone.
+        b.sim.skip_clock(FORK_WINDOW_MS + 60_000);
+        settle(&mut b.sim);
+        read_once(&b.sim, &ALL, &texts);
+    }
+}
+
+/// The server has only the first of Bob's Commits. When his app is back
+/// there, at once or after a while, it doesn't make another for the next
+/// slot: the one that it has published may still be ordered, and it can
+/// hold only one. (After a while it is Bob's turn to order it.)
+#[test]
+fn it_goes_on_with_the_commit_it_had_made() {
+    for (seed, away) in [(9309, 0), (9316, 30)] {
+        let mut b = before_with(seed, false, false);
+        go_back(&mut b);
+        b.sim.run(away);
+        b.sim
+            .partition(&[&["server", "bob"], &["owner"], &["alice", "carl"]])
+            .unwrap();
+        while !chain(&b.sim, "bob").contains(&b.first) {
+            b.sim.step();
+        }
+        b.sim.run(100);
+        all_come_back(&mut b);
+        let log = KeyLog::read(b.sim.store("server").unwrap());
+        let bob = b.sim.identity("bob").unwrap();
+        let his = log.commits.values();
+        let his = his.filter(|c| c.author == bob && c.prev == Some(b.first));
+        assert_eq!(his.count(), 1);
+    }
+}
+
+/// Bob's app has made many Commits when it has to go back. It sets aside
+/// four, those for the earliest slots: it comes past them first.
+#[test]
+fn no_more_than_four_are_set_aside() {
+    let more = ["p0", "p1", "p2", "p3", "p4", "p5"];
+    let mut sim = more
+        .iter()
+        .fold(SimBuilder::new(9310).mls(), |b, p| {
+            b.member(p, Role::Member)
+        })
+        .member("bob", Role::Admin)
+        .build();
+    settle(&mut sim);
+    let start = chain(&sim, "bob").len();
+    sim.partition(&[&["owner"], &["bob"], &["server"]]).unwrap();
+    sim.ban("owner", "p0").unwrap();
+    sim.run(30);
+    for (i, p) in more.iter().enumerate() {
+        sim.ban("bob", p).unwrap();
+        while chain(&sim, "bob").len() == start + i {
+            sim.step();
+        }
+    }
+    let his = chain(&sim, "bob");
+    hand_over(&mut sim, "owner", "bob");
+    sim.step();
+    assert!(!chain(&sim, "bob").contains(&his[start]));
+    let there = aside(sim.engine("bob").unwrap());
+    let epochs: Vec<u64> = there.iter().map(|(e, _)| *e).collect();
+    let first = start as u64 + 1;
+    assert_eq!(epochs, [first, first + 1, first + 2, first + 3]);
+}
+
+/// The owner's app has taken Eve out with a Commit that waits to be ordered,
+/// and `other` has it. Then the app's log is lost, and comes back in parts:
+/// at first without the ban, so that the Commit looks wrong, and without
+/// the Commit. The app gives it up.
+fn given_up(seed: u64, other: &str) -> (Sim, EntryId, EntryId) {
+    let mut sim = SimBuilder::new(seed)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .member("eve", Role::Member)
+        .member("fred", Role::Member)
+        .build();
+    settle(&mut sim);
+    let last = *chain(&sim, "owner").last().unwrap();
+    let old: Vec<_> = {
+        let store = sim.store("owner").unwrap();
+        let logs = [sim.community(), store.key_log()];
+        logs.iter()
+            .flat_map(|log| sim.log_entries("owner", log).unwrap())
+            .collect()
+    };
+    sim.partition(&[&["owner"], &["bob"], &["server", "alice", "eve", "fred"]])
+        .unwrap();
+    sim.ban("owner", "eve").unwrap();
+    while proposed(&sim, "owner", last).is_none() {
+        sim.step();
+    }
+    let owners = proposed(&sim, "owner", last).unwrap();
+    assert!(!chain(&sim, "owner").contains(&owners));
+    hand_over(&mut sim, "owner", other);
+    sim.crash("owner", false).unwrap();
+    sim.restart("owner").unwrap();
+    for e in &old {
+        let _ = sim.inject("owner", e);
+    }
+    sim.run(20);
+    assert_eq!(chain(&sim, "owner").last(), Some(&last));
+    (sim, last, owners)
+}
+
+#[test]
+fn a_commit_given_up_too_early_is_followed_too() {
+    let (mut sim, _, owners) = given_up(9312, "server");
+    sim.heal();
+    settle(&mut sim);
+    assert!(chain(&sim, "server").contains(&owners));
+    post(&mut sim, "owner", "still here");
+    settle(&mut sim);
+    let left = ["server", "owner", "alice", "bob"];
+    read_once(&sim, &left, &["still here"]);
+}
+
+/// When only what is set aside goes, and no other copy with it, the file is
+/// written anew too: otherwise the old value would stay in it.
+#[test]
+fn the_file_is_written_anew_when_it_goes() {
+    let (sim, _, _) = given_up(9315, "server");
+    let saved = sim.saved_engine("owner").unwrap();
+    let mut e = sim.load_engine(&saved).unwrap();
+    let key = sim.author("owner").unwrap().key();
+    let store = sim.store("owner").unwrap();
+    // (It was given up in the last 20 seconds. All else is older.)
+    let now = T0 + sim.now() * 1000 + FORK_WINDOW_MS;
+    e.step(store, key, now - 21_000);
+    e.take_forgot_key();
+    assert_eq!(aside(&e).len(), 1);
+    e.step(store, key, now);
+    assert!(aside(&e).is_empty());
+    assert!(e.take_forgot_key());
+}
+
+/// The owner's app has given up a Commit that Bob has, and makes another for
+/// the same slot meanwhile. Bob's order for the first comes, and then the
+/// server's for the second.
+#[test]
+fn of_two_commits_for_one_slot_either_may_win() {
+    let (mut sim, last, first) = given_up(9313, "bob");
+    assert_eq!(chain(&sim, "bob").last(), Some(&first));
+    sim.ban("owner", "fred").unwrap();
+    while proposed(&sim, "owner", last).is_none() {
+        sim.step();
+    }
+    let second = proposed(&sim, "owner", last).unwrap();
+    assert_ne!(first, second);
+    hand_over(&mut sim, "owner", "server");
+    hand_over(&mut sim, "bob", "owner");
+    sim.step();
+    assert_eq!(chain(&sim, "owner").last(), Some(&first));
+    sim.heal();
+    settle(&mut sim);
+    assert!(chain(&sim, "owner").contains(&second));
+    post(&mut sim, "owner", "still here");
+    settle(&mut sim);
+    let left = ["server", "owner", "alice", "bob"];
+    read_once(&sim, &left, &["still here"]);
+}
+
+/// Dave came in with a Commit of Bob's, and has made one himself since. So
+/// his app has nothing to go back to when the owner's counts for a moment:
+/// it leaves the group, and joins the owner's. Then Bob's wins after all.
+#[test]
+fn somebody_who_has_just_come_in_finds_back_too() {
+    let mut sim = SimBuilder::new(9311)
+        .mls()
+        .member("bob", Role::Admin)
+        .member("dave", Role::Admin)
+        .member("eve", Role::Member)
+        .pending("dave")
+        .build();
+    settle(&mut sim);
+    let start = chain(&sim, "bob").len();
+    let apart: [&[&str]; 3] = [&["owner"], &["bob", "dave"], &["server"]];
+    sim.partition(&apart).unwrap();
+    sim.add_member("owner", "dave").unwrap();
+    sim.set_role("owner", "dave", Role::Admin).unwrap();
+    // (Bob hears of it before the owner's app has made its Commit.)
+    hand_over(&mut sim, "owner", "bob");
+    while chain(&sim, "dave").len() == start {
+        sim.step();
+    }
+    let first = *chain(&sim, "dave").last().unwrap();
+    assert_eq!(
+        proposed(&sim, "bob", chain(&sim, "bob")[start - 1]),
+        Some(first)
+    );
+    sim.crash("bob", true).unwrap();
+    sim.ban("dave", "eve").unwrap();
+    while proposed(&sim, "dave", first).is_none() {
+        sim.step();
+    }
+    let second = proposed(&sim, "dave", first).unwrap();
+    hand_over(&mut sim, "dave", "server");
+    hand_over(&mut sim, "owner", "dave");
+    sim.step();
+    let owners = *chain(&sim, "owner").last().unwrap();
+    assert!(chain(&sim, "dave").contains(&owners));
+    sim.heal();
+    sim.restart("bob").unwrap();
+    settle(&mut sim);
+    let c = chain(&sim, "dave");
+    assert!(c.contains(&first) && c.contains(&second));
+    let all = ["server", "owner", "bob", "dave"];
+    post(&mut sim, "dave", "here again");
+    settle(&mut sim);
+    read_once(&sim, &all, &["here again"]);
+}

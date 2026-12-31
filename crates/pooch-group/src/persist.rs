@@ -15,6 +15,8 @@
 //! g/<group:32>/m            [kind, [applied...], joined_at, pending / null]
 //! g/<group:32>/s/<key>      the group's openmls storage (openmls value)
 //! g/<group:32>/n/<i:u64be>  rollback snapshot: [[[key, value]...], taken_at, pending / null]
+//! a/<group:32><hash:32>     the state for an own Commit that was left or given up (as a
+//!                           snapshot), by the Commit's BLAKE3 hash; for 72 hours
 //! x/<group:32><epoch:u64be><branch:32>   [secret, created_at, orphaned_at / null]
 //! h/<key id:16>             a history (period) key from a grant
 //! i/<entry:32>              a Commit found invalid (empty)
@@ -35,7 +37,7 @@ use openmls::prelude::{GroupId, MlsGroup};
 use pooch_store::KvOp;
 use pooch_wire::body::GroupRef;
 use pooch_wire::codec::{Dec, Enc};
-use pooch_wire::{EntryId, WireError};
+use pooch_wire::{EntryId, Hash, WireError};
 
 use crate::GroupError;
 use crate::engine::{Config, Engine, Local, MyKp, Pending, SecretRec, Snap};
@@ -50,10 +52,12 @@ pub type Records = BTreeMap<Vec<u8>, Vec<u8>>;
 /// What the last save put on disk, so the next one writes only changes.
 #[derive(Debug)]
 pub(crate) struct DiskState {
-    /// The small records (everything but openmls storage and snapshots).
+    /// The small records (everything but openmls storage, snapshots and what
+    /// is set aside).
     small: Records,
     groups: BTreeSet<GroupRef>,
     snaps: BTreeSet<(GroupRef, usize)>,
+    aside: BTreeSet<(GroupRef, Hash)>,
     /// Nothing reliable is on disk: rewrite everything.
     full: bool,
 }
@@ -64,6 +68,7 @@ impl Default for DiskState {
             small: Records::new(),
             groups: BTreeSet::new(),
             snaps: BTreeSet::new(),
+            aside: BTreeSet::new(),
             full: true,
         }
     }
@@ -85,6 +90,13 @@ fn group_key(g: &GroupRef, part: &[u8]) -> Vec<u8> {
 fn snap_key(g: &GroupRef, i: usize) -> Vec<u8> {
     let mut k = group_key(g, b"n/");
     k.extend_from_slice(&(i as u64).to_be_bytes());
+    k
+}
+
+fn aside_key((g, commit): &(GroupRef, Hash)) -> Vec<u8> {
+    let mut k = b"a/".to_vec();
+    k.extend_from_slice(&g.0);
+    k.extend_from_slice(&commit.0);
     k
 }
 
@@ -205,7 +217,8 @@ fn under(records: &Records, prefix: &[u8]) -> StoreMap {
 }
 
 impl Engine {
-    /// The small records: everything but openmls storage and snapshots.
+    /// The small records: everything but openmls storage, snapshots and what
+    /// is set aside.
     fn small_records(&self) -> Records {
         let mut r = Records::new();
         let mut e = Enc::new();
@@ -275,6 +288,9 @@ impl Engine {
                 r.insert(snap_key(g, *i), enc_snap(s));
             }
         }
+        for (k, s) in &self.aside {
+            r.insert(aside_key(k), enc_snap(s));
+        }
         r
     }
 
@@ -291,10 +307,14 @@ impl Engine {
                     s.saved = true;
                 }
             }
+            for s in self.aside.values_mut() {
+                s.saved = true;
+            }
             self.dirty = false;
             self.disk.small = self.small_records();
             self.disk.groups = self.groups.keys().copied().collect();
             self.disk.snaps = self.snap_ids();
+            self.disk.aside = self.aside.keys().copied().collect();
             let mut ops = vec![KvOp::DeletePrefix(Vec::new())];
             ops.extend(self.records().into_iter().map(|(k, v)| KvOp::Put(k, v)));
             return ops;
@@ -326,6 +346,17 @@ impl Engine {
             ops.push(KvOp::Delete(snap_key(g, *i)));
         }
         self.disk.snaps = snaps;
+        for (k, s) in &mut self.aside {
+            if !s.saved {
+                ops.push(KvOp::Put(aside_key(k), enc_snap(s)));
+                s.saved = true;
+            }
+        }
+        let aside: BTreeSet<_> = self.aside.keys().copied().collect();
+        for k in self.disk.aside.difference(&aside) {
+            ops.push(KvOp::Delete(aside_key(k)));
+        }
+        self.disk.aside = aside;
         // The small records (group metadata, history keys, markers) are
         // diffed on every save rather than trusting a dirty flag: they are
         // a few hundred bytes per group, and a missed change would come
@@ -449,6 +480,15 @@ impl Engine {
             );
         }
 
+        for (k, v) in under(records, b"a/") {
+            if k.len() != 2 * 32 {
+                return Err(GroupError::Decode("set-aside key".into()));
+            }
+            let (g, commit) = k.split_at(32);
+            let key = (hash_of(g).map_err(bad)?, hash_of(commit).map_err(bad)?);
+            e.aside.insert(key, dec_snap(&v).map_err(bad)?);
+        }
+
         for (k, v) in records.range(b"x/".to_vec()..) {
             if !k.starts_with(b"x/") {
                 break;
@@ -494,6 +534,7 @@ impl Engine {
             small: e.small_records(),
             groups: e.groups.keys().copied().collect(),
             snaps: e.snap_ids(),
+            aside: e.aside.keys().copied().collect(),
             full: false,
         };
         Ok(Some(e))
