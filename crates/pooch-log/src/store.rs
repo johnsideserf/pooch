@@ -570,6 +570,13 @@ impl CommunityStore {
         }
     }
 
+    /// Whether this build knows the kind of the entry `id`, which an entry
+    /// names as its log. `None` if it isn't here.
+    fn kind_of_log(&self, id: &EntryId) -> Option<bool> {
+        self.location.get(id)?;
+        Some(self.get(id).is_none_or(|e| e.entry().kind.is_known()))
+    }
+
     fn check_content_refs(&self, e: &SignedEntry) -> Result<LogRef, InsertError> {
         let f = e.entry();
         let log = if self.channels.contains(&f.log) {
@@ -579,9 +586,14 @@ impl CommunityStore {
                 thread: f.log,
                 channel: *channel,
             }
-        } else if self.location.contains_key(&f.log) {
-            // Something else, for good: nothing to wait for.
-            return Err(InsertError::NotALog(f.log));
+        } else if let Some(known) = self.kind_of_log(&f.log) {
+            // Something else, for good: nothing to wait for. (Or a later
+            // version's kind of log, which this one can't know.)
+            return Err(if known {
+                InsertError::NotALog(f.log)
+            } else {
+                InsertError::UnknownLog(f.log)
+            });
         } else {
             // The channel_create or thread_open that makes this log.
             return Err(InsertError::MissingDependencies(vec![f.log]));

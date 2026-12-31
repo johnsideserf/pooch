@@ -42,7 +42,7 @@ use pooch_transport_mem::{Faults, MemNetwork, MemTransport, SimRng};
 use pooch_wire::body::{
     AgentCaps, AgentCert, AgentFlag, Ban, Body, ChannelCreate, ChannelMembers, ChannelSet,
     DeviceChange, DmOpen, MemberAdd, MemberRemove, Message as Msg, Role as Rank, RoleSet, Scope,
-    ServerList, Unban,
+    ServerList, Unban, Void,
 };
 use pooch_wire::statement::HeadsStatement;
 use pooch_wire::{CommunityId, EntryId, IdentityId, LogId, SignedEntry};
@@ -550,7 +550,7 @@ impl SimBuilder {
             mls: self.mls,
             group_cfg: pooch_group::Config {
                 delay_ms: self.delay_ms,
-                history: None,
+                ..pooch_group::Config::default()
             },
             history_policy: self.history,
             backups: self
@@ -1374,6 +1374,26 @@ impl Sim {
     pub fn unban(&mut self, actor: &str, target: &str) -> Result<EntryId, SimError> {
         let target = self.identity(target)?;
         self.act(actor, Body::Unban(Unban { target }))
+    }
+
+    /// `actor` declares void every ban, removal and demotion of `target`
+    /// that they know of.
+    pub fn void(&mut self, actor: &str, target: &str) -> Result<EntryId, SimError> {
+        let target = self.identity(target)?;
+        let view = self.store(actor)?.membership();
+        let about = |e: &&SignedEntry| match Body::decode(e.entry().kind, &e.entry().body) {
+            Ok(Body::Ban(b)) => b.target == target,
+            Ok(Body::MemberRemove(b)) => b.target == target,
+            Ok(Body::RoleSet(b)) => b.target == target && b.role < Rank::Admin,
+            _ => false,
+        };
+        let all = view.entries().iter().filter(about);
+        let mut entries: Vec<EntryId> = all.map(SignedEntry::id).collect();
+        entries.sort();
+        if entries.is_empty() {
+            return Err(SimError::NotAllowed);
+        }
+        self.act(actor, Body::Void(Void { entries }))
     }
 
     /// `actor` adds `target` as a member.

@@ -400,6 +400,35 @@ fn one_quarrel(log: &mut Log, owner: &Who, len: usize) {
     }
 }
 
+/// The same, and the owner declares all of it void, a hundred at a time,
+/// over and over.
+fn voids(log: &mut Log, owner: &Who, len: usize) {
+    let start = log.entries.len();
+    one_quarrel(log, owner, len / 2);
+    let bans: Vec<EntryId> = log.entries[start..]
+        .iter()
+        .filter(|e| e.entry().kind == Kind::BAN)
+        .map(|e| e.id())
+        .collect();
+    let all = log.last();
+    let mut on = log.write(owner, name(0), &[all]);
+    // (One can't cite thousands of ends: they are tied together first.)
+    for some in bans.chunks(200) {
+        let mut ends = some.to_vec();
+        ends.push(on);
+        on = log.write(owner, name(0), &ends);
+    }
+    let mut n = 0;
+    while !log.full(len) {
+        let some = bans.iter().cycle().skip(n * 100 % bans.len()).take(100);
+        let mut entries: Vec<EntryId> = some.copied().collect();
+        entries.sort();
+        entries.dedup();
+        on = log.write(owner, Body::Void(Void { entries }), &[on]);
+        n += 1;
+    }
+}
+
 /// Somebody adds a device and removes it, over and over.
 fn devices_in_a_line(log: &mut Log, owner: &Who, len: usize) {
     let who = log.joined(owner, 0);
@@ -527,7 +556,8 @@ fn recoveries(log: &mut Log, owner: &Who, len: usize) {
 
 type Shape = (&'static str, fn(&mut Log, &Who, usize));
 
-const SHAPES: [Shape; 24] = [
+const SHAPES: [Shape; 25] = [
+    ("voids", voids),
     ("names in a line", names::<1>),
     ("names in 2 lines", names::<2>),
     ("names in 30 lines", names::<30>),

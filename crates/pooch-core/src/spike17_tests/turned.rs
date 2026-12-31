@@ -10,6 +10,8 @@ use pooch_wire::body::{Ban, MemberAdd, MemberRemove, RoleSet, ServerList, Thread
 use super::*;
 use crate::control::CH_SYNC;
 
+mod voids;
+
 fn what(body: &Body) -> (Kind, Vec<u8>) {
     (body.kind(), body.encode())
 }

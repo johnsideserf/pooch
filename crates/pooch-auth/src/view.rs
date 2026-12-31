@@ -814,7 +814,20 @@ impl MembershipView {
             identity_exists: &exists,
             agent_of: &agent_of,
         })
-        .map(|_| ())
+        .map(|_| ())?;
+        if let Body::Void(b) = body {
+            // (What it can list never changes, so the resolver looks at that
+            // before anybody's permission.)
+            let fits = |id: &&EntryId| {
+                let n = self.graph.idx(id);
+                n.and_then(|n| self.checked_body(n))
+                    .is_some_and(crate::rules::can_be_void)
+            };
+            if let Some(bad) = b.entries.iter().find(|id| !fits(id)) {
+                return Err(Reason::NotVoidable(*bad));
+            }
+        }
+        Ok(())
     }
 
     /// The resolver's output, for the moderation log.
@@ -874,6 +887,15 @@ impl MembershipView {
         self.identities
             .agent_of(&self.graph, identity)
             .filter(|owner| !state.is_member(owner))
+    }
+
+    /// Whether somebody's `member_add` for `identity` is here, or it is the
+    /// owner. Also one that counts for nothing today, because whoever
+    /// signed it was banned as if from before: a server took it as right.
+    pub fn was_let_in(&self, identity: &IdentityId) -> bool {
+        let lets_in = |b: &Body| matches!(b, Body::MemberAdd(b) if b.identity == *identity);
+        *identity == self.owner()
+            || (0..self.graph.len()).any(|n| self.checked_body(n).is_some_and(lets_in))
     }
 
     /// Everyone an effective `member_add` ever let in, whatever became of

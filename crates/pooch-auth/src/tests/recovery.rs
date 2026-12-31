@@ -616,8 +616,9 @@ proptest! {
         let mut cite: Vec<EntryId> = before
             .entries()
             .iter()
-            .filter(|e| e.entry().device == device && before.is_effective(&e.id()))
-            .map(|e| e.id())
+            .enumerate()
+            .filter(|(n, e)| e.entry().device == device && before.can_count(*n))
+            .map(|(_, e)| e.id())
             .collect();
         let known = p.known();
         cite.extend(seen.iter().map(|i| *i.get(&known)));

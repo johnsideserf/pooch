@@ -778,6 +778,8 @@ const NO_REMOVAL: &str = "They come back with a new invite link (`pooch invite`)
 const NO_CERT: &str = "Remove the agent from the community (`pooch remove`).";
 const NO_DEVICE: &str = "Which devices are yours is what the code decides, or `pooch device`.";
 const NO_CAP: &str = "Set what the agent may do anew.";
+const NO_VOID: &str =
+    "Ban them again, or give them another role. That doesn't undo what they did before.";
 
 /// The entry that does the opposite of `e`: how it was where `e` was
 /// written, as long as it still is as `e` made it.
@@ -874,6 +876,7 @@ fn opposite(view: &MembershipView, now: &CommunityState, e: &SignedEntry) -> Res
         Body::ChannelCreate(_) => return Err(Undo::Never(NO_CHANNEL)),
         Body::AgentCert(_) => return Err(Undo::Never(NO_CERT)),
         Body::AgentCap(_) => return Err(Undo::Never(NO_CAP)),
+        Body::Void(_) => return Err(Undo::Never(NO_VOID)),
         Body::DeviceAdd(_) | Body::DeviceRemove(_) => return Err(Undo::Never(NO_DEVICE)),
         _ => return Err(Undo::Changed),
     })

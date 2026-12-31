@@ -410,7 +410,7 @@ pub(crate) struct Policy<'a> {
 
 type AtMost = (Vec<Role>, Vec<Option<IdentityId>>);
 
-fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtMost {
+pub(super) fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtMost {
     let mut ranks = vec![Role::Member; input.graph.len()];
     let mut puts_out = vec![None; input.graph.len()];
     let mut grants: HashMap<IdentityId, Vec<(usize, Role)>> = HashMap::new();
@@ -445,7 +445,7 @@ fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtMost {
     (ranks, puts_out)
 }
 
-fn check_device(input: &ResolverInput<'_>, n: usize) -> Result<(), Reason> {
+pub(super) fn check_device(input: &ResolverInput<'_>, n: usize) -> Result<(), Reason> {
     let signed = &input.entries[n];
     let author = signed.author_identity();
     let device = signed.entry().device;
@@ -752,6 +752,7 @@ pub(crate) fn fold(
                 dms.insert(*dm, members.clone());
             }
             Effect::Level { level: l } => level = level.max(*l),
+            Effect::Void => {}
             Effect::Profile { who, .. } => profile_w.entry(*who).or_default().push(n),
             Effect::AgentFlag { agent, mute, .. } => {
                 let w = if *mute { &mut mute_w } else { &mut pause_w };

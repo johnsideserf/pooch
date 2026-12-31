@@ -202,6 +202,18 @@ fn cases() -> Vec<Case> {
             ),
         ),
         case(
+            "void",
+            owner,
+            mem(
+                Kind::VOID,
+                Body::Void(Void {
+                    entries: vec![h(0x34), h(0x33)],
+                }),
+                c,
+                vec![c],
+            ),
+        ),
+        case(
             "channel_create",
             owner,
             mem(
