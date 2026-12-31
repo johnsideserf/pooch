@@ -2,9 +2,10 @@
 //! the bans into a circle with other entries. The bans have to wait for the
 //! owner like plain mutual bans, and nobody else may be drawn into it.
 
-use pooch_wire::label::{LabelPolicy, Labelling};
 use proptest::prelude::*;
 
+use super::before::Before;
+use super::before::permissions::{LabelPolicy, Labelling, Policy, run};
 use super::props::shuffled;
 use super::*;
 
@@ -454,7 +455,7 @@ proptest! {
 /// The rules as they were, but for the circles: every entry waits for all
 /// that came before it. Notes whether there was a circle to loosen.
 struct WaitsForAll<'a> {
-    rules: crate::resolver::Policy<'a>,
+    rules: Policy<'a>,
     loosened: std::cell::Cell<bool>,
 }
 
@@ -495,14 +496,16 @@ proptest! {
     fn without_a_circle_nothing_has_changed(steps in steps()) {
         let s = tangle(&steps, false);
         let view = s.log.view();
-        let input = view.resolver_input();
+        let entries = view.entries();
+        let before = Before::build(entries);
+        let input = before.input(entries);
         let old = WaitsForAll {
-            rules: crate::resolver::Policy::new(&input),
+            rules: Policy::new(&input),
             loosened: false.into(),
         };
-        let was = pooch_wire::label::run(view.graph(), &old);
+        let was = run(&before.graph, &old);
         if !old.loosened.get() {
-            for (n, e) in view.entries().iter().enumerate() {
+            for (n, e) in entries.iter().enumerate() {
                 let is = view.resolution().labels[n].as_ref();
                 prop_assert_eq!(was.label(n), is, "{:?}", e.entry().kind);
                 prop_assert_eq!(was.facts(n), view.facts(&e.id()));

@@ -23,6 +23,7 @@ use pooch_crypto::PublicKey;
 use pooch_wire::body::{Body, Role};
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
 use pooch_wire::{EntryId, IdentityId, Kind, SignedEntry, WireError};
+use unicode_normalization::char::is_combining_mark;
 
 use crate::devices::id_of;
 use crate::recovery::{Change, OldDevice};
@@ -157,16 +158,36 @@ fn plain(text: &str) -> String {
 }
 
 /// `#name`, for a line of text. The rules let an admin with a modified app
-/// call a channel anything, also something with room for a line of its own.
+/// call a channel anything, also something with room for a line of its own,
+/// or nothing that can be seen.
 fn channel_name(name: &str) -> String {
-    let fine = |c: &char| !pooch_auth::names::is_hidden(*c);
-    let name: String = plain(name).chars().filter(fine).collect();
-    let words: Vec<&str> = name.split_whitespace().collect();
-    let name = words.join(" ");
-    let cut = if name.chars().count() > 40 { "…" } else { "" };
-    let name: String = name.chars().take(40).collect();
-    format!("#{name}{cut}")
+    // Joiners are part of some scripts' spelling and of emoji.
+    let spelled = |c: char| matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE0F}');
+    let blank = |c: char| if c.is_whitespace() { ' ' } else { c };
+    let hidden = |c: char| c.is_control() || pooch_auth::names::is_hidden(c);
+    let shown = name
+        .chars()
+        .map(blank)
+        .filter(|&c| spelled(c) || !hidden(c));
+    let shown: String = shown.collect();
+    let words: Vec<&str> = shown.split_whitespace().collect();
+    let name: Vec<char> = words.join(" ").chars().collect();
+    if name.iter().all(|&c| spelled(c) || c == ' ') {
+        return "(without a name)".into();
+    }
+    if name.len() <= MAX_SHOWN {
+        return format!("#{}", String::from_iter(name));
+    }
+    // Not between an emoji or a letter and what belongs to it.
+    let skin = |c: char| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c);
+    let goes_on = |c: char| spelled(c) || skin(c) || is_combining_mark(c);
+    let parts = |at: &usize| !goes_on(name[*at]) && name[*at - 1] != '\u{200D}';
+    let at = (1..=MAX_SHOWN).rev().find(parts).unwrap_or(MAX_SHOWN);
+    format!("#{}…", String::from_iter(&name[..at]))
 }
+
+/// So much of a channel's name is shown, in characters.
+const MAX_SHOWN: usize = 40;
 
 /// Every device that ever signed for `identity` here or was named by it, so
 /// that short names are told apart the same way everywhere.
@@ -514,6 +535,34 @@ mod tests {
         assert_eq!(channel_name("general"), "#general");
         let forty = "x".repeat(40);
         assert_eq!(channel_name(&forty), format!("#{forty}"));
+    }
+
+    /// However much there is that can't be seen.
+    #[test]
+    fn a_channel_of_hidden_characters_has_no_name() {
+        for name in ["", "   ", "\u{200b}", "\u{200d}\u{fe0f}", "\u{2066}\n"] {
+            assert_eq!(channel_name(name), "(without a name)", "{name:?}");
+        }
+        let hidden = "\u{200b}".repeat(400);
+        assert_eq!(channel_name(&hidden), "(without a name)");
+        assert_eq!(channel_name(&format!("{hidden}den")), "#den");
+    }
+
+    /// Several emoji joined are one, and aren't cut in two either, nor is a
+    /// letter parted from its accent.
+    #[test]
+    fn joined_emoji_stay_joined() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(channel_name(family), format!("#{family}"));
+        let x = "x".repeat(37);
+        assert_eq!(channel_name(&format!("{x}{family}")), format!("#{x}…"));
+        let x = "x".repeat(39);
+        assert_eq!(channel_name(&format!("{x}e\u{301}")), format!("#{x}…"));
+        let hand = "\u{1f44d}\u{1f3fd}";
+        assert_eq!(channel_name(&format!("{x}{hand}")), format!("#{x}…"));
+        // Nothing but accents is cut somewhere all the same.
+        let marks = "\u{301}".repeat(60);
+        assert_eq!(channel_name(&marks).chars().count(), 42);
     }
 
     /// A server can't write over the terminal or fill it.

@@ -1370,7 +1370,9 @@ impl CommunityStore {
     fn stood(&self, chain: &Chain, set: &BitSet, key: Hash, heads: &[EntryId]) -> bool {
         let view = self.membership();
         let (signer, device) = chain;
-        let plain = view.identities().stood_in(signer, device, set);
+        let plain = view
+            .identities()
+            .stood_in(view.graph(), signer, device, set);
         plain.unwrap_or_else(|| {
             self.book().covers.was((key, *chain), || {
                 let then = view.as_of(heads);
@@ -1409,8 +1411,7 @@ impl CommunityStore {
         {
             return pairs;
         }
-        let mut at_y = graph.past(y).clone();
-        at_y.insert(y);
+        let at_y = graph.closure(&[y]);
         let mut pairs = Vec::new();
         let order = pooch_auth::sequencers(view, &view.state_in(&at_y));
         for (n, signer) in order.iter().enumerate() {

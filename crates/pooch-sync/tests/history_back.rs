@@ -7,11 +7,14 @@
 use std::time::{Duration, Instant};
 
 use pooch_crypto::SigningKey;
-use pooch_log::CommunityStore;
-use pooch_sync::{GivenBack, LocalError, NodeConfig, NotTaken, SyncNode, WRITE_BURST, WRITE_EVERY};
-use pooch_transport::PeerId;
+use pooch_log::{CommunityStore, InsertError};
+use pooch_sync::{
+    GivenBack, LocalError, LogHeads, Message, NodeConfig, NotTaken, Output, Role, SyncNode,
+    WRITE_BURST, WRITE_EVERY,
+};
+use pooch_transport::{PeerId, TransportEvent};
 use pooch_wire::body::{
-    Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, MemberAdd, Message,
+    self, Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, MemberAdd,
     ProfileSet,
 };
 use pooch_wire::{Entry, Hash, IdentityId, LogId, SignedEntry};
@@ -109,9 +112,9 @@ impl Bringer {
 
     /// A large message.
     fn message(&mut self, on: &SyncNode, log: LogId) -> SignedEntry {
-        let body = Body::Message(Message {
+        let body = Body::Message(body::Message {
             text: "x".repeat(25 * 1024),
-            ..Message::default()
+            ..body::Message::default()
         });
         self.sign(on, log, &body)
     }
@@ -201,10 +204,9 @@ fn nor_of_the_membership() {
     assert!(b.large(&mut lost, log) > 0);
 }
 
-/// By default that share is what somebody may add at once anyway. More of it
-/// would cost everybody for good: with 20,000 names in the log each change
-/// to the community takes seconds on every device
-/// (`what_a_change_costs_with_junk_in_the_log`).
+/// By default that share is what somebody may add at once anyway: whatever is
+/// in that log stays there for good, and every device goes through it with
+/// each change to the community (`what_a_change_costs_with_junk_in_the_log`).
 #[test]
 fn the_share_of_the_membership_stays_quick_to_work_out() {
     let mut b = Bringer::new();
@@ -262,6 +264,129 @@ fn nor_from_many_together() {
     (b.key, b.who) = (owner, b.genesis.id());
     let rest = b.large(&mut lost, log);
     assert!(rest >= one / 2 + ORDINARY - 1, "{rest} from the owner");
+}
+
+/// A connection over which somebody hands over entries.
+struct Line {
+    peer: PeerId,
+    tick: u64,
+}
+
+impl Line {
+    fn new(on: &mut SyncNode, n: u8, who: IdentityId, key: &SigningKey, tick: u64) -> Line {
+        let peer = PeerId([n; 32]);
+        let community = on.store().community();
+        on.handle_event(TransportEvent::PeerUp {
+            peer,
+            inbound: true,
+        });
+        on.belongs_to(peer, who, key.public());
+        let line = Line { peer, tick };
+        line.say(
+            on,
+            &Message::Hello {
+                community,
+                role: Role::Member,
+                direct: false,
+            },
+        );
+        line
+    }
+
+    fn say(&self, on: &mut SyncNode, what: &Message) {
+        on.handle_frame(self.peer, &what.encode());
+    }
+
+    /// Says that it has these and hands over those that are asked for.
+    /// Others that the server asks for get no answer.
+    fn hand(&mut self, on: &mut SyncNode, log: LogId, entries: &[SignedEntry]) {
+        let heads = entries.iter().map(SignedEntry::id).collect();
+        self.say(on, &Message::Heads(vec![LogHeads { log, heads }]));
+        for _ in 0..20 {
+            self.tick += 1;
+            on.tick(self.tick);
+            while let Some(out) = on.poll_output() {
+                let Output::Send { to, frame } = out else {
+                    panic!("cut off: {out:?}");
+                };
+                let Ok(Message::Want { req, ids, .. }) = Message::decode(frame.as_bytes()) else {
+                    continue;
+                };
+                assert_eq!(to, self.peer);
+                for e in entries.iter().filter(|e| ids.contains(&e.id())) {
+                    let entries = vec![e.bytes().to_vec()];
+                    self.say(on, &Message::Entries { req, entries });
+                }
+            }
+        }
+    }
+}
+
+/// What waits for something that is missing is paid for once that is there,
+/// by whoever brought it, also if they have left since. Or everybody would
+/// get a new share with each connection.
+#[test]
+fn who_left_pays_all_the_same() {
+    let mut b = Bringer::new();
+    let mut lost = b.server(true, 10 * EACH);
+    let log = b.channel(&mut lost);
+    let c = b.genesis.id();
+    let owner = b.key.duplicate();
+    let (mal, id) = b.member(&mut lost, 3);
+    // Mal has used up all there is for him.
+    (b.key, b.who) = (mal.duplicate(), id);
+    let used = b.large(&mut lost, log);
+    assert!((ORDINARY + 9..=ORDINARY + 10).contains(&used), "{used}");
+
+    for n in 0..2 {
+        (b.key, b.who) = (owner.duplicate(), c);
+        let missing = b.message(&lost, log);
+        (b.key, b.who) = (mal.duplicate(), id);
+        let waiting: Vec<SignedEntry> = (0..15)
+            .map(|_| {
+                let mut e = b.message(&lost, log).entry().clone();
+                e.parents = vec![missing.id()];
+                e.sign(&mal)
+            })
+            .collect();
+        let mut line = Line::new(&mut lost, 50 + n, id, &mal, u64::from(n) * 100);
+        line.hand(&mut lost, log, &waiting);
+        assert_eq!(lost.parked_count(), 15, "all of them wait");
+        lost.peer_gone(line.peer);
+        lost.take_in(missing.bytes()).unwrap();
+        assert_eq!(lost.parked_count(), 0);
+        let got = waiting.iter().filter(|e| lost.store().contains(&e.id()));
+        assert_eq!(got.count(), 0, "connection {n}");
+    }
+}
+
+/// An entry can name a message as the log it is in. That will never be one,
+/// so nothing waits for it, or it would until the server starts again.
+#[test]
+fn what_names_a_message_as_its_log_doesnt_wait() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, 0);
+    let log = b.channel(&mut on);
+    let first = b.message(&on, log);
+    let of = |b: &mut Bringer, on: &SyncNode| {
+        let mut e = b.message(on, first.id()).entry().clone();
+        e.parents = Vec::new();
+        e.sign(&b.key)
+    };
+    // It comes before the message, and after it.
+    let early = of(&mut b, &on);
+    let (key, who) = (b.key.duplicate(), b.who);
+    let mut line = Line::new(&mut on, 50, who, &key, 0);
+    line.hand(&mut on, first.id(), &[early]);
+    assert_eq!(on.parked_count(), 1, "nobody can tell yet");
+    on.peer_gone(line.peer);
+    on.take_in(first.bytes()).unwrap();
+    assert_eq!(on.parked_count(), 0);
+
+    let late = of(&mut b, &on);
+    let why = on.take_in(late.bytes());
+    let not_a_log = InsertError::NotALog(first.id());
+    assert_eq!(why, Err(LocalError::Insert(not_a_log)));
 }
 
 /// What can't be stored yet because its log isn't here costs nothing
@@ -382,7 +507,7 @@ fn whoever_cites_much_pays_for_it() {
     let mut before = Vec::new();
     let mut points = 0;
     loop {
-        let mut e = b.sign(&on, log, &Body::Message(Message::default()));
+        let mut e = b.sign(&on, log, &Body::Message(body::Message::default()));
         if before.len() >= 200 {
             let mut f = e.entry().clone();
             f.parents = before[before.len() - 200..].to_vec();

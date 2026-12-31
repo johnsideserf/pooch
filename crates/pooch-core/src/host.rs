@@ -789,10 +789,9 @@ impl HostCore {
                 theirs && CAN_APPEAL_WITH.contains(&f.kind) && !store.contains(&e.id())
             })
             .collect();
-        let mut all = view.entries().to_vec();
-        all.extend(new.iter().cloned());
         let back = !new.is_empty()
-            && MembershipView::build(all)
+            && view
+                .plus(new.iter().cloned())
                 .is_ok_and(|v| ended(&v, &v.state(), &identity, &device).is_none());
         // (While somebody uses their code, nothing new is taken in.)
         if back && new.iter().all(|e| self.node.take_in(e.bytes()).is_ok()) {
@@ -1568,9 +1567,7 @@ impl HostCore {
                 && f.community == store.community()
         });
         let good = entry.is_some_and(|e| {
-            let mut all = view.entries().to_vec();
-            all.push(e);
-            MembershipView::build(all)
+            view.plus([e])
                 .is_ok_and(|v| v.device_valid_at(&identity, &device, &v.heads()))
         });
         if !good || self.node.take_in(bytes).is_err() {

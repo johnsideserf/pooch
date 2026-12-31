@@ -457,8 +457,13 @@ struct Missing {
 struct Parked {
     entry: SignedEntry,
     from: PeerId,
+    /// They pay once it is taken in, even if they have left by then.
+    by: Bringer,
     waiting: BTreeSet<EntryId>,
 }
+
+/// Whoever handed an entry over: a person and their device.
+type Bringer = (IdentityId, PublicKey);
 
 enum Inserted {
     New,
@@ -574,6 +579,16 @@ fn heads_in(s: &HeadsStatement) -> impl Iterator<Item = EntryId> + '_ {
 /// The ID of a log.
 fn log_id(l: &LogRef, community: LogId) -> LogId {
     l.id(community)
+}
+
+/// Who pays for an entry that is refused: whoever brought it, since anybody
+/// can hand in what somebody else signed. If it didn't come by syncing, the
+/// device that signed it.
+fn who_brought(e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
+    let Some((person, device)) = by else {
+        return BTreeSet::from([Payer::Device(e.entry().device)]);
+    };
+    BTreeSet::from([Payer::Person(person), Payer::Device(device)])
 }
 
 /// What the entries of somebody who is held wait for. No entry has this ID.
@@ -1992,7 +2007,7 @@ impl SyncNode {
         if self.store.contains(&id) || self.parked.contains_key(&id) {
             return Inserted::Known;
         }
-        let first = self.insert_one(e, from);
+        let first = self.insert_one(e, from, self.bringer(from));
         if matches!(first, Inserted::New) {
             self.wake(id);
         }
@@ -2018,7 +2033,7 @@ impl SyncNode {
                 let Some(p) = self.unpark(&w) else {
                     continue;
                 };
-                match self.insert_one(p.entry, p.from) {
+                match self.insert_one(p.entry, p.from, p.by) {
                     Inserted::New => queue.push_back(w),
                     Inserted::Invalid(err) => {
                         if self.peers.contains_key(&p.from) {
@@ -2047,7 +2062,7 @@ impl SyncNode {
     /// what the one that signed it has used, up to twice as much, if that
     /// one is the person's now; and a recovery needs no points: a code is
     /// good for one.
-    fn door(&mut self, e: &SignedEntry, from: Option<PeerId>) -> Option<NotTaken> {
+    fn door(&mut self, e: &SignedEntry, by: Option<Bringer>) -> Option<NotTaken> {
         let f = e.entry();
         let here = |id: &EntryId| self.store.contains(id);
         let log_here = self.class_of(&f.log) != LogClass::Content || here(&f.log);
@@ -2065,12 +2080,12 @@ impl SyncNode {
             && f.log == self.store.community()
             && f.kind != Kind::IDENTITY_RECOVER;
         let its_own =
-            mine == Some(f.device) || (self.lost_something() && (waits || self.give_back(e, from)));
+            mine == Some(f.device) || (self.lost_something() && (waits || self.give_back(e, by)));
         if f.log != self.store.community() {
             let why = if its_own {
                 None
             } else {
-                self.closed_for(e, from)
+                self.closed_for(e, by)
             };
             self.stats.kept_out += u64::from(why.is_some());
             return why;
@@ -2079,7 +2094,7 @@ impl SyncNode {
             return self.closed_to(e);
         }
         let class = LogClass::Membership;
-        let payers = self.payers(e, from);
+        let payers = self.payers(e, by);
         let used_up = match f.kind {
             Kind::IDENTITY_RECOVER => false,
             Kind::DEVICE_REMOVE if self.is_device_of(&f.device, &f.author) => {
@@ -2094,7 +2109,7 @@ impl SyncNode {
         if closed != Some(NotTaken::Waits) {
             let payers = match closed {
                 None => payers,
-                Some(_) => self.who_brought(e, from),
+                Some(_) => who_brought(e, by),
             };
             self.pay(class, payers, 1 + e.bytes().len() as u64 / 4096);
         }
@@ -2109,14 +2124,14 @@ impl SyncNode {
     /// server runs. What the owner brings doesn't count towards the second:
     /// others can't use that up first. It isn't taken off what they may add.
     /// The rest comes in as anything else does, only more slowly.
-    fn give_back(&mut self, e: &SignedEntry, from: Option<PeerId>) -> bool {
+    fn give_back(&mut self, e: &SignedEntry, by: Option<Bringer>) -> bool {
         let class = self.class_of(&e.entry().log);
         let each = match class {
             LogClass::Membership => self.cfg.limits.given_back.membership,
             LogClass::Content => self.cfg.limits.given_back.content,
             LogClass::Key => self.cfg.limits.given_back.keys,
         };
-        let who = self.who_brought(e, from);
+        let who = who_brought(e, by);
         let owner = self.store.membership().owner();
         let owns = |p: &Payer| match p {
             Payer::Person(who) => *who == owner,
@@ -2138,25 +2153,20 @@ impl SyncNode {
         true
     }
 
-    /// Who pays for an entry that is refused: whoever brought it, since
-    /// anybody can hand in what somebody else signed. If it didn't come by
-    /// syncing, the device that signed it.
-    fn who_brought(&self, e: &SignedEntry, from: Option<PeerId>) -> BTreeSet<Payer> {
-        let Some(peer) = from else {
-            return BTreeSet::from([Payer::Device(e.entry().device)]);
-        };
+    /// Who is at the other end of a connection. If nobody has said
+    /// ([`SyncNode::belongs_to`]), one made up from its key.
+    fn bringer(&self, peer: PeerId) -> Bringer {
         let who = self.people.get(&peer).copied();
-        let (person, device) = who.unwrap_or((Hash(peer.0), PublicKey(peer.0)));
-        BTreeSet::from([Payer::Person(person), Payer::Device(device)])
+        who.unwrap_or((Hash(peer.0), PublicKey(peer.0)))
     }
 
     /// Who pays for one that is taken: also the device that signed it, and
     /// the person whose name is on it if that device is theirs now. Whoever
     /// has the key of one that was removed can sign with it for ever, as if
     /// from before; that is nothing its former owner could stop.
-    fn payers(&self, e: &SignedEntry, from: Option<PeerId>) -> BTreeSet<Payer> {
+    fn payers(&self, e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
         let (device, author) = (e.entry().device, e.author_identity());
-        let mut all = self.who_brought(e, from);
+        let mut all = who_brought(e, by);
         all.insert(Payer::Device(device));
         if self.is_device_of(&device, &author) {
             all.insert(Payer::Person(author));
@@ -2195,7 +2205,7 @@ impl SyncNode {
     ///
     /// What the last two hold back isn't lost: it waits on the device that
     /// has it, and is taken later.
-    fn closed_for(&mut self, e: &SignedEntry, from: Option<PeerId>) -> Option<NotTaken> {
+    fn closed_for(&mut self, e: &SignedEntry, by: Option<Bringer>) -> Option<NotTaken> {
         let f = e.entry();
         if !f.auth_heads.iter().all(|h| self.store.contains(h)) {
             return None; // it is asked again once they are there
@@ -2205,7 +2215,7 @@ impl SyncNode {
             let mut who = who.iter();
             who.any(|p| n.used(class, p) >= most(class))
         };
-        let brought = self.who_brought(e, from);
+        let brought = who_brought(e, by);
         if full(self, &brought) {
             return Some(NotTaken::TooMuch);
         }
@@ -2214,7 +2224,7 @@ impl SyncNode {
             self.pay(class, brought, REFUSED_POINTS);
             return Some(NotTaken::NeverCounted);
         }
-        let payers = self.payers(e, from);
+        let payers = self.payers(e, by);
         if full(self, &payers) || self.leaves_too_many_ends(e) {
             if looked_back {
                 self.pay(class, brought, REFUSED_POINTS);
@@ -2386,7 +2396,7 @@ impl SyncNode {
     }
 
     /// Sets an entry aside until everything in `deps` is there.
-    fn park(&mut self, e: SignedEntry, from: PeerId, deps: BTreeSet<EntryId>) -> bool {
+    fn park(&mut self, e: SignedEntry, from: PeerId, by: Bringer, deps: BTreeSet<EntryId>) -> bool {
         if self.parked.len() >= self.cfg.limits.max_parked {
             self.stats.parked_overflow += 1;
             return false;
@@ -2407,6 +2417,7 @@ impl SyncNode {
         let parked = Parked {
             entry,
             from,
+            by,
             waiting,
         };
         self.parked.insert(id, parked);
@@ -2414,9 +2425,9 @@ impl SyncNode {
     }
 
     /// One insert attempt, parking on missing dependencies.
-    fn insert_one(&mut self, e: SignedEntry, from: PeerId) -> Inserted {
+    fn insert_one(&mut self, e: SignedEntry, from: PeerId, by: Bringer) -> Inserted {
         let id = e.id();
-        match self.door(&e, Some(from)) {
+        match self.door(&e, Some(by)) {
             None => {}
             Some(NotTaken::TooMuch) => {
                 let class = self.class_of(&e.entry().log);
@@ -2426,7 +2437,7 @@ impl SyncNode {
             }
             Some(NotTaken::Waits) => {
                 let mark = hold_mark(&e.entry().author);
-                if self.park(e, from, BTreeSet::from([mark])) {
+                if self.park(e, from, by, BTreeSet::from([mark])) {
                     // It is here: nobody has to be asked for it again.
                     self.missing.remove(&id);
                 }
@@ -2468,7 +2479,7 @@ impl SyncNode {
                 }
                 let (log, community) = (e.entry().log, self.store.community());
                 let parents = e.entry().parents.clone();
-                if !self.park(e, from, deps.iter().copied().collect()) {
+                if !self.park(e, from, by, deps.iter().copied().collect()) {
                     return Inserted::Parked;
                 }
                 for d in &deps {

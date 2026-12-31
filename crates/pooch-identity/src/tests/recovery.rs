@@ -83,11 +83,15 @@ impl Ana {
             let ids = Identities::resolve(&graph, &order);
             let set = graph.closure_of_ids(&graph.heads());
             let now: Vec<u8> = (1..=60)
-                .filter(|n| ids.device_valid_in(&self.id, &key(*n).public(), &set))
+                .filter(|n| ids.device_valid_in(&graph, &self.id, &key(*n).public(), &set))
                 .collect();
             let mut listed: Vec<PublicKey> = now.iter().map(|n| key(*n).public()).collect();
             listed.sort();
-            assert_eq!(ids.devices_in(&self.id, &set), listed, "two answers");
+            assert_eq!(
+                ids.devices_in(&graph, &self.id, &set),
+                listed,
+                "two answers"
+            );
             let first = all.get_or_insert_with(|| now.clone());
             assert_eq!(*first, now, "the order changed the answer");
         }
@@ -536,8 +540,8 @@ fn the_past_reads_as_it_did() {
     for d in [LAPTOP, PHONE] {
         assert!(a.log.valid(&ids, a.id, &key(d), &[start]));
         let set = a.log.graph.closure_of_ids(&a.heads());
-        assert!(ids.device_gone(&a.id, &key(d).public(), &set));
-        assert!(ids.put_out_by_recovery(&a.id, &key(d).public(), &set));
+        assert!(ids.device_gone(&a.log.graph, &a.id, &key(d).public(), &set));
+        assert!(ids.put_out_by_recovery(&a.log.graph, &a.id, &key(d).public(), &set));
     }
 }
 
@@ -600,16 +604,13 @@ fn history(seed: u64) -> Log {
 fn random_histories_have_the_same_answers_as_the_plain_way() {
     let cases = std::env::var("PROPTEST_CASES").ok();
     let cases = cases.and_then(|c| c.parse().ok()).unwrap_or(300);
-    let mut seen = BTreeMap::new();
+    let mut seen = std::collections::BTreeMap::new();
     for seed in 1..=cases {
         let log = history(seed);
-        let ops = Ops::new(&log.entries);
-        let mut said = vec![None; log.entries.len()];
-        let recs = Recs::find(&log.graph, &ops, &mut said);
         let all = log.graph.closure_of_ids(&log.graph.heads());
         let ids = log.resolve();
-        for nodes in ops.groups() {
-            let plain = Anew::new(&log.graph, &ops, &recs, &nodes).resolve_plainly(&all);
+        for nodes in ids.ops.groups(&all, |_| true).0 {
+            let plain = Anew::new(&log.graph, &ids.ops, &ids.recs, &nodes).resolve_plainly(&all);
             for (n, verdict) in plain {
                 assert_eq!(
                     ids.is_effective(n),
@@ -659,7 +660,10 @@ fn a_recovery_of_a_long_chain_is_worked_out_in_time() {
     let ids = a.log.resolve();
     let took = t.elapsed();
     let set = a.log.graph.closure_of_ids(&a.heads());
-    assert_eq!(ids.devices_in(&a.id, &set), [key(NEW).public()]);
+    assert_eq!(
+        ids.devices_in(&a.log.graph, &a.id, &set),
+        [key(NEW).public()]
+    );
     println!("{} entries: {took:?}", a.log.entries.len());
     assert!(took.as_secs() < 20, "{took:?}");
 }

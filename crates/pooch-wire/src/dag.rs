@@ -7,10 +7,12 @@
 //! - [`LogGraph`] is for logs that can get long: channels, threads and the
 //!   key log. What it keeps grows with the number of entries and what they
 //!   cite, whatever anybody writes.
-//! - [`CausalGraph`] is for the membership log, where every rule asks about
-//!   everything before an entry. It keeps that set for each, so it grows
-//!   with the square of the log's length (6 MB for 10,000 entries, 600 MB
-//!   for 100,000).
+//! - [`CausalGraph`] is for the membership log, where the rules ask about
+//!   everything before an entry all the time. It keeps that for each, in
+//!   pieces that they share (the `past` module). That grows with the entries,
+//!   also with many lines side by side; only entries tied together at random
+//!   on purpose still take room that grows with their square (25 MB for
+//!   20,000).
 //!
 //! Node indices are local to one graph and depend on the order entries
 //! arrived in. **Nothing that decides an outcome may depend on an index**:
@@ -23,8 +25,13 @@ use std::ops::Deref;
 
 use crate::EntryId;
 
+mod list;
+mod past;
 mod told;
 
+pub use list::NodeList;
+use past::Pasts;
+pub use past::{Nodes, Past};
 use told::Told;
 
 /// A fixed-universe bitset over node indices.
@@ -94,10 +101,66 @@ impl BitSet {
     /// Members in ascending index order.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.words.iter().enumerate().flat_map(|(wi, &w)| {
-            (0..64)
-                .filter(move |b| w & (1 << b) != 0)
-                .map(move |b| wi * 64 + b)
+            std::iter::successors(Some(w), |w| Some(w & w.wrapping_sub(1)))
+                .take_while(|w| *w != 0)
+                .map(move |w| wi * 64 + w.trailing_zeros() as usize)
         })
+    }
+
+    /// Takes `i` out.
+    pub fn remove(&mut self, i: usize) {
+        if let Some(w) = self.words.get_mut(i / 64) {
+            *w &= !(1 << (i % 64));
+        }
+    }
+
+    /// The highest member.
+    pub fn last(&self) -> Option<usize> {
+        let wi = self.words.iter().rposition(|w| *w != 0)?;
+        Some(wi * 64 + self.words[wi].ilog2() as usize)
+    }
+
+    /// Leaves only the members that are in `other` too.
+    pub fn keep_in(&mut self, other: &BitSet) {
+        for (i, w) in self.words.iter_mut().enumerate() {
+            *w &= other.word(i);
+        }
+    }
+
+    /// Takes every member of `other` out.
+    pub fn take_out(&mut self, other: &BitSet) {
+        for (a, b) in self.words.iter_mut().zip(&other.words) {
+            *a &= !b;
+        }
+    }
+
+    fn word(&self, i: usize) -> u64 {
+        self.words.get(i).copied().unwrap_or(0)
+    }
+
+    /// Every member is below this.
+    fn end(&self) -> usize {
+        64 * self.words.len()
+    }
+
+    /// True if none of these words has a member.
+    fn lacks(&self, start: usize, words: usize) -> bool {
+        (start..start + words).all(|i| self.word(i) == 0)
+    }
+
+    fn mask_word(&mut self, i: usize, mask: u64) {
+        if let Some(w) = self.words.get_mut(i) {
+            *w &= mask;
+        }
+    }
+
+    fn add_word(&mut self, i: usize, bits: u64) {
+        if bits != 0 {
+            if self.words.len() <= i {
+                self.words.resize(i + 1, 0);
+            }
+            self.words[i] |= bits;
+        }
     }
 
     /// Number of members.
@@ -163,12 +226,12 @@ const FEW: usize = if cfg!(test) { 6 } else { 300 };
 const MANY: usize = if cfg!(test) { 40 } else { 1_000_000 };
 
 /// Part of a set of nodes: those from 64 times `base` on.
-struct Past {
+struct Part {
     base: usize,
     set: BitSet,
 }
 
-impl Past {
+impl Part {
     fn insert(&mut self, i: usize) {
         if let Some(i) = i.checked_sub(self.base * 64) {
             self.set.insert(i);
@@ -267,20 +330,20 @@ impl LogGraph {
 
     /// Everything before one of `nodes`, without those `nodes` that aren't
     /// before another. What is below `from` may be left out.
-    fn past_of(&self, nodes: &[usize], from: usize) -> Past {
+    fn past_of(&self, nodes: &[usize], from: usize) -> Part {
         self.walk(nodes, from, usize::MAX).0
     }
 
     /// [`LogGraph::past_of`] in at most so many steps, and how many were
     /// left. `None`: there were too few, and some may be missing.
-    fn walk(&self, nodes: &[usize], from: usize, mut steps: usize) -> (Past, Option<usize>) {
-        let mut past = Past {
+    fn walk(&self, nodes: &[usize], from: usize, mut steps: usize) -> (Part, Option<usize>) {
+        let mut past = Part {
             base: from / 64,
             set: BitSet::default(),
         };
         // All below `full` is in the past. The walk needn't go there.
         let mut full = 0;
-        let mut visit = |n: usize, past: &mut Past, steps: &mut usize| {
+        let mut visit = |n: usize, past: &mut Part, steps: &mut usize| {
             let parents = self.parents_of(n);
             *steps = steps.checked_sub(1 + parents.len())?;
             full = full.max(self.full(n));
@@ -535,7 +598,7 @@ fn small(i: usize) -> u32 {
 #[derive(Clone, Debug, Default)]
 pub struct CausalGraph {
     log: LogGraph,
-    ancestors: Vec<BitSet>,
+    pasts: Pasts,
 }
 
 impl Deref for CausalGraph {
@@ -558,27 +621,31 @@ impl CausalGraph {
             return Ok(i);
         }
         let parents = self.log.find(parents)?;
-        let mut past = BitSet::default();
-        for &p in &parents {
-            past.insert(p);
-            past.union_with(&self.ancestors[p]);
-        }
-        let full = past.first_missing(0);
-        self.ancestors.push(past);
+        let full = self.pasts.push(&parents);
         Ok(self.log.push(id, &parents, full))
     }
 
+    /// How much memory it takes to keep what was before each entry.
+    pub fn bytes(&self) -> usize {
+        self.pasts.bytes()
+    }
+
     /// Strict ancestors of a node (its causal past).
-    pub fn past(&self, i: usize) -> &BitSet {
-        &self.ancestors[i]
+    pub fn past(&self, i: usize) -> Past<'_> {
+        self.pasts.of(i)
     }
 
     /// [`LogGraph::closure`], from the sets.
     pub fn closure(&self, frontier: &[usize]) -> BitSet {
         let mut set = BitSet::default();
-        for &f in frontier {
-            set.insert(f);
-            set.union_with(&self.ancestors[f]);
+        // The latest first: what it has seen is there already.
+        let mut frontier = frontier.to_vec();
+        frontier.sort_unstable_by(|a, b| b.cmp(a));
+        for f in frontier {
+            if !set.contains(f) {
+                set.insert(f);
+                self.past(f).add_to(&mut set);
+            }
         }
         set
     }
@@ -591,13 +658,14 @@ impl CausalGraph {
 
     /// True if `a` happened before `b` (strictly).
     pub fn before(&self, a: usize, b: usize) -> bool {
-        self.ancestors[b].contains(a)
+        self.past(b).contains(a)
     }
 
     /// True if `a` and `b` are distinct and neither happened before the
     /// other.
     pub fn concurrent(&self, a: usize, b: usize) -> bool {
-        a != b && !self.before(a, b) && !self.before(b, a)
+        // (Nothing is before what came in earlier.)
+        a != b && !self.before(a.min(b), a.max(b))
     }
 }
 

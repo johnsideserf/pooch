@@ -187,6 +187,7 @@ proptest! {
         sort in prop::collection::vec(any::<u32>(), 14),
         reserve in any::<bool>(),
         lapse in any::<bool>(),
+        between in any::<prop::sample::Index>(),
     ) {
         let mut t = theft();
         let on = if reserve { t.before } else { t.removed };
@@ -253,6 +254,18 @@ proptest! {
             t.w.store.add_statement(s.clone());
         }
         prop_assert_eq!(t.side(), one);
+        // The same for whoever gets them while entries are still to come,
+        // and once more afterwards.
+        let all = t.w.entries.clone();
+        let mut other = CommunityStore::new(all[0].bytes()).unwrap();
+        for (n, e) in all.iter().enumerate().skip(1) {
+            other.insert(e.bytes()).unwrap();
+            if n == between.index(all.len()).max(1) {
+                signed.iter().for_each(|s| { other.add_statement(s.clone()); });
+            }
+        }
+        signed.iter().for_each(|s| { other.add_statement(s.clone()); });
+        prop_assert_eq!(other.anchor_side(&t.removed, &t.msg), Some(one), "early");
         // It takes back a part of its own history.
         if reserve && lapse {
             t.w.remove_device(&others[0], &devices[0], &[low]);
@@ -1032,16 +1045,18 @@ fn the_order_of_arrival_makes_no_difference() {
             let mut store = CommunityStore::new(all[0].bytes()).unwrap();
             for (at, e) in all.iter().enumerate() {
                 if at == n.max(1) {
-                    said.iter()
-                        .for_each(|s| drop(store.add_statement(s.clone())));
+                    for s in &said {
+                        store.add_statement(s.clone());
+                    }
                 }
                 if at > 0 {
                     store.insert(e.bytes()).unwrap();
                 }
             }
             // Once more, now that everything is there.
-            said.iter()
-                .for_each(|s| drop(store.add_statement(s.clone())));
+            for s in &said {
+                store.add_statement(s.clone());
+            }
             let forks = store.statement_forks().len();
             Some((store.anchor_side(&t.removed, &t.msg)?, forks))
         });
