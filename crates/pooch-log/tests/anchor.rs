@@ -95,6 +95,50 @@ fn the_highest_priority_chain_decides() {
     }
 }
 
+/// What a statement covers is worked out once, but heads of it that were
+/// missing can arrive: then it covers more, and it may be sure of more.
+#[test]
+fn heads_that_arrive_later_count() {
+    let (w, owner, alice, _carol, ch, ban, msg) = ban_race();
+    let c = w.community;
+    let text = |t: &str| {
+        Body::Message(Message {
+            text: t.into(),
+            ..Message::default()
+        })
+    };
+    let mut w = w;
+    let x = w.sign(
+        &alice.key,
+        alice.id,
+        ch,
+        &text("x"),
+        &[msg],
+        &[ch],
+        None,
+        None,
+    );
+    let y = w.sign(&alice.key, alice.id, ch, &text("y"), &[], &[ch], None, None);
+    let elsewhere = Body::ChannelCreate(ChannelCreate {
+        name: "more".into(),
+        topic: String::new(),
+    });
+    let k = w.sign(&owner.key, owner.id, c, &elsewhere, &[ban], &[], None, None);
+    let mut one = [x.id(), y.id()];
+    one.sort();
+    let cases: [(&[EntryId], _, _); 2] = [(&one, &x, Side::Before), (&[k.id()], &k, Side::After)];
+    for (heads, arrives, side) in cases {
+        let mut store = w.store.clone();
+        let o1 = sign(&owner, c, 1, None, &[(c, &[ch]), (ch, heads)]);
+        let o2 = sign(&owner, c, 2, Some(&o1), &[(c, &[ban]), (ch, heads)]);
+        store.add_statement(o1);
+        store.add_statement(o2);
+        assert_eq!(store.anchor_side(&ban, &msg), Some(Side::Undecided));
+        store.insert(arrives.bytes()).unwrap();
+        assert_eq!(store.anchor_side(&ban, &msg), Some(side));
+    }
+}
+
 #[test]
 fn a_tie_falls_through_then_counts_as_after() {
     // The owner's chain first states the ban and the message together: no

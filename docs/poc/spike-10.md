@@ -337,8 +337,8 @@ Found and fixed on the way:
   app offers it yet.
 - **The server is such an admin too,** and refuses such a ban of itself. That
   holds only at an honest server's door. A hostile one could take it, and one
-  that is getting its lost history back takes everything. The same repair
-  works then, unless a device of the owner's signed the ban. And a server
+  that is getting its lost history back takes much without asking. The same
+  repair works then, unless a device of the owner's signed the ban. And a server
   speaks only for itself: a second one, which can't be set up yet, would have
   to look after the first in the same way.
 - **Somebody with a stolen device of the owner's can put the server out**, with
