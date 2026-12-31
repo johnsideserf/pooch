@@ -636,7 +636,9 @@ impl HostCore {
         // window, sequencer waits, entry timestamps); `self.clock` is the
         // invite clock, in seconds.
         let now = crate::entries::now_ms();
-        self.groups.step(&mut self.node, &mut self.profile, now)?;
+        let whole = !self.node.lost_something();
+        self.groups
+            .step(&mut self.node, &mut self.profile, whole, now)?;
         // The founding welcome, sealed, once #general's group exists.
         if let Some(text) = self.profile.config.pending_welcome.clone() {
             let state = self.node.store().membership().state();

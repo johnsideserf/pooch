@@ -562,7 +562,7 @@ impl MemberCore {
                 }
             },
         };
-        match self.groups.can_post(self.node.store(), &it.log) {
+        match self.groups.can_send(self.node.store(), &it.log, &body) {
             Ok(()) => {}
             Err(Blocked::NotInGroup | Blocked::NotCurrent | Blocked::NeedsUpdate) => {
                 return Ok(Step::Wait(Waiting::Keys));

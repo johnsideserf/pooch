@@ -31,6 +31,9 @@ pub const STATE_FILE: &str = "mls.kv";
 pub enum Kill {
     /// After the MLS state is committed, before its entries are stored.
     AfterMlsSave,
+    /// After the group engine is through and its last state is committed,
+    /// before the host saves the entries.
+    BeforeLogSave,
     /// After a queued message's `seq` is saved, before it is sealed.
     BeforeSeal,
     /// After the sealed entry is stored and sent, before the outbox
@@ -147,6 +150,7 @@ impl Groups {
             self.kill = None;
             return Err(CoreError::SimulatedCrash(match at {
                 Kill::AfterMlsSave => "after the MLS state was saved",
+                Kill::BeforeLogSave => "before the log was saved",
                 Kill::BeforeSeal => "before sealing a queued message",
                 Kill::BeforeOutboxDone => "before the outbox noted a sent message",
             }));
@@ -176,14 +180,17 @@ impl Groups {
     }
 
     /// Steps the engine until it has nothing more to say, inserting the
-    /// key-log entries it returns. Returns how many it inserted.
+    /// key-log entries it returns. Returns how many it inserted. `whole`:
+    /// see [`Engine::nothing_missing`].
     pub fn step(
         &mut self,
         node: &mut SyncNode,
         profile: &mut Profile,
+        whole: bool,
         now: u64,
     ) -> Result<usize, CoreError> {
         let identity = profile.config.identity_id()?;
+        self.engine.nothing_missing(whole, now);
         let mut inserted = 0;
         for _ in 0..ROUNDS {
             let bodies = self.engine.step(node.store(), &profile.device, now);
@@ -210,6 +217,9 @@ impl Groups {
             }
         }
         inserted += self.repost(node, profile, now)?;
+        if inserted > 0 {
+            self.maybe_kill(Kill::BeforeLogSave)?;
+        }
         Ok(inserted)
     }
 
@@ -250,6 +260,16 @@ impl Groups {
         self.engine.sendable(store, log).map(|_| ())
     }
 
+    /// Whether this device can seal `body` to `log` now, and why not.
+    pub(crate) fn can_send(
+        &self,
+        store: &CommunityStore,
+        log: &LogId,
+        body: &Body,
+    ) -> Result<(), Blocked> {
+        self.engine.sendable_body(store, log, body).map(|_| ())
+    }
+
     /// The epoch this device would seal to in `log` now, if it can post.
     pub fn post_epoch(&self, store: &CommunityStore, log: &LogId) -> Option<u64> {
         self.engine.sendable(store, log).ok().map(|(_, e)| e)
@@ -271,7 +291,7 @@ impl Groups {
         );
         // Check first, so a refusal doesn't burn a seq.
         self.engine
-            .sendable(node.store(), &log)
+            .sendable_body(node.store(), &log, body)
             .map_err(not_ready)?;
         profile.config.next_seq = seq + 1;
         profile.save_config()?;
