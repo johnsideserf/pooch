@@ -695,6 +695,24 @@ fn a_thief_doesnt_hold_up_a_recovery() {
     }
 }
 
+/// It also goes in if it comes over the connection of somebody who has used
+/// up all of theirs: here the person's own, which the thief shares.
+#[test]
+fn a_recovery_comes_in_whoever_brings_it() {
+    let mut b = Bringer::new();
+    let mut on = b.server(false, GIVEN_BACK);
+    let mut them = Codes::new(&mut b, &mut on);
+    them.use_up(&mut b, &mut on);
+    // (A moment later there is room for one more.)
+    on.time_is(1);
+    them.use_up(&mut b, &mut on);
+    let mut line = Line::new(&mut on, 50, them.who, &them.device, 1);
+    let c = b.genesis.id();
+    let e = them.signed_by(&on, &Codes::key(0));
+    line.hand(&mut on, c, std::slice::from_ref(&e));
+    assert!(on.store().contains(&e.id()));
+}
+
 /// A server that is getting its history back takes recoveries that it can't
 /// judge yet. Somebody else can't use up a person's with those.
 #[test]
