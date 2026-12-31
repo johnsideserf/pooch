@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pooch_auth::{CommunityState, MembershipView};
+use pooch_auth::{CommunityState, MembershipView, ModAction, Undone};
 use pooch_crypto::PublicKey;
 use pooch_wire::body::{Body, Role};
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
@@ -149,27 +149,29 @@ fn describe(
         Body::AgentMute(b) => format!("unmuted the agent {}", name(&b.agent)),
         Body::AgentCap(b) => format!("changed what the agent {} may do", name(&b.agent)),
         Body::MemberAdd(b) => format!("added {}", name(&b.identity)),
-        Body::Void(b) => {
-            // Ones that can't be found, or can't be void, aren't in one that
-            // counts.
-            let one = |id: &EntryId| {
-                let x = &view.entries()[view.graph().idx(id)?];
-                let by = x.author_identity();
-                let mine = by == e.author_identity();
-                let whose = if mine {
+        Body::Void(_) => {
+            // What it did, not what it lists.
+            let one = |(target, action): &(IdentityId, ModAction)| {
+                let ModAction::DeclaredVoid { by, was, .. } = action else {
+                    return None;
+                };
+                let whose = if *by == e.author_identity() {
                     "your".into()
                 } else {
-                    format!("{}'s", name(&by))
+                    format!("{}'s", name(by))
                 };
-                Some(match Body::decode(x.entry().kind, &x.entry().body).ok()? {
-                    Body::Ban(b) => format!("{whose} ban of {}", name(&b.target)),
-                    Body::MemberRemove(b) => format!("{whose} removal of {}", name(&b.target)),
-                    Body::RoleSet(b) => format!("{whose} lower role for {}", name(&b.target)),
-                    _ => return None,
+                Some(match was {
+                    Undone::Ban => format!("{whose} ban of {}", name(target)),
+                    Undone::Removal => format!("{whose} removal of {}", name(target)),
+                    Undone::Role(_) => format!("{whose} lower role for {}", name(target)),
                 })
             };
-            let said: Vec<String> = b.entries.iter().filter_map(one).take(MAX_VOIDS).collect();
-            let more = match b.entries.len().saturating_sub(said.len()) {
+            let done = view.undone_by(&e.id());
+            if done.is_empty() {
+                return Some("cancelled something that didn't count any more".into());
+            }
+            let said: Vec<String> = done.iter().filter_map(one).take(MAX_VOIDS).collect();
+            let more = match done.len().saturating_sub(said.len()) {
                 0 => String::new(),
                 n => format!(", and {n} more"),
             };

@@ -484,7 +484,7 @@ fn what_was_known_then_is_what_somebody_had() {
     for seed in first_case()..first_case() + cases() / 10 {
         let log = history_with_voids(seed);
         let view = log.view();
-        let mut then = Then::new(&view);
+        let mut then = Then::new(&view, MOST_JUDGED);
         for e in &log.entries {
             let heads = [e.id()];
             let real = view.as_of(&heads).expect("all there");
@@ -529,7 +529,7 @@ fn asking_what_was_known_then_has_an_end() {
         log.ban(&bob, &carol, &[end]),
     ];
     let view = log.view();
-    let mut then = Then::new(&view);
+    let mut then = Then::new(&view, MOST_JUDGED);
     for at in &line {
         assert!(matches!(then.otherwise(&[*at]), Past::Other(_)));
         // (Other heads, the same past.)
@@ -581,6 +581,66 @@ fn a_void_is_in_the_list_of_what_moderators_did() {
     }
     // Nobody left and came back, by these lines.
     assert!(told.iter().all(|e| e.what != Happening::CameBack));
+}
+
+/// The lines leave out the community's servers, which aren't people. Whoever
+/// puts somebody on the list of servers mustn't hide that way what the owner
+/// cancelled (a stolen device of the owner's can sign both).
+#[test]
+fn a_void_about_somebody_on_the_server_list_has_a_line() {
+    let (mut log, owner, _alice, bob, carol, head) = community();
+    let ban = log.ban(&bob, &carol, &[head]);
+    let void = log.void(&owner, &[ban], &[ban]);
+    let servers = vec![carol.id];
+    log.write(&owner, Body::ServerList(ServerList { servers }), &[void]);
+    let view = log.view();
+    assert_eq!(view.state().servers, [carol.id]);
+    let told = view.people_events();
+    let lines: Vec<(EntryId, bool)> = told
+        .iter()
+        .filter(|e| e.who == carol.id)
+        .map(|e| (e.id, e.void))
+        .collect();
+    assert_eq!(lines, [(ban, true), (void, false)]);
+}
+
+/// A stolen device of the owner's can sign a `void` with any date. Its lines
+/// stand no earlier than what it cancelled.
+#[test]
+fn a_void_isnt_shown_before_what_it_cancelled() {
+    let (mut log, owner, _alice, bob, carol, head) = community();
+    let ban = log.ban(&bob, &carol, &[head]);
+    let body = Body::Void(pooch_wire::body::Void { entries: vec![ban] });
+    let void = log.write_ts(&owner.key, owner.id, body, &[ban], 1);
+    let view = log.view();
+    let when = view.entries()[view.graph().idx(&ban).unwrap()].entry().ts;
+    assert!(when > 1);
+    let listed = view.moderation_events();
+    assert_eq!(listed.iter().find(|e| e.id == void).unwrap().ts, when);
+    let told = view.people_events();
+    assert_eq!(told.iter().find(|e| e.id == void).unwrap().ts, when);
+}
+
+/// Bob makes Dora an ordinary member, as she is where he knows of. Kim had
+/// made her a moderator meanwhile, and of two roles given at once the lower
+/// one stands. His entry took nothing away from anybody by what he knew, so
+/// it stays, whatever a `void` says. The owner gives her the role again.
+#[test]
+fn a_void_doesnt_reach_a_role_set_that_crossed_a_promotion() {
+    let (mut log, owner, kim, bob, dora, head) = community();
+    let up = log.role(&owner, &bob, Role::Admin, &[head]);
+    let down = log.role(&bob, &dora, Role::Member, &[up]);
+    let promoted = log.role(&kim, &dora, Role::Mod, &[up]);
+    assert_eq!(role_in(&log, &dora), Some(Role::Member));
+    let void = log.void(&owner, &[down], &[down, promoted]);
+    let view = log.view();
+    assert_eq!(view.verdict(&void), Some(Verdict::Valid));
+    assert_eq!(view.verdict(&down), Some(Verdict::Valid), "it stays");
+    assert_eq!(role_in(&log, &dora), Some(Role::Member));
+    let done = view.moderation_events();
+    assert!(done.iter().all(|e| e.id != void), "it did nothing");
+    log.role(&owner, &dora, Role::Mod, &[void]);
+    assert_eq!(role_in(&log, &dora), Some(Role::Mod));
 }
 
 /// Two say the same: that has one line. One that doesn't count has none, and

@@ -155,9 +155,20 @@ impl MembershipView {
                         ModAction::Unmuted
                     },
                 ),
-                (Body::Void(b), _) => {
-                    let undone = b.entries.iter().filter_map(|id| self.undone(n, id));
-                    out.extend(undone.map(|(target, action)| event(target, action)));
+                (Body::Void(_), _) => {
+                    // Its line stands no earlier than what it cancelled,
+                    // whatever date it was signed with.
+                    let undone = self.undone_by(&graph.id(n));
+                    let was = |(_, a): &(IdentityId, ModAction)| match a {
+                        ModAction::DeclaredVoid { entry, .. } => graph.idx(entry),
+                        _ => None,
+                    };
+                    let dates = undone.iter().filter_map(was).chain([n]);
+                    let ts = dates.map(|i| self.entries()[i].entry().ts).max();
+                    out.extend(undone.into_iter().map(|(target, action)| ModEvent {
+                        ts: ts.unwrap_or(signed.entry().ts),
+                        ..event(target, action)
+                    }));
                     continue;
                 }
                 _ => continue,
@@ -165,6 +176,21 @@ impl MembershipView {
             out.push(event(target, action));
         }
         out
+    }
+
+    /// What the `void` with this ID did, and to whom: a
+    /// [`ModAction::DeclaredVoid`] for each entry that is void because of
+    /// it. Not for those it only lists: another one had done it already, or
+    /// it can't be void.
+    pub fn undone_by(&self, void: &EntryId) -> Vec<(IdentityId, ModAction)> {
+        let n = self.graph().idx(void);
+        match n.and_then(|n| Some((n, self.checked_body(n)?))) {
+            Some((n, Body::Void(b))) => {
+                let all = b.entries.iter();
+                all.filter_map(|id| self.undone(n, id)).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The `void` that made the entry at `n` void, if one did.

@@ -293,8 +293,9 @@
 
     {#if cm && cm.hidden > 0}
       <p class="banner">
-        {cm.hidden === 1 ? '1 earlier message is' : `${cm.hidden} earlier messages are`} from before you could read
-        this channel, so they can't be shown.
+        {cm.hidden === 1 ? "1 earlier message can't" : `${cm.hidden} earlier messages can't`} be shown: this device has
+        no key for {cm.hidden === 1 ? 'it' : 'them'}. That's so for what was written before you could read this channel or
+        while you were out, and sometimes for what was written around then.
       </p>
     {/if}
     {#if channel && !channel.keys_ready && !out}

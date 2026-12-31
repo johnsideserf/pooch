@@ -107,6 +107,15 @@ pub struct Groups {
 }
 
 impl Groups {
+    /// Nothing may be judged again to say who was shut out when.
+    #[cfg(test)]
+    pub(crate) fn judge_nothing_again(&mut self, profile: &Profile) {
+        self.engine.set_config(Config {
+            most_judged: 0,
+            ..config_for(profile)
+        });
+    }
+
     /// Loads the profile's engine, or starts one.
     pub fn load(profile: &Profile) -> Result<Groups, CoreError> {
         let cfg = config_for(profile);

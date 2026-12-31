@@ -108,12 +108,15 @@ impl MembershipView {
             let id = graph.id(n);
             let done = moderation.remove(&id).unwrap_or_default();
             let mut say = |who: IdentityId, what: Happening, void: bool| {
-                if !servers.contains(&who) {
+                // (What the owner cancelled is always shown: whoever puts
+                // somebody on the list of servers mustn't hide it.)
+                let cancelled = void || matches!(what, Happening::DeclaredVoid { .. });
+                if cancelled || !servers.contains(&who) {
                     out.push(PeopleEvent {
                         id,
                         by: self.entries()[n].author_identity(),
                         who,
-                        ts: self.entries()[n].entry().ts,
+                        ts: done.first().map_or(self.entries()[n].entry().ts, |e| e.ts),
                         what,
                         void,
                     });

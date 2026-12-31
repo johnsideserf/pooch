@@ -622,6 +622,12 @@ impl HostCore {
         &mut self.groups
     }
 
+    /// As if the limit for judging the log again was used up already.
+    #[cfg(test)]
+    pub(crate) fn judge_nothing_again(&mut self) {
+        self.groups.judge_nothing_again(&self.profile);
+    }
+
     /// Lets go of the profile lock before a simulated restart.
     pub(crate) fn release_lock(&mut self) {
         self.profile.release_lock();

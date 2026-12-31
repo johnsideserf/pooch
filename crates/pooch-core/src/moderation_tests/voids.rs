@@ -230,6 +230,106 @@ fn from_join_hides_it_from_his_agents_after_a_new_invite() {
     });
 }
 
+/// Whoever comes back is only given keys as far as the server could work out
+/// what they were shut out of. Beyond the limit it gives too few, never what
+/// was written while they were out.
+#[test]
+fn beyond_the_limit_the_key_is_held_back() {
+    for (seed, limit) in [(1040, false), (1041, true)] {
+        let mut t = from_join(seed, &["bob", "carl"]);
+        let (general, carl) = (t.general, t.id("carl"));
+        t.core("owner").ban_member(carl, PLAIN).unwrap();
+        t.put_out("carl");
+        t.settle();
+        let during = t.say("bob", general, "about carl");
+        let ban = t.ban_of("carl");
+        t.void(&[ban]);
+        t.back("carl");
+        let hi = t.say("bob", general, "hi carl");
+        if limit {
+            t.c.host.judge_nothing_again();
+        }
+        t.c.link_device("phone", "carl").unwrap();
+        t.settle();
+        let after = t.say("bob", general, "hi phone");
+        assert!(!t.opens("phone", &during), "limit {limit}");
+        assert_eq!(t.opens("phone", &hi), !limit);
+        assert!(t.opens("phone", &after) && t.opens("carl", &hi));
+    }
+}
+
+/// Nobody can use up that limit against a newcomer: they were never in, so
+/// nothing can have shut them out. Here the channel was for some once, and a
+/// ban fell, so there would be something to work out.
+#[test]
+fn a_newcomer_never_comes_to_the_limit() {
+    let mut t = from_join(1042, &["bob", "carl"]);
+    let (bob, carl) = (t.id("bob"), t.id("carl"));
+    let board = t.core("owner").create_channel("board", true).unwrap();
+    t.core("owner")
+        .set_channel_members(board, &[bob], &[])
+        .unwrap();
+    t.settle();
+    t.core("owner").set_restricted(board, None).unwrap();
+    t.core("owner").ban_member(carl, PLAIN).unwrap();
+    t.put_out("carl");
+    t.settle();
+    let ban = t.ban_of("carl");
+    t.void(&[ban]);
+    t.back("carl");
+    let now = t.say("bob", board, "now");
+    t.c.host.judge_nothing_again();
+    let link = t.c.invite(None).unwrap();
+    t.c.join("dora", &link, None).unwrap();
+    t.settle();
+    // (Written in the epoch before she came: that much everybody is given.)
+    assert!(t.opens("dora", &now));
+}
+
+/// The report says what an entry cancelled, not what it listed: the second
+/// time that is nothing, and a role that took nothing away stays.
+#[test]
+fn the_report_names_only_what_was_cancelled() {
+    let mut t = town(1043, &["ann", "mo", "carl"]);
+    let (mo, carl) = (t.id("mo"), t.id("carl"));
+    // (Nobody had given Carl a role before.)
+    let up = t.core("ann").set_role(carl, Role::Mod);
+    up.unwrap();
+    t.settle();
+    let up = {
+        let view = t.c.host.store().membership();
+        let mut all = view.entries().iter().rev();
+        let is = |e: &&SignedEntry| {
+            let body = Body::decode(e.entry().kind, &e.entry().body);
+            matches!(body, Ok(Body::RoleSet(b)) if b.target == carl)
+        };
+        all.find(is).unwrap().id()
+    };
+    t.core("ann").ban_member(mo, PLAIN).unwrap();
+    t.put_out("mo");
+    t.settle();
+    let ban = t.ban_of("mo");
+    let first = t.void(&[up, ban]);
+    let second = t.void(&[ban]);
+    let changes = t.core("owner").my_changes();
+    let says = |id| {
+        let mut all = changes.iter();
+        all.find(|(c, _)| c.id == id)
+            .expect("listed")
+            .0
+            .what
+            .clone()
+    };
+    let who = |id: IdentityId| format!("member-{}", &id.to_hex()[..6]);
+    let ann = t.id("ann");
+    let want = format!("cancelled {}'s ban of {}", who(ann), who(mo));
+    assert_eq!(says(first), want);
+    assert_eq!(
+        says(second),
+        "cancelled something that didn't count any more"
+    );
+}
+
 /// Whoever keeps order sees it in their list, and whoever signed it in the
 /// list of what their devices did: that is where a stolen device's shows.
 #[test]

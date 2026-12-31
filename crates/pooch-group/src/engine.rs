@@ -51,6 +51,7 @@ use pooch_auth::{CommunityState, MembershipView, Past, Readers, Then};
 use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey};
 use pooch_log::{CommunityStore, LogStatus, Opened};
 use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
+use pooch_wire::dag::BitSet;
 use pooch_wire::envelope::{SealHeader, file_refs};
 use pooch_wire::file::FileRefs;
 use pooch_wire::{CommunityId, Entry, EntryId, IdentityId, LogId, SignedEntry};
@@ -95,6 +96,9 @@ pub struct Config {
     pub delay_ms: u64,
     /// Set on a server: grant history to joiners under this policy.
     pub history: Option<HistoryPolicy>,
+    /// How many entries may be judged again to say what somebody coming
+    /// back was shut out of ([`pooch_auth::MOST_JUDGED`]).
+    pub most_judged: usize,
 }
 
 impl Default for Config {
@@ -102,6 +106,7 @@ impl Default for Config {
         Config {
             delay_ms: DEFAULT_DELAY_MS,
             history: None,
+            most_judged: pooch_auth::MOST_JUDGED,
         }
     }
 }
@@ -1886,20 +1891,26 @@ impl Engine {
             .filter_map(|id| store.get(&id))
             .collect();
         // Without one of these nobody can have been shut out, whatever was
-        // known. (So nothing has to be judged again for a newcomer.)
+        // known, nor before anybody had let them in. (So nothing has to be
+        // judged again for a newcomer: what others did can't cost them keys.)
         let could = puts_out(view, &who, &channel);
+        let came = lets_in(view, &who);
+        let can_be_out = |past: &BitSet| {
+            could.iter().any(|n| past.contains(*n))
+                && (who.contains(&view.owner()) || came.iter().any(|n| past.contains(*n)))
+        };
         let heads: BTreeSet<&[EntryId]> =
             entries.iter().map(|e| &e.entry().auth_heads[..]).collect();
         let mut points: Vec<_> = heads
             .into_iter()
             .map(|heads| (view.closure(heads), heads))
-            .filter(|(past, _)| could.iter().any(|n| past.contains(*n)))
+            .filter(|(past, _)| can_be_out(past))
             .map(|(past, heads)| (past.len(), heads))
             .collect();
         // From small to large, or what was known then takes long to say:
         // somebody can cite old points in any order.
         points.sort_unstable();
-        let mut known = Then::new(view);
+        let mut known = Then::new(view, self.cfg.most_judged);
         let mut hidden: BTreeSet<&[EntryId]> = BTreeSet::new();
         for (_, heads) in points {
             let was_in = |n: usize| {
@@ -2504,6 +2515,16 @@ fn puts_out(view: &MembershipView, who: &[IdentityId], channel: &EntryId) -> Vec
             b.channel == *channel && b.members.is_some_and(|m| !m.contains(&who[0]))
         }
         _ => false,
+    };
+    let all = view.entries().iter().enumerate();
+    all.filter(|(_, e)| can(e)).map(|(n, _)| n).collect()
+}
+
+/// Every `member_add` of one of `who`, whether it counts or not.
+fn lets_in(view: &MembershipView, who: &[IdentityId]) -> Vec<usize> {
+    let can = |e: &SignedEntry| {
+        let body = Body::decode(e.entry().kind, &e.entry().body);
+        matches!(body, Ok(Body::MemberAdd(b)) if who.contains(&b.identity))
     };
     let all = view.entries().iter().enumerate();
     all.filter(|(_, e)| can(e)).map(|(n, _)| n).collect()

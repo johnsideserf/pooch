@@ -14,7 +14,7 @@ use crate::view::MembershipView;
 /// How many entries are judged again in all, before [`Then`] gives up: about
 /// a second. Along a line each is judged once, and a log of 1,000 can start
 /// over 200 times.
-const MOST: usize = 200_000;
+pub const MOST_JUDGED: usize = 200_000;
 
 /// [`MembershipView::as_of`] for many frontiers. Each view grows out of the
 /// last one if that is a part of it. So whoever has many to ask about should
@@ -24,6 +24,8 @@ pub struct Then<'a> {
     last: Option<(BitSet, MembershipView)>,
     /// How many entries were judged.
     judged: usize,
+    /// How many may be.
+    most: usize,
 }
 
 /// What [`Then::otherwise`] says.
@@ -40,12 +42,14 @@ pub enum Past<'a> {
 }
 
 impl<'a> Then<'a> {
-    /// About the past of `now`.
-    pub fn new(now: &'a MembershipView) -> Then<'a> {
+    /// About the past of `now`. `most`: after how many entries it gives up,
+    /// ordinarily [`MOST_JUDGED`].
+    pub fn new(now: &'a MembershipView, most: usize) -> Then<'a> {
         Then {
             now,
             last: None,
             judged: 0,
+            most,
         }
     }
 
@@ -64,7 +68,7 @@ impl<'a> Then<'a> {
         if !set.iter().any(fell) {
             return Past::AsNow;
         }
-        if self.judged >= MOST {
+        if self.judged >= self.most {
             return Past::TooMuch;
         }
         let entries = self.now.entries();
