@@ -11,45 +11,80 @@ use pooch_wire::dag::BitSet;
 use crate::Verdict;
 use crate::view::MembershipView;
 
+/// How many entries are judged again in all, before [`Then`] gives up: about
+/// a second. Along a line each is judged once, and a log of 1,000 can start
+/// over 200 times.
+const MOST: usize = 200_000;
+
 /// [`MembershipView::as_of`] for many frontiers. Each view grows out of the
-/// last one if that is a part of it, as it mostly is when somebody goes
-/// through a channel from old to new.
+/// last one if that is a part of it. So whoever has many to ask about should
+/// go from small to large: each one that doesn't fit starts from nothing.
 pub struct Then<'a> {
     now: &'a MembershipView,
     last: Option<(BitSet, MembershipView)>,
+    /// How many entries were judged.
+    judged: usize,
+}
+
+/// What [`Then::otherwise`] says.
+pub enum Past<'a> {
+    /// Nothing else than what is said about that point now
+    /// ([`MembershipView::state_at`]).
+    AsNow,
+    /// The log as whoever held only that resolves it.
+    Other(&'a MembershipView),
+    /// It may be something else, but too much was asked already. Points can
+    /// be chosen so that each takes as long as the whole log, and anybody
+    /// who can write a message can choose one.
+    TooMuch,
 }
 
 impl<'a> Then<'a> {
     /// About the past of `now`.
     pub fn new(now: &'a MembershipView) -> Then<'a> {
-        Then { now, last: None }
+        Then {
+            now,
+            last: None,
+            judged: 0,
+        }
     }
 
     /// The log as whoever held only `heads` and what they build on resolves
     /// it, if that can be anything else than what is said about it now.
     ///
-    /// `None` if every entry there counts today: each of them counted then
+    /// It can't if every entry there counts today: each of them counted then
     /// too, because whatever could have been against one of them counts as
-    /// well. ([`MembershipView::state_at`] has the answer then.) Also if
-    /// there is no such view. Heads that aren't here are left out.
-    pub fn otherwise(&mut self, heads: &[EntryId]) -> Option<&MembershipView> {
+    /// well. Heads that aren't here are left out.
+    pub fn otherwise(&mut self, heads: &[EntryId]) -> Past<'_> {
         let set = self.now.graph().closure_of_ids(heads);
         let fell = |n: usize| {
             let v = self.now.verdict_at(n);
             !matches!(v, Verdict::Valid | Verdict::Ignored)
         };
         if !set.iter().any(fell) {
-            return None;
+            return Past::AsNow;
+        }
+        if self.judged >= MOST {
+            return Past::TooMuch;
         }
         let entries = self.now.entries();
         let view = match self.last.take() {
             Some((had, view)) if had.is_subset(&set) => {
                 let new = set.iter().filter(|n| !had.contains(*n));
-                view.with(new.map(|n| entries[n].clone()))
+                let new: Vec<_> = new.map(|n| entries[n].clone()).collect();
+                self.judged += new.len();
+                view.with(new)
             }
-            _ => MembershipView::build(set.iter().map(|n| entries[n].clone()).collect()),
+            _ => {
+                let all: Vec<_> = set.iter().map(|n| entries[n].clone()).collect();
+                self.judged += all.len();
+                MembershipView::build(all)
+            }
         };
         self.last = view.ok().map(|v| (set, v));
-        self.last.as_ref().map(|(_, v)| v)
+        // (There always is one: the past of something is whole.)
+        self.last
+            .as_ref()
+            .map_or(Past::TooMuch, |(_, v)| Past::Other(v))
     }
 }

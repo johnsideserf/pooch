@@ -488,7 +488,11 @@ fn what_was_known_then_is_what_somebody_had() {
         for e in &log.entries {
             let heads = [e.id()];
             let real = view.as_of(&heads).expect("all there");
-            let other = then.otherwise(&heads);
+            let other = match then.otherwise(&heads) {
+                Past::AsNow => None,
+                Past::Other(v) => Some(v),
+                Past::TooMuch => panic!("{} entries", log.entries.len()),
+            };
             said[usize::from(other.is_some())] += 1;
             let state = other.map_or_else(|| view.state_at(&heads), MembershipView::state);
             assert_eq!(state, real.state(), "history {seed}");
@@ -500,6 +504,45 @@ fn what_was_known_then_is_what_somebody_had() {
         }
     }
     assert!(said.iter().all(|n| *n > 100), "{said:?}");
+}
+
+/// Messages can cite any old points in any order, and somebody can tie the
+/// membership log so that none of them is a part of the next. That has an
+/// end. Points along a line, asked in their order, never come to it.
+#[test]
+fn asking_what_was_known_then_has_an_end() {
+    let (mut log, owner, alice, bob, carol, head) = community();
+    let ban = log.ban(&bob, &carol, &[head]);
+    let start = log.void(&owner, &[ban], &[ban]);
+    let mut line = vec![start];
+    for i in 0..600 {
+        let on = *line.last().expect("one at least");
+        let name = Body::ProfileSet(ProfileSet {
+            name: format!("n{i}"),
+            avatar: None,
+        });
+        line.push(log.write(&alice, name, &[on]));
+    }
+    let end = *line.last().expect("one at least");
+    let apart = [
+        log.ban(&alice, &carol, &[end]),
+        log.ban(&bob, &carol, &[end]),
+    ];
+    let view = log.view();
+    let mut then = Then::new(&view);
+    for at in &line {
+        assert!(matches!(then.otherwise(&[*at]), Past::Other(_)));
+        // (Other heads, the same past.)
+        assert!(matches!(then.otherwise(&[start, *at]), Past::Other(_)));
+    }
+    let asked = (0..100_000).find(|n| {
+        let known = then.otherwise(&[apart[n % 2]]);
+        matches!(known, Past::TooMuch)
+    });
+    let asked = asked.expect("it goes on and on");
+    assert!((200..1_000).contains(&asked), "{asked}");
+    // And then it stays at that.
+    assert!(matches!(then.otherwise(&[start]), Past::TooMuch));
 }
 
 /// Somebody can come back with the role they had, and everybody sees why:

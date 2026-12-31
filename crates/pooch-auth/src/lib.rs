@@ -60,7 +60,7 @@ pub use sequencers::{seniority, sequencers};
 pub use state::{
     AgentInfo, ChannelInfo, CommunityState, MemberStatus, PendingBan, Profile, Readers,
 };
-pub use then::Then;
+pub use then::{Past, Then};
 pub use view::{DeviceFate, MembershipView, Verdict, ViewError};
 
 #[cfg(test)]

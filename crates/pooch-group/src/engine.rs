@@ -45,7 +45,7 @@ use openmls::prelude::{
     LeafNodeIndex, MlsGroup, ProcessedMessageContent, Proposal, Sender, StagedCommit,
 };
 use openmls_libcrux_crypto::CryptoProvider;
-use pooch_auth::{CommunityState, MembershipView, Readers, Then};
+use pooch_auth::{CommunityState, MembershipView, Past, Readers, Then};
 use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey};
 use pooch_log::{AGENT_LOOP_LIMIT, CommunityStore, LogStatus, Opened};
 use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
@@ -1726,34 +1726,56 @@ impl Engine {
                 Some(Readers::Restricted(list)) if !list.contains(identity)
             )
         };
-        let mut at: BTreeMap<Vec<EntryId>, bool> = BTreeMap::new();
         let mut keys: Vec<[u8; 32]> = Vec::new();
         let adds = adds_of(view, identity);
+        let entries: Vec<&SignedEntry> = store
+            .content_logs()
+            .iter()
+            .map(|l| l.id(store.community()))
+            .filter(|log| group_of(store, state, log) == Some(kind))
+            .flat_map(|log| store.display_order(&log).unwrap_or_default())
+            .filter_map(|id| store.get(&id))
+            .collect();
+        // Without one of these nobody can have been shut out, whatever was
+        // known. (So nothing has to be judged again for a newcomer.)
+        let could = puts_out(view, identity, &channel);
+        let heads: BTreeSet<&[EntryId]> =
+            entries.iter().map(|e| &e.entry().auth_heads[..]).collect();
+        let mut points: Vec<_> = heads
+            .into_iter()
+            .map(|heads| (view.closure(heads), heads))
+            .filter(|(past, _)| could.iter().any(|n| past.contains(*n)))
+            .map(|(past, heads)| (past.len(), heads))
+            .collect();
+        // From small to large, or what was known then takes long to say:
+        // somebody can cite old points in any order.
+        points.sort_unstable();
         let mut known = Then::new(view);
-        for l in store.content_logs() {
-            let log = l.id(store.community());
-            if group_of(store, state, &log) != Some(kind) {
-                continue;
+        let mut hidden: BTreeSet<&[EntryId]> = BTreeSet::new();
+        for (_, heads) in points {
+            let was_in = || {
+                let past = view.closure(heads);
+                adds.iter().any(|a| past.contains(*a))
+            };
+            let out = shut_out(&view.state_at(heads), &was_in)
+                || match known.otherwise(heads) {
+                    Past::AsNow => false,
+                    Past::Other(then) => {
+                        shut_out(&then.state(), &|| !adds_of(then, identity).is_empty())
+                    }
+                    // Rather a key too few than one too many.
+                    Past::TooMuch => true,
+                };
+            if out {
+                hidden.insert(heads);
             }
-            for id in store.display_order(&log).unwrap_or_default() {
-                let Some(e) = store.get(&id) else { continue };
-                let heads = &e.entry().auth_heads;
-                let out = *at.entry(heads.clone()).or_insert_with(|| {
-                    let was_in = || {
-                        let past = view.closure(heads);
-                        adds.iter().any(|a| past.contains(*a))
-                    };
-                    shut_out(&view.state_at(heads), &was_in)
-                        || known.otherwise(heads).is_some_and(|then| {
-                            shut_out(&then.state(), &|| !adds_of(then, identity).is_empty())
-                        })
-                });
-                if out
-                    && let Some(k) = self.key_for(store, e)
-                    && !keys.contains(&k)
-                {
-                    keys.push(k);
-                }
+        }
+        for e in entries {
+            if hidden.contains(&e.entry().auth_heads[..])
+                && let Some(k) = self.key_for(store, e)
+                && !keys.contains(&k)
+            {
+                keys.push(k);
             }
         }
         keys
@@ -2263,6 +2285,22 @@ fn order(rec: &CommitRec) -> Body {
 /// back (spike 10) joined when they came back.
 fn joined_node(view: &MembershipView, identity: &IdentityId) -> Option<usize> {
     adds_of(view, identity).last().copied()
+}
+
+/// Every entry that can have shut `identity` out of the channel, whether it
+/// counts or not: bans and removals of them, and lists of readers without
+/// them.
+fn puts_out(view: &MembershipView, identity: &IdentityId, channel: &EntryId) -> Vec<usize> {
+    let can = |e: &SignedEntry| match Body::decode(e.entry().kind, &e.entry().body) {
+        Ok(Body::Ban(b)) => b.target == *identity,
+        Ok(Body::MemberRemove(b)) => b.target == *identity,
+        Ok(Body::ChannelMembers(b)) => {
+            b.channel == *channel && b.members.is_some_and(|m| !m.contains(identity))
+        }
+        _ => false,
+    };
+    let all = view.entries().iter().enumerate();
+    all.filter(|(_, e)| can(e)).map(|(n, _)| n).collect()
 }
 
 /// Every effective add of `identity`, in topological order. Empty for the
