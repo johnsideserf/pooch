@@ -141,12 +141,14 @@ in the ban (sim test `rejoin_after_ban`).
 - Signed by a device that was valid in its identity for somebody who has seen
   the statement's own membership heads and no more, of an identity that is a
   sequencer at `y`. So a device that states something can't be made never to
-  have been there by an entry that is dated back.
+  have been there by an entry that is dated back. "At `y`" means once `y`
+  counts: whoever it puts out isn't asked about it.
 - Only once all of those heads are here. Until then a statement is set aside,
   and says and proves nothing, as if it hadn't arrived. So it doesn't matter in
   which order somebody gets entries and statements: with the same ones they
-  come to the same. (Of each chain at most 64 are set aside. The others are
-  asked for again.)
+  come to the same, as long as nothing had to go for want of room ("Any number
+  of logs"). (Of each signer the last 64 are set aside, up to 4 MiB, and only
+  in memory. The others are asked for again. A device keeps its own on disk.)
 - Not from an identity with a **forked** chain: two statements with one
   number, or a later statement that drops a head an earlier one listed
   (spike 2's `SameSeq` and `Rollback`). It counts for nothing then, with all
@@ -216,7 +218,7 @@ statement *means* is as it was; how it is signed, sent and stored changed:
   connection, a whole one that was asked for, and a fork proof, which holds
   two. The parts name the hash of the whole message, come in any order, and
   are looked at only once all are there and the hash is right. Unfinished
-  messages are limited to 4 per peer, and to 4 MiB (64 MiB from the
+  messages are limited to 4 per peer, and to 4 MiB (16 MiB from the
   community's own server).
 - **In memory a list that is the same in many statements is there once.**
 
@@ -229,32 +231,52 @@ logs somebody spreads them over: see "Loose ends in channels" in the
 
 **How much of it is taken and kept**. Anybody can make up logs:
 
-- A statement by anybody but the community's server may list 1,000 logs that
-  this node doesn't have. An honest admin lists only what they hold, and what
-  is missing here arrives sooner or later; then it is asked for again. The
-  server may list twice as many as are here and 10,000 more, because somebody
-  who just joined has none, and must hear the server's word before they can
-  write. The same goes for what is read back from disk.
-- The kept statements of one signer count as long as their lists are
-  together, with 2,000 more for each: 32 million for the server (2,000
-  membership changes with 3,000 threads from the start, or 8,000 in a small
-  community) and 4 million for anybody else. The larger number is for whoever
-  was ever on the server list, so what a replaced server had stated stays.
-- Over that, pairs that nothing depends on go first: those between which
-  nobody was put out (joins, names, channels). The
-  boundary of a ban, a removal, a removed device or a paused agent goes only
-  if even those are too many together, and then the newest of whoever signed
-  the most. That is normally the busiest honest moderator: if somebody else
-  makes the lists long enough (over 100,000 threads, about two weeks of all
-  that one person may write), the newest bans of that moderator lose their
-  boundary first. A cut-off has at most two statements on a chain, so there is
-  room for 2,000 with 3,000 threads and 8,000 in a small community. Whoever
-  signs one pays for it at the server's door.
-- What a signer had stated in a boundary that had to go stays undecided on
-  their part, also after a restart. Otherwise they could put another pair in
-  its place that says something else.
-- One statement may list 32,000 entries that this node doesn't have (1 MB),
-  unless it is by the server. What is written to disk at once is split.
+- A statement by anybody who never was a server may list 1,000 logs that this
+  node doesn't have, and 32,000 entries that aren't in the log it lists them
+  for. An honest admin lists only what they hold, and what is missing here
+  arrives sooner or later; then it is asked for again. A server may list twice
+  as many logs as are here and 10,000 more, because somebody who just joined
+  has none, and must hear the server's word before they can write. Whoever was
+  on the server list once counts as a server here for good, so what was taken
+  once is taken again after a restart.
+- No list may take more than 4 MB (about 55,000 logs), whoever signed it. So
+  it can always be written to disk. What is written at once is split.
+- **There is one limit in bytes for everything that is kept of a signer**: the
+  lists in memory and on disk, open comparisons and what is set aside. It is
+  144 MiB for whoever ever was a server and 24 MiB for anybody else, and all of
+  those others together get 52 MiB.
+- An honest server needs about 28 kB for each change of the membership, with
+  100 channels in which something was written since the last one: room for
+  5,000. We expect 200 people to make some 4,000 in three years. 3,000 threads
+  besides add 48 kB to each, and then there is room for 2,000.
+- Over the limit, pairs that nothing depends on go first: those between which
+  nobody was put out (joins, names, channels). Then the boundaries of a ban, a
+  removal, a removed device or a paused agent go, the newest first of whoever
+  signed the most of them. That is normally the busiest honest moderator. What
+  a device stated that was taken away since goes before the others'. If all of
+  that isn't enough, the signer has no word left at all.
+- **Whatever a signer had said in something that had to go is undecided on
+  their part, for good.** That is written down, so it is the same after a
+  restart. They aren't skipped: otherwise the next one would be asked, who may
+  say "before".
+- The same goes for a statement that is refused for its length, or set aside
+  beyond the limit: its number is written down, and until that one or a later
+  one of the device is here, the signer is undecided about whatever the device
+  would say nothing about.
+- If all who never were a server take too much together, whoever takes the most
+  is cut down first. So many of them can leave an honest admin only an equal
+  part: with 40 of them 1.3 MiB, about 45 changes. That matters for what was
+  stated while the server was away.
+
+Measured in a release build, at the peak and beside the 11 MB that the same
+program takes without it, with statements made to be as large as possible:
+
+| Who | While they come in | After a restart |
+|---|---|---|
+| One admin | 43 MB | 23 MB |
+| 5, 6 or 40 admins together | 97 MB, once 143 MB for a moment | 52 MB |
+| The server | 241 MB | 104 MB |
+
 - To see whether a later statement drops what an earlier one listed, each log
   is compared by itself, so what is missing in one hides nothing in another.
   If it can't be told for a log yet, that log is looked at again when the
@@ -459,22 +481,32 @@ so B's order still decides.
   change. Every 25 ticks (1.25 s) one hash over all their IDs and one over
   the heads of all logs go to everybody; the lists follow only where those
   differ.
-- **What is kept of a signer is capped** ("Any number of logs"). A sequencer
-  that fabricates membership churn to exceed it loses pairs. Entries around a
-  ban or a removed device then still count, unless there are thousands of
-  those too. In memory an ID takes 32 bytes, and lists are shared only while
-  they are the same. So the cap is up to 1 GB for the server and 128 MB for
-  each admin, and the 65 newest statements of each device aren't counted.
-  Whoever keeps naming entries that nobody has makes the open comparisons
-  grow as well: by one of about 180 bytes for each such log in each
-  statement, so up to some 360 MB more for an admin and eight times that for
-  the server. They used to be cut off at 256, but that hid forks. If
-  two devices hold different statements of somebody who is over the cap, they
-  can keep different ones.
+- **What is kept of a signer is limited** ("Any number of logs"). Whoever
+  makes up more than that loses their own word: on some cut-offs, or on all.
+  Late entries around these then stay pending for good on that device, if
+  nobody earlier in the order has decided about them. Two devices that got the
+  statements in another order can let go of different ones. Then one can say
+  "undecided" where the other has an answer, but never the opposite.
+- **A server that is started before the owner has listed it** must not be
+  restarted before that. It has to state something, because nobody sends
+  anything until they have heard it, but nobody keeps that. After a restart it
+  waits for one of its statements to come back, for good, and nobody can write.
+  Today a community is founded with its server on the list. Founding one across
+  two machines needs an answer to this first: numbers that count only once the
+  server is listed would be used twice and look like a fork.
+- **An admin can make others admins,** so a few invited accounts have all the
+  room there is for whoever never was a server.
+- **Whoever has a device of an honest signer can use up that one's room,** and
+  so their word. What the device stated goes first once it is taken away, but
+  if everything had to go before that, it stays so.
+- **A list of over 4 MB is never taken,** so an honest server with more than
+  about 55,000 logs could state nothing any more, and nobody could write.
 - **An entry that the server first listed together with a cut-off** (0.15 s
   apart) is a tie on the server's chain. The admins' statements are asked
-  then. An admin with a modified app who names a made-up message can leave such
-  an entry pending for good.
+  then. If it was accepted on one admin's word alone and that admin later
+  contradicts themselves, it counts as after the cut-off, not as pending
+  (never the other way round). An admin with a modified app who names a
+  made-up message can leave such an entry pending for good.
 - **Old profiles are not migrated.** The host used a separate statement
   key before; spike 8 signs with the device key and ignores the old file.
   Sync version 2 doesn't talk to spike 7 nodes, nor version 3 to 2, and
@@ -482,9 +514,10 @@ so B's order still decides.
 - **A signer that lost statements and entries can still look like a liar,** if
   somebody who has a later statement of it connects only after it went on. The
   same goes for an old copy of a server's folder that is simply started. Only
-  going on as a new device is safe then, and it should fetch the old
-  statements before it signs: if it first states a stop without a message that
-  the old one had before it, that message counts as after the stop.
+  going on as a new device is safe then, and it has to fetch the old
+  statements, and the entries that they list, before it signs: if it first
+  states a stop without a message that the old one had before it, that message
+  counts as after the stop.
 - **If the only copy of a server's last statement is gone,** so that nobody can
   bring it one back, it signs nothing on that chain any more (it can't know
   what it listed). Going on as a new device ends that. For an owner or admin

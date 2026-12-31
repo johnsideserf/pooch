@@ -260,6 +260,165 @@ fn many_long_statements_are_written_in_parts() {
     assert_eq!(profile.statements_kept(), before + 18);
 }
 
+/// What a statement names, `many` renamings of the owner's, each under 1,000
+/// made-up logs: more than a write may have.
+#[test]
+fn no_single_list_ends_hosting() {
+    use pooch_wire::body::{Body, ProfileSet};
+    use pooch_wire::statement::{HeadsStatement, LogHeads};
+    use pooch_wire::{Entry, Hash};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = MemCommunity::new(dir.path(), "pack", 10).unwrap();
+    let host_dir = c.host_dir.clone();
+    let owner = c.node("owner").unwrap().core.profile();
+    let (id, device) = (
+        owner.config.identity_id().unwrap(),
+        owner.device.duplicate(),
+    );
+    drop(c);
+    let (mut profile, mut store) = pooch_core::profile::Profile::open(&host_dir).unwrap();
+    let community = store.community();
+    let mut known = store.heads(&community);
+    for seq in 0..2_100 {
+        let body = Body::ProfileSet(ProfileSet {
+            name: format!("Ana {seq}"),
+            avatar: None,
+        });
+        let e = Entry {
+            community,
+            log: community,
+            kind: body.kind(),
+            author: id,
+            seq: 1_000 + seq,
+            parents: known[known.len() - 1..].to_vec(),
+            ts: 1_766_000_000_000 + seq,
+            body: body.encode(),
+            ..Entry::default()
+        }
+        .sign(&device);
+        store.insert(e.bytes()).unwrap();
+        known.push(e.id());
+    }
+    let mut logs: Vec<LogHeads> = (0..999_u32)
+        .map(|n| {
+            let mut b = [9; 32];
+            b[..4].copy_from_slice(&n.to_be_bytes());
+            let heads = known.clone();
+            LogHeads {
+                log: Hash(b),
+                heads,
+            }
+        })
+        .collect();
+    logs.push(LogHeads {
+        log: community,
+        heads: store.heads(&community),
+    });
+    store.enable_statement_journal();
+    store.add_statement(HeadsStatement::sign(&device, community, id, 1, None, logs));
+    let changes = store.take_statement_changes();
+    profile.persist_statements(changes).unwrap();
+}
+
+/// The host gets a statement that lists too much and refuses it. It still
+/// knows that there is one after a start, and also whose word is gone.
+#[test]
+fn what_wasnt_taken_in_is_known_after_a_start() {
+    use pooch_log::{StatementAdded, StatementChange};
+    use pooch_sync::{Message, NodeConfig, Role, SyncNode};
+    use pooch_transport::{MAX_FRAME, PeerId};
+    use pooch_wire::Hash;
+    use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = MemCommunity::new(dir.path(), "pack", 12).unwrap();
+    let host_dir = c.host_dir.clone();
+    let owner = c.node("owner").unwrap().core.profile();
+    let id = owner.config.identity_id().unwrap();
+    let device = owner.device.duplicate();
+    drop(c);
+    let (mut profile, mut store) = pooch_core::profile::Profile::open(&host_dir).unwrap();
+    let community = store.community();
+    let row = |log, heads| LogHeads { log, heads };
+    let mut logs = vec![row(community, store.heads(&community))];
+    logs.extend((0..1_001_u32).map(|n| {
+        let mut b = [9; 32];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        row(Hash(b), vec![Hash(b)])
+    }));
+    let s = HeadsStatement::sign(&device, community, id, 1, None, logs);
+    store.enable_statement_journal();
+    let me = profile.config.identity_id().unwrap();
+    let cfg = NodeConfig::server(me, profile.device.duplicate());
+    let (mut node, peer) = (SyncNode::from_store(cfg, store), PeerId([5; 32]));
+    node.peer_up(peer);
+    let (role, direct) = (Role::Member, false);
+    let hello = Message::Hello {
+        community,
+        role,
+        direct,
+    };
+    node.handle_frame(peer, &hello.encode());
+    let whole = Message::Statement(Box::new(StatementDelta::new(&s, None))).encode();
+    let of = pooch_crypto::hash_blake3(&whole);
+    let pieces: Vec<&[u8]> = whole.chunks(MAX_FRAME - 64).collect();
+    for (at, bytes) in pieces.iter().enumerate() {
+        let part = Message::Part {
+            of,
+            at: at as u32,
+            count: pieces.len() as u32,
+            bytes: bytes.to_vec(),
+        };
+        node.handle_frame(peer, &part.encode());
+    }
+    assert!(!node.store().has_statement(&s.id()));
+    let changes = node.take_statement_changes();
+    profile.persist_statements(changes).unwrap();
+    drop((node, profile));
+    let open = || pooch_core::profile::Profile::open(&host_dir).unwrap();
+    let (mut profile, store) = open();
+    assert_eq!(store.missed_statement(&s.chain()), Some(1));
+    // Everything that the owner had said was too much.
+    let gone = StatementChange::Forgotten(id, None);
+    profile.persist_statements(vec![gone]).unwrap();
+    drop((profile, store));
+    let (_, mut store) = open();
+    let logs = vec![row(community, store.heads(&community))];
+    let s = HeadsStatement::sign(&device, community, id, 1, None, logs);
+    assert_eq!(store.add_statement(s), StatementAdded::Known);
+}
+
+/// If the number of its last statement couldn't be written, it isn't taken
+/// for written.
+#[test]
+fn a_number_that_wasnt_written_is_written_the_next_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = MemCommunity::new(dir.path(), "pack", 32).unwrap();
+    c.settle(1000).unwrap();
+    let host_dir = c.host_dir.clone();
+    drop(c);
+    let (mut profile, store) = pooch_core::profile::Profile::open(&host_dir).unwrap();
+    // As if it had never signed any.
+    profile.config.stated = pooch_core::profile::Stated::default();
+    profile.save_config().unwrap();
+    let me = profile.config.identity_id().unwrap();
+    let cfg = pooch_sync::NodeConfig::server(me, profile.device.duplicate());
+    let mut node = pooch_sync::SyncNode::from_store(cfg, store);
+    (1..50).for_each(|now| node.tick(now));
+    let last = node.last_statement().unwrap().seq;
+    // Something is in the way for a moment.
+    let [file, aside] = ["profile.json", "profile.aside"].map(|f| host_dir.join(f));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    assert!(profile.note_stated(&node).is_err());
+    std::fs::remove_dir_all(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    profile.note_stated(&node).unwrap();
+    drop((node, profile));
+    let (profile, _) = pooch_core::profile::Profile::open(&host_dir).unwrap();
+    let upto = profile.config.stated.upto;
+    assert!(upto >= last, "{upto} after {last}");
+}
+
 /// The host's file of statements is gone, and the first who comes back has
 /// only older ones. It doesn't use a number again that somebody else has.
 #[test]

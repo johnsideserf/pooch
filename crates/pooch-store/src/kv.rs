@@ -289,7 +289,14 @@ impl KvStore {
         self.file_len += buf.len() as u64;
         apply(&mut self.map, ops);
         self.live = self.map.iter().map(|(k, v)| size(k, v)).sum();
-        if self.file_len > COMPACT_MIN && self.file_len > 4 * self.live {
+        self.compact_over(4)
+    }
+
+    /// Writes the file anew if it is more than `times` as long as what is
+    /// live. That happens by itself at four times. A file that is large is
+    /// read as a whole when it is opened, so a smaller number saves memory.
+    pub fn compact_over(&mut self, times: u64) -> Result<(), StoreError> {
+        if self.file_len > COMPACT_MIN && self.file_len > times * self.live {
             self.compact()?;
         }
         Ok(())
@@ -388,6 +395,24 @@ pub fn apply_ops(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asked to, it keeps the file closer to what is live, and loses nothing.
+    #[test]
+    fn a_file_is_written_anew_when_asked() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        let value = |n: u8| vec![n; 1 << 20];
+        for n in 0..3 {
+            kv.commit(vec![KvOp::Put(b"a".to_vec(), value(n))]).unwrap();
+        }
+        assert!(kv.file_len() > 3 << 20);
+        kv.compact_over(2).unwrap();
+        assert!(kv.file_len() < 2 << 20);
+        drop(kv);
+        let (kv, repair) = KvStore::open(&p).unwrap();
+        assert!(repair.is_none());
+        assert_eq!(kv.map()[&b"a"[..]], value(2));
+    }
 
     fn put(k: &str, v: &str) -> KvOp {
         KvOp::Put(k.as_bytes().to_vec(), v.as_bytes().to_vec())

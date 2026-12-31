@@ -26,6 +26,17 @@ impl MembershipView {
         !self.effective_matching(listed).is_empty()
     }
 
+    /// Everybody of whom [`MembershipView::was_server`] is true.
+    pub fn ever_servers(&self) -> BTreeSet<IdentityId> {
+        let lists = self.effective_matching(|b| matches!(b, Body::ServerList(_)));
+        let lists = lists.into_iter().filter_map(|n| self.checked_body(n));
+        let of = |b: &Body| match b {
+            Body::ServerList(l) => l.servers.clone(),
+            _ => Vec::new(),
+        };
+        lists.flat_map(of).collect()
+    }
+
     /// Whether `identity` could ever say something about the order: it was on
     /// the server list, an admin or the owner at any time, by what counts
     /// here.

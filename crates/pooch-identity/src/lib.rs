@@ -698,11 +698,11 @@ impl Identities {
     }
 
     /// Whether `device` was one of `identity`'s for whoever has seen `set`
-    /// and no more, if that is plain from here. Then it never changes, whatever
-    /// arrives later: a removal is judged by its own past alone, and an
-    /// addition can only stop counting. `None` if somebody has to look at the
-    /// log as it was then: after a recovery, or if an addition may have
-    /// stopped counting.
+    /// and no more, if that is plain from what is known now. `None` if it has
+    /// to be worked out ([`Identities::stood`]): after a recovery, or if an
+    /// addition may have stopped counting. (One can also start to count, if
+    /// somebody else had claimed the key first and that claim falls. That
+    /// gives a device a word that it didn't have, and takes none away.)
     pub fn stood_in(
         &self,
         graph: &CausalGraph,
@@ -722,6 +722,32 @@ impl Identities {
         let removals = self.removals(identity, device);
         let gone = removals.iter().any(|n| set.contains(*n));
         gone.then_some(false)
+    }
+
+    /// The same, worked out from the chain entries in `set` alone: those of
+    /// `identity`, and of whoever shares a key with it. What arrives later
+    /// never changes that.
+    pub fn stood(
+        &self,
+        graph: &CausalGraph,
+        identity: &IdentityId,
+        device: &PublicKey,
+        set: &BitSet,
+    ) -> bool {
+        let (groups, _) = self.ops.groups(set, |id| id == identity);
+        // What its own past says about a removal is known for all that are
+        // here, so nothing is added to this.
+        let mut settled = self.settled.clone();
+        let mut counts = BitSet::default();
+        for nodes in &groups {
+            let group = Anew::new(graph, &self.ops, &self.recs, nodes);
+            for (n, verdict) in group.resolve(set, &mut settled) {
+                put(&mut counts, n, verdict.is_ok());
+            }
+        }
+        let last = self.recs.last(identity, set);
+        let (who, ops) = ((identity, device), &self.ops);
+        recovery::current((graph, ops), &last, who, set, &counts, None)
     }
 
     /// Every identity with an effective genesis, sorted.

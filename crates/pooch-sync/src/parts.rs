@@ -21,8 +21,9 @@ const UNFINISHED: usize = 4;
 /// Most bytes in unfinished messages from anybody but the server: the list
 /// of about 60,000 logs.
 pub(crate) const FROM_ANYBODY: usize = 4 << 20;
-/// The same for what the community's server sends.
-pub(crate) const FROM_THE_SERVER: usize = 64 << 20;
+/// The same for what the community's server sends: a fork proof holds two
+/// statements, and nobody keeps a longer one.
+pub(crate) const FROM_THE_SERVER: usize = 16 << 20;
 
 /// `bytes`, an encoded message, as parts that each fit `max_frame`.
 pub(crate) fn split(bytes: &[u8], max_frame: usize) -> Vec<Message> {

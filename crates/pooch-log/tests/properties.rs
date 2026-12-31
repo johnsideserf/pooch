@@ -471,6 +471,7 @@ proptest! {
             match c {
                 StatementChange::Keep(d) => disk.insert(d.id(), d.encode()),
                 StatementChange::Drop(id) => disk.remove(&id),
+                other => panic!("nothing had to go: {other:?}"),
             };
         }
         let kept = disk.values().map(|b| StatementDelta::decode(b).unwrap());

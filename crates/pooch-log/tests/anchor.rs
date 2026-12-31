@@ -279,6 +279,7 @@ fn many_statements_that_name_many_logs_take_little_room() {
             match change {
                 StatementChange::Keep(d) => kept.insert(d.id(), d.encode()),
                 StatementChange::Drop(id) => kept.remove(&id),
+                other => panic!("nothing had to go: {other:?}"),
             };
         }
     }
@@ -324,6 +325,7 @@ fn durable_statements_survive_a_restart() {
         match change {
             StatementChange::Keep(s) => kept.push(*s),
             StatementChange::Drop(id) => kept.retain(|s| s.id() != id),
+            other => panic!("nothing had to go: {other:?}"),
         }
     }
     let mut kept_ids: Vec<Hash> = kept.iter().map(StatementDelta::id).collect();

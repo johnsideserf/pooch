@@ -102,7 +102,8 @@ pub fn read_logs(d: &mut Dec<'_>) -> Result<Vec<LogHeads>, WireError> {
     let logs = d.list(|d| {
         d.array_of(2)?;
         let log = d.hash()?;
-        let heads = d.hash_set()?;
+        let mut heads = d.hash_set()?;
+        heads.shrink_to_fit();
         Ok(LogHeads { log, heads })
     })?;
     if logs.windows(2).all(|w| w[0].log < w[1].log) {
@@ -129,6 +130,11 @@ fn list_hash(logs: &[Arc<LogHeads>]) -> Hash {
     e.array(2).str(HEADS_LIST_CONTEXT);
     write_logs(&mut e, logs);
     hash_blake3(&e.into_bytes())
+}
+
+/// About how many bytes `logs` takes in an encoding.
+fn written(logs: &[Arc<LogHeads>]) -> usize {
+    logs.iter().map(|l| 40 + 34 * l.heads.len()).sum()
 }
 
 /// The heads that `logs` names for `log`.
@@ -213,6 +219,11 @@ impl HeadsStatement {
     /// The heads listed for `log` (empty if the log is not listed).
     pub fn heads_of(&self, log: &LogId) -> &[EntryId] {
         find(&self.logs, log).map_or(&[], |l| l.heads.as_slice())
+    }
+
+    /// About how many bytes its list takes, sent whole.
+    pub fn list_bytes(&self) -> usize {
+        written(&self.logs)
     }
 
     /// A content hash identifying this statement: BLAKE3 of everything but
@@ -310,6 +321,16 @@ impl StatementDelta {
         self.base
     }
 
+    /// Who signed it.
+    pub fn signer(&self) -> IdentityId {
+        self.statement.signer
+    }
+
+    /// About how many bytes the list takes that it is sent and stored with.
+    pub fn list_bytes(&self) -> usize {
+        written(&self.statement.logs)
+    }
+
     /// Its place in its chain.
     pub fn seq(&self) -> u64 {
         self.statement.seq
@@ -334,6 +355,7 @@ impl StatementDelta {
             s.logs = b.logs.iter().filter(same).cloned().collect();
             s.logs.extend(new);
             s.logs.sort_by_key(|l| l.log);
+            s.logs.shrink_to_fit();
         }
         (list_hash(&s.logs) == s.list).then_some(s)
     }

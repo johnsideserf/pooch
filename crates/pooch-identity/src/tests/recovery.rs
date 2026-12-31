@@ -637,6 +637,45 @@ fn random_histories_have_the_same_answers_as_the_plain_way() {
     }
 }
 
+/// Whether a device was one by then is worked out from the chain alone. That
+/// says the same as the log of somebody who has seen no more than that.
+#[test]
+fn whoever_stood_by_then_is_worked_out_from_the_chain() {
+    let cases = std::env::var("PROPTEST_CASES").ok();
+    let cases = cases.and_then(|c| c.parse().ok()).unwrap_or(300);
+    let (mut yes, mut changed) = (0, 0);
+    for seed in 1..=cases {
+        let log = history(seed);
+        let ids = log.resolve();
+        let mut dice = Dice(seed | 1);
+        for _ in 0..4 {
+            let heads: Vec<usize> = (0..2).map(|_| dice.roll(log.entries.len())).collect();
+            let set = log.graph.closure(&heads);
+            let mut then = Log::default();
+            for n in set.iter() {
+                then.push(log.entries[n].clone());
+            }
+            let (old, all) = (
+                then.resolve(),
+                then.graph.closure_of_ids(&then.graph.heads()),
+            );
+            for who in log.entries[1..3].iter().map(SignedEntry::id) {
+                for d in [10, 11, 12, 13, 20, 21].map(|n| key(n).public()) {
+                    let was = old.device_valid_in(&then.graph, &who, &d, &all);
+                    assert_eq!(ids.stood(&log.graph, &who, &d, &set), was, "seed {seed}");
+                    yes += u32::from(was);
+                    let now = ids.device_valid_in(&log.graph, &who, &d, &set);
+                    changed += u32::from(was != now);
+                    if let Some(plain) = ids.stood_in(&log.graph, &who, &d, &set) {
+                        assert!(plain || !was, "seed {seed}: it had its word");
+                    }
+                }
+            }
+        }
+    }
+    assert!(yes > 500 && changed > 5, "{yes}, {changed}");
+}
+
 /// A long, hostile chain doesn't make a recovery slow: neither what the
 /// phone did before, nor what it adds afterwards.
 #[test]

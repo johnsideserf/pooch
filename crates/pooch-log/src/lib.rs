@@ -38,7 +38,9 @@ mod error;
 mod store;
 mod views;
 
-pub use anchor::{Side, StatementAdded, StatementChange, StatementFork, StatementForkKind};
+pub use anchor::{
+    Chain, Side, StatementAdded, StatementChange, StatementFork, StatementForkKind, StatementLimits,
+};
 pub use approval::{
     ApprovalState, ApprovalView, MAX_APPROVERS, MAX_SUMMARY_CHARS, request_rule, response_rule,
 };

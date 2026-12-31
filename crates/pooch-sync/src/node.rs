@@ -560,6 +560,9 @@ pub struct SyncNode {
 pub const GRACE: u64 = 200;
 /// Most IDs remembered in `turned_away`.
 const MAX_TURNED_AWAY: usize = 10_000;
+/// Bytes of the lists in the server's last statements that are watched for
+/// forks. In a community with 3,000 threads all 64 of them fit.
+const MAX_STATED: usize = 16 << 20;
 /// Ticks that a signer waits after it lost statements and got one back (5 s,
 /// four rounds). It may have lost entries as well. If it went on without a
 /// later statement, and what that one lists, it would drop what it had
@@ -619,11 +622,12 @@ impl SyncNode {
     }
 
     /// A node over an existing store.
-    pub fn from_store(cfg: NodeConfig, store: CommunityStore) -> SyncNode {
+    pub fn from_store(cfg: NodeConfig, mut store: CommunityStore) -> SyncNode {
         // Once is enough: what this node signs from now on lists only what
         // it holds, and what others bring is looked at when it comes
         // (`book_statement`).
         let me = cfg.signer.as_ref().map(|s| s.key.public());
+        me.into_iter().for_each(|me| store.signs_with(me));
         let mine = || store.statements().filter(|s| Some(s.device) == me);
         let last = mine().map(|s| s.seq).max().unwrap_or(0);
         let stated = cfg.stated;
@@ -2650,15 +2654,12 @@ impl SyncNode {
             }
             return;
         }
-        let kept = matches!(
-            self.store.add_statement(s.clone()),
-            StatementAdded::Kept | StatementAdded::Held
-        );
-        // A server states its view for fork detection (spike 2) even when
-        // it is not a sequencer (then nobody anchors on it); anyone else
-        // only speaks as a sequencer.
-        if !kept && self.cfg.role != Role::Server {
-            return;
+        match self.store.add_statement(s.clone()) {
+            StatementAdded::Kept | StatementAdded::Held => {}
+            // A server states its view even if nobody listed it (then nobody
+            // anchors on it): until it was heard, nobody sends anything.
+            _ if self.cfg.role == Role::Server => {}
+            _ => return,
         }
         self.stmt_seq = seq;
         self.stats.statements_signed += 1;
@@ -2818,7 +2819,9 @@ impl SyncNode {
             p.sent_statements.insert(id);
         }
         if self.store.lists_too_much(&s) {
-            // Perhaps not any more, once this node has more of the logs.
+            // Perhaps not any more, once this node has more of the logs. The
+            // store notes that there is one.
+            self.store.add_statement(s);
             self.wanted_statements.remove(&id);
             self.skip_statement(id);
             return;
@@ -2864,7 +2867,15 @@ impl SyncNode {
             );
         }
         self.statements.insert(k, s.clone());
-        while self.statements.len() > self.cfg.limits.max_statements {
+        let bytes = |n: &Self| {
+            n.statements
+                .values()
+                .map(HeadsStatement::list_bytes)
+                .sum::<usize>()
+        };
+        while self.statements.len() > self.cfg.limits.max_statements
+            || (self.statements.len() > 2 && bytes(self) > MAX_STATED)
+        {
             self.statements.pop_first();
         }
         // Check against the neighbours in seq order; monotonicity is

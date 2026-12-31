@@ -11,16 +11,20 @@
 mod common;
 
 use common::*;
-use pooch_log::{CommunityStore, EntryStatus, Side, StatementAdded};
+use pooch_log::{
+    CommunityStore, EntryStatus, Side, StatementAdded, StatementChange, StatementLimits,
+};
 use pooch_wire::body::*;
 use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
 use pooch_wire::{EntryId, Hash};
 use proptest::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Theft {
     w: World,
     ch: EntryId,
     owner: Person,
+    alice: Person,
     server: Person,
     /// Other devices of the server, not added yet: one whose key sorts
     /// below its first one, and one above.
@@ -41,7 +45,7 @@ fn dup(p: &Person) -> Person {
 }
 
 fn theft() -> Theft {
-    let (mut w, owner, _alice, _bob, carol, ch) = community();
+    let (mut w, owner, alice, _bob, carol, ch) = community();
     let server = w.identity(90, &[ch]);
     let joined = w.add(&owner, &server, &[server.id]);
     let servers = vec![server.id];
@@ -59,6 +63,7 @@ fn theft() -> Theft {
         w,
         ch,
         owner,
+        alice,
         server,
         others: [below, above],
         carol,
@@ -122,6 +127,62 @@ impl Theft {
         self.w.store.statement_forks().len()
     }
 
+    /// What signers who do whatever helps sign, one after the other. The
+    /// message is there from the statement `written` on.
+    fn sign_all(
+        &self,
+        plan: &[Any],
+        written: usize,
+        devices: &[Person],
+        heads: &[Vec<EntryId>; 4],
+    ) -> Vec<HeadsStatement> {
+        let mut signed: Vec<HeadsStatement> = Vec::new();
+        for (n, a) in plan.iter().enumerate() {
+            let there = n >= written;
+            let mine = signed
+                .iter()
+                .rev()
+                .find(|s| s.device == devices[a.by].key.public());
+            let of = |i: &Option<prop::sample::Index>| {
+                let i = i.as_ref().filter(|_| !signed.is_empty())?;
+                Some(signed[i.index(signed.len())].id())
+            };
+            // Mostly the next one of its device, as an honest one would be.
+            let (seq, prev) = match mine {
+                Some(s) if a.next => (s.seq + 1, Some(s.id())),
+                None if a.next => (1, of(&a.prev)),
+                _ => (a.seq, of(&a.prev)),
+            };
+            let c = self.w.community;
+            let mut logs = vec![LogHeads {
+                log: c,
+                heads: heads[a.heads].clone(),
+            }];
+            if a.with_msg && there {
+                logs.push(LogHeads {
+                    log: self.ch,
+                    heads: vec![self.msg],
+                });
+            }
+            let nobodys = Hash([a.hides; 32]);
+            match a.hides {
+                0..5 => {}
+                5 => logs[0].heads.push(nobodys),
+                6 => logs.push(LogHeads {
+                    log: self.ch,
+                    heads: vec![nobodys],
+                }),
+                _ => logs.push(LogHeads {
+                    log: Hash([200; 32]),
+                    heads: vec![nobodys],
+                }),
+            }
+            let by = &devices[a.by];
+            signed.push(HeadsStatement::sign(&by.key, c, by.id, seq, prev, logs));
+        }
+        signed
+    }
+
     /// The message isn't believed.
     fn nobody_is_fooled(&self, when: &str) {
         assert_ne!(self.side(), Side::Before, "{when}");
@@ -132,7 +193,7 @@ impl Theft {
 /// One statement of a server that signs whatever helps.
 #[derive(Clone, Debug)]
 struct Any {
-    /// Which of its three devices.
+    /// Which device.
     by: usize,
     /// With the number and the `prev` that belong there, not these.
     next: bool,
@@ -147,11 +208,11 @@ struct Any {
     hides: u8,
 }
 
-fn any_statement() -> impl Strategy<Value = Any> {
+fn any_statement(devices: usize) -> impl Strategy<Value = Any> {
     let prev = prop::option::weighted(0.8, any::<prop::sample::Index>());
     let what = (0..4usize, any::<bool>(), 0..10u8);
     let next = prop::bool::weighted(0.6);
-    (0..3usize, 1..5u64, prev, what, next).prop_map(
+    (0..devices, 1..5u64, prev, what, next).prop_map(
         |(by, seq, prev, (heads, with_msg, hides), next)| Any {
             by,
             next,
@@ -182,7 +243,7 @@ proptest! {
     /// the same statements believes the same.
     #[test]
     fn what_is_written_after_its_word_never_counts(
-        plan in prop::collection::vec(any_statement(), 1..14),
+        plan in prop::collection::vec(any_statement(3), 1..14),
         written in 0..8usize,
         sort in prop::collection::vec(any::<u32>(), 14),
         reserve in any::<bool>(),
@@ -201,35 +262,7 @@ proptest! {
             [&[t.before], &[t.removed], &[low], &[high]]
         };
         let heads = heads.map(<[EntryId]>::to_vec);
-        let mut signed: Vec<HeadsStatement> = Vec::new();
-        for (n, a) in plan.iter().enumerate() {
-            let there = n >= written;
-            let mine = signed.iter().rev().find(|s| s.device == devices[a.by].key.public());
-            let of = |i: &Option<prop::sample::Index>| {
-                let i = i.as_ref().filter(|_| !signed.is_empty())?;
-                Some(signed[i.index(signed.len())].id())
-            };
-            // Mostly the next one of its device, as an honest one would be.
-            let (seq, prev) = match mine {
-                Some(s) if a.next => (s.seq + 1, Some(s.id())),
-                None if a.next => (1, of(&a.prev)),
-                _ => (a.seq, of(&a.prev)),
-            };
-            let c = t.w.community;
-            let mut logs = vec![LogHeads { log: c, heads: heads[a.heads].clone() }];
-            if a.with_msg && there {
-                logs.push(LogHeads { log: t.ch, heads: vec![t.msg] });
-            }
-            let nobodys = Hash([a.hides; 32]);
-            match a.hides {
-                0..5 => {}
-                5 => logs[0].heads.push(nobodys),
-                6 => logs.push(LogHeads { log: t.ch, heads: vec![nobodys] }),
-                _ => logs.push(LogHeads { log: Hash([200; 32]), heads: vec![nobodys] }),
-            }
-            let by = &devices[a.by];
-            signed.push(HeadsStatement::sign(&by.key, c, by.id, seq, prev, logs));
-        }
+        let signed = t.sign_all(&plan, written, &devices, &heads);
         let empty = t.w.store.clone();
         let mut side = false;
         for (n, s) in signed.iter().enumerate() {
@@ -271,6 +304,118 @@ proptest! {
             t.w.remove_device(&others[0], &devices[0], &[low]);
             prop_assert!(!(one == Side::After && t.side() == Side::Before), "taken back");
         }
+    }
+}
+
+/// What a store has on its disk.
+#[derive(Default)]
+struct Disk {
+    kept: BTreeMap<Hash, StatementDelta>,
+    gone: BTreeMap<Hash, Option<BTreeSet<EntryId>>>,
+    missed: BTreeMap<pooch_log::Chain, u64>,
+}
+
+impl Disk {
+    fn write(&mut self, store: &mut CommunityStore) {
+        for c in store.take_statement_changes() {
+            match c {
+                StatementChange::Keep(d) => drop(self.kept.insert(d.id(), *d)),
+                StatementChange::Drop(id) => drop(self.kept.remove(&id)),
+                StatementChange::Forgotten(who, about) => drop(self.gone.insert(who, about)),
+                StatementChange::Missed(chain, seq) => drop(self.missed.insert(chain, seq)),
+            }
+        }
+    }
+
+    fn read(&self, store: &mut CommunityStore) {
+        for (who, about) in &self.gone {
+            store.restore_forgotten(*who, about.clone());
+        }
+        for (chain, seq) in &self.missed {
+            store.restore_missed(*chain, *seq);
+        }
+        store.restore_statements(self.kept.values().cloned().collect());
+        store.enable_statement_journal();
+    }
+}
+
+/// `to` gets what `from` keeps, as it would ask for it: twice, because what
+/// it has room for may depend on what comes later.
+fn hands_over(from: &CommunityStore, to: &mut CommunityStore) {
+    let mut all: Vec<HeadsStatement> = from.statements().cloned().collect();
+    all.sort_by_key(|s| (s.chain(), s.seq));
+    for s in all.iter().chain(&all) {
+        to.add_statement(s.clone());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// The same signers, two of them admins, and one app with room for next
+    /// to nothing. What it had to let go of never makes it say the opposite
+    /// of an app that keeps everything: it says the same, or that it can't
+    /// tell. Nor does a start from its disk, and nothing that the server said
+    /// after the removal is turned round by it.
+    #[test]
+    fn whoever_has_little_room_says_the_same_or_nothing(
+        plan in prop::collection::vec(any_statement(5), 1..24),
+        written in 0..8usize,
+        restart in 0..24usize,
+        (server, other, others) in (3_000..40_000usize, 3_000..30_000usize, 3_000..40_000usize),
+        alone in any::<bool>(),
+    ) {
+        let mut t = theft();
+        let others_devices = [dup(&t.others[0]), dup(&t.others[1])];
+        let low = t.adds(&others_devices[0], t.before);
+        let high = t.adds(&others_devices[1], low);
+        let mut devices = vec![dup(&t.server), dup(&others_devices[0]), dup(&others_devices[1])];
+        // Alone, only the server speaks.
+        devices.extend(if alone { [dup(&t.server), dup(&t.server)] } else { [dup(&t.owner), dup(&t.alice)] });
+        let heads = [vec![t.before], vec![t.removed], vec![high], vec![t.removed, high]];
+        let signed = t.sign_all(&plan, written, &devices, &heads);
+        let limits = StatementLimits { server, other, others, aside: other / 3 };
+        let side = |s: &CommunityStore| s.anchor_side(&t.removed, &t.msg).unwrap();
+        let differ = |a: Side, b: Side| a != b && a != Side::Undecided && b != Side::Undecided;
+        let new_store = || deliver_in_order(&t.w.entries[0], &t.w.entries);
+        let (mut all, mut few, mut disk) = (new_store(), new_store(), Disk::default());
+        few.limit_statements(limits);
+        few.enable_statement_journal();
+        let mut was_after = false;
+        for (n, s) in signed.iter().enumerate() {
+            if n == written {
+                was_after = side(&few) == Side::After;
+            }
+            all.add_statement(s.clone());
+            few.add_statement(s.clone());
+            disk.write(&mut few);
+            if n == restart {
+                few = new_store();
+                few.limit_statements(limits);
+                disk.read(&mut few);
+            }
+            prop_assert!(!(side(&few) == Side::Before && side(&all) == Side::After), "at {n}");
+            if alone {
+                prop_assert!(!(was_after && side(&few) == Side::Before), "turned round at {n}");
+            }
+        }
+        // A copy of its disk says the same as it does, or less.
+        let mut copy = new_store();
+        copy.limit_statements(limits);
+        disk.read(&mut copy);
+        prop_assert!(!differ(side(&few), side(&copy)), "after a start");
+        for _ in 0..2 {
+            hands_over(&all, &mut few);
+            hands_over(&few, &mut all);
+        }
+        prop_assert!(!differ(side(&few), side(&all)), "{:?} {:?}", side(&few), side(&all));
     }
 }
 
@@ -820,6 +965,7 @@ fn no_statement_takes_itself_back_later() {
 fn what_is_set_aside_is_kept() {
     let mut t = theft();
     let server = dup(&t.server);
+    t.w.store.signs_with(server.key.public());
     let s1 = t.states(&server, 1, None, (&[t.before], false));
     let (owner, c, on) = (dup(&t.owner), t.w.community, [t.removed]);
     let body = Body::ProfileSet(ProfileSet {
@@ -833,6 +979,7 @@ fn what_is_set_aside_is_kept() {
     let kept = t.w.store.statements();
     let kept = kept.map(|s| StatementDelta::new(s, None)).collect();
     let mut again = deliver_in_order(&t.w.entries[0], &t.w.entries);
+    again.signs_with(server.key.public());
     assert!(again.restore_statements(kept));
     let last = again.latest_statement_of(&server.key.public());
     assert_eq!(last.map(HeadsStatement::id), Some(s2.id()));
@@ -1045,6 +1192,87 @@ fn a_device_that_came_back_takes_nothing_back() {
     let b1 = t.states(&new, 1, None, (&[has], true));
     t.states(&new, 2, Some(&b1), (&[back], true));
     assert!(first != Side::After || t.side() != Side::Before);
+}
+
+/// The server had said "after" in statements that are long, as only a
+/// server's may be. Then it is replaced, and everybody starts again. It
+/// doesn't get its word back by sending others with the same numbers.
+#[test]
+fn a_replaced_server_doesnt_get_its_word_back_with_a_start() {
+    let mut t = theft();
+    let (server, owner, c) = (dup(&t.server), dup(&t.owner), t.w.community);
+    let junk = |n: u32| {
+        let mut h = [9; 32];
+        h[..4].copy_from_slice(&n.to_be_bytes());
+        LogHeads {
+            log: Hash(h),
+            heads: vec![Hash(h)],
+        }
+    };
+    let s1 = t.states(&server, 1, None, (&[t.before], false));
+    let mut prev = s1.id();
+    for (seq, head) in [(2, t.before), (3, t.removed)] {
+        let mut logs: Vec<LogHeads> = (0..1_001).map(junk).collect();
+        logs.push(LogHeads {
+            log: c,
+            heads: vec![head],
+        });
+        let s = HeadsStatement::sign(&server.key, c, server.id, seq, Some(prev), logs);
+        prev = s.id();
+        t.w.store.add_statement(s);
+    }
+    assert_eq!(t.side(), Side::After);
+    let servers = vec![owner.id];
+    let list = Body::ServerList(ServerList { servers });
+    t.w.mem(&owner, list, &[t.removed]);
+    let kept = t.w.store.statements();
+    let kept = kept.map(|s| StatementDelta::new(s, None)).collect();
+    t.w.store = deliver_in_order(&t.w.entries[0], &t.w.entries);
+    t.w.store.restore_statements(kept);
+    assert_eq!(t.side(), Side::After, "everything it said was taken again");
+    let p = t.states(&server, 2, Some(&s1), (&[t.before], true));
+    t.states(&server, 3, Some(&p), (&[t.removed], true));
+    t.nobody_is_fooled("after a start");
+}
+
+/// Something on the disk is refused at a start, because an earlier build took
+/// longer lists. The signer can't put something else in its place.
+#[test]
+fn what_is_refused_at_a_start_isnt_replaced() {
+    let mut t = theft();
+    let (owner, c) = (dup(&t.owner), t.w.community);
+    let row = |log, head| LogHeads {
+        log,
+        heads: vec![head],
+    };
+    let s1 = t.sign(&owner, 1, None, (&[t.before], false));
+    let mut logs: Vec<LogHeads> = (0..1_001_u32)
+        .map(|n| {
+            let mut h = [9; 32];
+            h[..4].copy_from_slice(&n.to_be_bytes());
+            row(Hash(h), Hash(h))
+        })
+        .collect();
+    logs.push(row(c, t.removed));
+    let s2 = HeadsStatement::sign(&owner.key, c, owner.id, 2, Some(s1.id()), logs);
+    let kept = [&s1, &s2].map(|s| StatementDelta::new(s, None)).to_vec();
+    assert!(!t.w.store.restore_statements(kept));
+    assert_eq!(t.side(), Side::Undecided);
+    t.states(&owner, 2, Some(&s1), (&[t.removed], true));
+    assert_eq!(t.side(), Side::Undecided);
+}
+
+/// A new device builds on the last statement that says something. One of the
+/// old device that names what nobody has never will.
+#[test]
+fn a_new_device_builds_on_nothing_that_never_counts() {
+    let mut t = theft();
+    let (server, new) = (dup(&t.server), dup(&t.others[0]));
+    let added = t.adds(&new, t.removed);
+    let s1 = t.states(&server, 1, None, (&[added], false));
+    t.states(&server, 2, Some(&s1), (&[Hash([77; 32])], false));
+    let before = t.w.store.statement_before(&server.id, &new.key.public());
+    assert_eq!(before.map(HeadsStatement::id), Some(s1.id()));
 }
 
 /// Whether a statement is taken depends on what it lists, and not on when it
