@@ -734,6 +734,13 @@ impl CommunityStore {
         (answer, true)
     }
 
+    /// How many old states had to be worked out for the answers of
+    /// [`CommunityStore::look_back`] that are remembered (tests).
+    #[doc(hidden)]
+    pub fn old_states(&self) -> usize {
+        self.old_answers.table().len()
+    }
+
     /// The current status of a stored entry (steps 3 and 4, recomputed).
     pub fn status(&self, id: &EntryId) -> Option<EntryStatus> {
         let loc = *self.location.get(id)?;
@@ -985,18 +992,54 @@ impl CommunityStore {
         }
     }
 
-    /// How many entries by agents a new entry in `log` would follow in a
-    /// row, counted as the loop limit counts them: along the parents, the
-    /// longest row there is, so that a person who wrote at the same time
-    /// doesn't end it. An agent whose app sees [`crate::AGENT_LOOP_LIMIT`]
-    /// here has to wait for a person: what it signed would count for
-    /// nobody.
-    pub fn agents_in_a_row(&self, log: &LogId) -> usize {
+    /// What a new entry of an agent's `device` in `log` cites there, or
+    /// `None` if the agent has to wait for a person: with a full row of
+    /// agents' entries ([`crate::AGENT_LOOP_LIMIT`]) before it, what it signs
+    /// would count for nobody. A row is counted along the parents, the
+    /// longest there is, so a person who wrote at the same time doesn't end
+    /// it.
+    ///
+    /// So it leaves out full rows of others, or one agent that never stops
+    /// would silence all the rest. But never what it wrote itself, or what
+    /// it writes about ([`CommunityStore::cite`]).
+    pub fn cite_as_agent(
+        &self,
+        log: &LogId,
+        device: &PublicKey,
+        target: Option<&EntryId>,
+    ) -> Option<Vec<EntryId>> {
+        let mut cited = self.cite(log, device, target);
+        let Some(content) = self.content.get(log).filter(|_| !cited.is_empty()) else {
+            return Some(cited);
+        };
+        let graph = &content.graph;
+        let own = |h: &EntryId| self.get(h).is_some_and(|e| e.entry().device == *device);
+        let full = |h: &EntryId| {
+            let run = |n| self.agent_run(content, n, crate::AGENT_LOOP_LIMIT);
+            graph.idx(h).map_or(0, run) >= crate::AGENT_LOOP_LIMIT
+        };
+        if cited.iter().any(|h| own(h) && full(h)) {
+            return None;
+        }
+        cited.retain(|h| !full(h));
+        let there = |t: usize| {
+            let mut nodes = cited.iter().filter_map(|h| graph.idx(h));
+            nodes.any(|n| n == t || graph.before(t, n))
+        };
+        let has_target = target.and_then(|t| graph.idx(t)).is_none_or(there);
+        (!cited.is_empty() && has_target).then_some(cited)
+    }
+
+    /// How many entries by agents a new one of an agent's `device` in `log`
+    /// would follow in a row ([`CommunityStore::cite_as_agent`]).
+    pub fn agents_in_a_row(&self, log: &LogId, device: &PublicKey) -> usize {
+        let Some(cited) = self.cite_as_agent(log, device, None) else {
+            return crate::AGENT_LOOP_LIMIT;
+        };
         let Some(content) = self.content.get(log) else {
             return 0;
         };
-        let heads = content.graph.heads();
-        let runs = heads.iter().filter_map(|h| content.graph.idx(h));
+        let runs = cited.iter().filter_map(|h| content.graph.idx(h));
         runs.map(|n| self.agent_run(content, n, crate::AGENT_LOOP_LIMIT))
             .max()
             .unwrap_or(0)

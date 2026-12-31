@@ -828,6 +828,15 @@ impl SyncNode {
             && self.parked.is_empty()
     }
 
+    /// True once `server` sent a statement on this connection
+    /// ([`SyncNode::heard_statement_from`]) and every head of the latest one
+    /// is stored: nothing that the server announced is missing here.
+    pub fn caught_up_with(&self, server: &PeerId) -> bool {
+        let latest = self.statements.values().max_by_key(|s| s.seq);
+        self.heard_statement_from(server)
+            && latest.is_some_and(|s| heads_in(s).all(|h| self.store.contains(&h)))
+    }
+
     /// Entries known to be missing.
     pub fn missing_count(&self) -> usize {
         self.missing.len()

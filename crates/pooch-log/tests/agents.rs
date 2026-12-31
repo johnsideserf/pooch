@@ -283,10 +283,23 @@ fn the_loop_limit_counts_agent_posts_in_a_row() {
     }
     let over = w.say(&bot, ch, "one too many", &[last], &[head]);
     assert_eq!(w.status(&over), EntryStatus::Invalid(Invalid::LoopLimit));
-    assert_eq!(w.store.agents_in_a_row(&ch), AGENT_LOOP_LIMIT);
-    // Somebody who writes at the same time doesn't end the row.
-    w.say(&carol, ch, "meanwhile", &[], &[head]);
-    assert_eq!(w.store.agents_in_a_row(&ch), AGENT_LOOP_LIMIT);
+    let row = |w: &World, p: &Person| w.store.agents_in_a_row(&ch, &p.key.public());
+    assert_eq!(row(&w, &bot), AGENT_LOOP_LIMIT);
+    assert_eq!(row(&w, &bot2), AGENT_LOOP_LIMIT, "nothing else to cite");
+    // Somebody who writes at the same time doesn't end the row for the
+    // agent that is in it. The other one leaves the row out, so that an
+    // agent that never stops can't silence it.
+    let meanwhile = w.say(&carol, ch, "meanwhile", &[], &[head]);
+    assert_eq!(row(&w, &bot), AGENT_LOOP_LIMIT);
+    assert_eq!(row(&w, &bot2), 0);
+    let cited = |w: &World, target| w.store.cite_as_agent(&ch, &bot2.key.public(), target);
+    assert_eq!(cited(&w, None), Some(vec![meanwhile]));
+    // But it can't write about something in that row.
+    assert_eq!(cited(&w, Some(&last)), None);
+    assert_eq!(cited(&w, Some(&meanwhile)), Some(vec![meanwhile]));
+    let answer = w.say(&bot2, ch, "answer", &[meanwhile], &[head]);
+    assert_eq!(w.status(&answer), EntryStatus::Valid);
+    assert_eq!(row(&w, &bot2), 1);
     // Merging two runs doesn't reset it: the longest run counts.
     let branch = w.say(&bot2, ch, "side", &[last], &[head]);
     assert_eq!(w.status(&branch), EntryStatus::Invalid(Invalid::LoopLimit));

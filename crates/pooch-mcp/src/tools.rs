@@ -205,7 +205,7 @@ fn tag_of(core: &MemberCore, id: &EntryId, channel: ChannelId, now_ms: u64) -> T
 /// member's app counts them, plus this agent's posts there still in its
 /// outbox (they'll land after them).
 fn agent_streak(core: &MemberCore, log: &LogId) -> usize {
-    let stored = core.store().agents_in_a_row(log);
+    let stored = core.store().agents_in_a_row(log, &core.device());
     let queued = core
         .outbox()
         .items()
