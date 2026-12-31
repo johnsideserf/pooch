@@ -80,6 +80,10 @@ const NEW_LOOKS: usize = 8;
 /// See [`Engine::nothing_missing`].
 const WHOLE_AFTER_MS: u64 = 10_000;
 
+/// Most copies of a group that are kept for longer than
+/// [`FORK_WINDOW_MS`]: half a year alone.
+const OLD_COPIES: usize = 26;
+
 /// Default wait per priority step before a sequencer or committer acts.
 pub const DEFAULT_DELAY_MS: u64 = 5_000;
 
@@ -1952,6 +1956,18 @@ impl Engine {
             let n = l.snapshots.len();
             l.snapshots
                 .retain(|i, s| !old(s) || Some(*i) == stay || own(*i, s));
+            // One a week, each as large as the group: not for ever. The
+            // first is the way back if the server went on by itself, the
+            // newest if it took all but the last of what was made here.
+            let mut kept: Vec<usize> = l
+                .snapshots
+                .iter()
+                .filter(|(_, s)| old(s))
+                .map(|(i, _)| *i)
+                .collect();
+            while kept.len() > OLD_COPIES {
+                l.snapshots.remove(&kept.remove(OLD_COPIES / 2));
+            }
             changed |= n != l.snapshots.len();
         }
         // Somebody who was put out needs no more than the way back.

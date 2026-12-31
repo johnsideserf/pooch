@@ -70,7 +70,7 @@ follows it.
    A server that follows a Commit which no server before it on the list has ordered orders it as well, in the same step, once per slot. It works out from the key log what is missing, for the whole chain and at every step, so a crash loses nothing. From then on nobody's order can win against it: what reaches the server first counts. That holds for the order of key changes only; a ban stands in the membership log, and the next Commit carries it out.
 
    Devices that applied the loser roll back to a saved snapshot and apply the winner. The engine then proposes again whatever the losing Commit was for.
-7. Secrets of a losing branch, and rollback snapshots, are kept 72 hours, then deleted. One snapshot per group stays longer: the one from before the first Commit on the device's chain that the first server on the list hasn't ordered, and with it those from before each later Commit of the device's own (protocol-outline §7.4). And the secrets stay for up to 28 days while the device has messages there that it couldn't seal again yet. While its device still holds them, each sender seals its own losing-branch messages again on the winning branch, so everyone reads them, once (Decided 21 Dec 2026; see "Re-posts after a split brain").
+7. Secrets of a losing branch, and rollback snapshots, are kept 72 hours, then deleted. One snapshot per group stays longer: the one from before the first Commit on the device's chain that the first server on the list hasn't ordered, and with it those from before later slots for which the device had proposed a Commit itself, 26 at most (protocol-outline §7.4). An app that made a group whose first Commit lost keeps a copy of that for the usual time as well: nobody else could let it in there. And the secrets stay for up to 28 days while the device has messages there that it couldn't seal again yet. While its device still holds them, each sender seals its own losing-branch messages again on the winning branch, so everyone reads them, once (Decided 21 Dec 2026; see "Re-posts after a split brain").
 
 A Commit is checked against the membership state at the Commit entry's own
 `auth_heads`, so the verdict never changes later. A Commit is rejected if
@@ -79,13 +79,29 @@ any of these hold:
 - it is not a `PublicMessage` Commit for that group and epoch;
 - openmls refuses it (signatures, tree, confirmation tag);
 - the MLS sender is not the entry's own identity and device;
+- its author has no say in the group by what they cite themselves;
+- its author cites less of the membership log than the Commit before it in the chain does (otherwise somebody could go back to a state of long ago and put out everybody who joined since);
 - it carries anything but Add and Remove proposals;
 - it adds a leaf the log doesn't allow, or keeps one the log removed.
 
+Whether an entry with a Commit counts at all goes by what its author knew,
+too. If it turns out later that the author never was a member (whoever let
+them in was banned, as if before), the Commit stays in the chain, because
+others have built on it. The next one takes the author out.
+
+Whoever isn't in the group, such as the server in a direct message, can
+check only that the bytes are a Commit for the slot and the two rules about
+the author. That is enough to refuse everything by people who aren't in the
+conversation, whoever ordered it. The answer is remembered for each Commit,
+and a device works out at most eight old states of the community for this in
+one step.
+
 Ordered or not, such a Commit is skipped. A device whose log was lost
-publishes its waiting Commit again only if it still passes: the ban that it
-carries out may be lost too. A Commit that a device followed and that a
-server's whole key log doesn't have is given up.
+publishes its waiting Commit again only if it still fits: the ban that it
+carries out may be lost too. A Commit that a device followed and that nobody
+has any more is given up. A member's app concludes that when it has had, for
+ten seconds, all that the server stated on this connection; the server when
+it has all that it ever stated itself.
 
 A Commit without a sequencer's `mls_order` is never applied. An
 `mls_order` signed by anyone but a sequencer counts for nothing: the log
@@ -279,7 +295,7 @@ Metadata privacy is not a goal of this spike.
 
 - **MLS itself** gives PCS and FS at epoch granularity. A Commit with an update path heals a compromised leaf. Old epoch secrets are deleted once a device moves on, *except*:
   - **Losing-branch epochs**, kept 72 hours after a split brain so their messages stay readable (up to 28 days on a device that couldn't seal its own messages from there again yet). During that window a stolen device can open them.
-  - **Rollback snapshots**, also kept 72 hours. They hold full MLS state for an epoch the device already passed, so they weaken FS for that window. One per group stays until the first server on the list has ordered the Commit after it, and with it one for each later Commit of the device's own: as long as a device is alone, and for good if there is no server any more. Whoever steals the device then, and has recordings of what the others sent meanwhile, can open those messages from the split on, until the Commit that removes the device.
+  - **Rollback snapshots**, also kept 72 hours. They hold full MLS state for an epoch the device already passed, so they weaken FS for that window. One per group stays until the first server on the list has ordered the Commit after it, and with it those from before later slots for which the device had proposed a Commit itself, 26 at most: as long as a device is alone, and for good if there is no server any more. Whoever steals the device then, and has recordings of what the others sent meanwhile, can open those messages from the split on, until the Commit that removes the device. The first snapshot opens only what was written on a branch that parts from the device's before its own next Commit; each later one adds the branches that part after it. What the device wrote or read itself is in its history anyway.
 - **Period keys trade FS for history.** A device keeps the period keys of every epoch it was in, so a stolen device exposes all history it holds, by design (§8). A history grant exposes the granted history to the new device.
 - **The current-period grant** (decided) gives every joiner, an agent without history permission included, the week's key of the epoch before its add: up to a week of messages sent before it joined, back to that channel's last membership change.
 - **Re-posts** (decided) re-seal losing-branch messages under winning-branch keys, so everyone in the winning epoch reads them: that is the point. A re-post goes through the same check as any post (never to an epoch that still holds a leaf the merged log removed), so a member banned on either side during the split doesn't get it.
@@ -392,7 +408,8 @@ Wire: golden vectors for every new kind, for a really sealed message and for its
 - **Joiners trust pre-join history** (the Welcome and earlier orders) rather than re-checking every past Commit.
 - **Re-posts need the signing device.** If it is lost or wiped before it syncs the winning branch, its losing-branch messages stay unreadable to the winning side (counted as `hidden`).
 - **A re-post can lose too.** If the branch it was sealed on loses a later split, its author seals the message once more, and everybody reads it once. The re-post in between can't be told from any other entry without a key, so the others count it as `hidden`.
-- **An app that has lost a snapshot it needs has to wait for the server.** openmls doesn't apply a device's own Commits again. If one lies between the last snapshot and the slot to go back to, the device can't read or write in the group until a Commit wins that is early enough. Since snapshots from before own Commits are kept, that shouldn't happen any more.
+- **An app that has lost a snapshot it needs has to wait for the server.** openmls doesn't apply a device's own Commits again. If one lies between the last snapshot and the slot to go back to, the device can't read or write in the group until a Commit wins that is early enough. Snapshots from before own Commits are kept, so that happens only to an app that was alone for more than half a year (26 of them), if the server took some of its Commits and not the rest.
+- **Somebody in a direct message can block it.** The server can't check a Commit there, so it may order one that only looks right, and the others then wait. Somebody in a group message can stop their own removal this way. Nobody reads more than they should, because no app seals while somebody unwanted is in the group, and a new conversation without that person works.
 - **A server can throw people out.** It orders everything, so a hostile one can order a second Commit for a slot when nobody has a copy to go back to any more. No rule about copies prevents that.
 - **A bug found while building the decisions:** the host ran its engine on its *invite* clock, which counts seconds, not milliseconds. On the server that skewed weeks (so grants carried the wrong week's key), made the 72-hour window 1000 times longer, and stretched sequencer waits. Fixed: the host gives the engine milliseconds. `a_restarted_member_keeps_everything` now checks the server's welcome timestamp is in milliseconds.
 - **A sequencer that loses its store** may order a slot twice. The tie rule (lower Commit hash) resolves it, but it costs a rollback.

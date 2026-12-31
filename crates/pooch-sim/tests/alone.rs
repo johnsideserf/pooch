@@ -409,6 +409,39 @@ fn copies(sim: &Sim, who: &str, now: u64) -> Vec<(u64, Vec<u8>)> {
         .collect()
 }
 
+/// However long an app is alone, it keeps no more than 26 old copies of a
+/// group: always the first, which it needs if the server went on by itself,
+/// and the newest.
+#[test]
+fn an_app_alone_for_forty_weeks_keeps_26_old_copies() {
+    let (mut sim, skipped) = old_community(9235);
+    let g = general(&sim);
+    sim.partition(&[&everybody_but(&["bob"]), &["bob"]])
+        .unwrap();
+    let (mut first, mut most) = (None, 0);
+    for week in 1..=40 {
+        days(&mut sim, 7);
+        let now = T0 + sim.now() * 1000 + skipped + week * 7 * DAY;
+        // (When each was made.)
+        let mut old = copies(&sim, "bob", now);
+        old.retain(|(age, _)| *age >= FORK_WINDOW_MS);
+        let made: Vec<u64> = old.iter().map(|(age, _)| now - age).collect();
+        assert!(made.len() <= 26, "week {week}: {}", made.len());
+        most = most.max(made.len());
+        if let Some(m) = made.iter().min() {
+            assert_eq!(*first.get_or_insert(*m), *m, "week {week}");
+            // (He makes one a week. The last may not be old yet.)
+            let newest = now - made.iter().max().unwrap();
+            assert!(newest < 15 * DAY, "week {week}: {} days", newest / DAY);
+        }
+    }
+    assert_eq!(most, 26);
+    assert!(sim.engine("bob").unwrap().chain(g).len() > 38);
+    sim.heal();
+    settle(&mut sim);
+    these_talk(&mut sim, &ALL, "after forty weeks");
+}
+
 /// While it is alone, an app keeps copies that are older than the 72 hours
 /// only from before Commits of its own, and they hold no private key of a
 /// key package. Once a server has ordered what the app has, the 72 hours
