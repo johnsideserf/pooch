@@ -666,6 +666,18 @@ impl Codes {
         Ok(())
     }
 
+    /// All that they have for free come in by syncing, over a connection
+    /// with a device that may add nothing any more.
+    fn brings_all(&mut self, on: &mut SyncNode, community: LogId) {
+        let mut line = Line::new(on, 60, self.who, &self.device, 0);
+        for n in 0..pooch_sync::RECOVERIES {
+            let e = self.signed_by(on, &self.code());
+            line.hand(on, community, std::slice::from_ref(&e));
+            assert!(on.store().contains(&e.id()), "number {n}");
+            self.used += 1;
+        }
+    }
+
     /// Whoever has the device writes names until the server takes no more.
     fn use_up(&mut self, b: &mut Bringer, on: &mut SyncNode) {
         self.use_up_with(b, on, |n| {
@@ -700,16 +712,26 @@ fn too_much(r: &Result<(), LocalError>) -> bool {
 /// with a chain of them. All of them stay on every device.
 #[test]
 fn recoveries_run_out_too() {
-    let mut b = Bringer::new();
-    let mut on = b.server(false, GIVEN_BACK);
-    let mut them = Codes::new(&mut b, &mut on);
-    let all = pooch_sync::RECOVERIES + pooch_sync::PERSON_BURST;
-    let mut last = Ok(());
-    while last.is_ok() && them.used < all + 10 {
-        last = them.recover(&mut on);
+    for let_in in [true, false] {
+        let mut b = Bringer::new();
+        let mut on = b.server(false, GIVEN_BACK);
+        let mut them = if let_in {
+            Codes::new(&mut b, &mut on)
+        } else {
+            let mut them = Codes::made_up(&mut b, &on, 7);
+            let genesis = them.genesis.take().unwrap();
+            on.take_in(genesis.bytes()).unwrap();
+            them
+        };
+        let all = pooch_sync::RECOVERIES + pooch_sync::PERSON_BURST;
+        let mut last = Ok(());
+        while last.is_ok() && them.used < all + 10 {
+            last = them.recover(&mut on);
+        }
+        assert!(too_much(&last), "{last:?} after {}", them.used);
+        // (The first entry of whom nobody let in cost its key, not them.)
+        assert_eq!(them.used, all, "let in: {let_in}");
     }
-    assert!(too_much(&last), "{last:?} after {}", them.used);
-    assert_eq!(them.used, all);
 }
 
 /// Whoever stole a device can use up everything that its owner may add. The
@@ -796,9 +818,7 @@ fn somebody_who_was_banned_still_has_recoveries() {
     });
     let ban = b.sign(&on, b.genesis.id(), &ban);
     on.take_in(ban.bytes()).unwrap();
-    for _ in 0..pooch_sync::RECOVERIES {
-        them.recover(&mut on).unwrap();
-    }
+    them.brings_all(&mut on, b.genesis.id());
 }
 
 /// An admin let them in and was banned as if from before that, so today
@@ -828,9 +848,7 @@ fn nor_does_a_ban_of_who_let_them_in_take_them_away() {
     ban.parents = vec![up.id()];
     on.take_in(ban.sign(&b.key).bytes()).unwrap();
     assert!(!on.store().membership().ever_added().contains(&them.who));
-    for _ in 0..pooch_sync::RECOVERIES {
-        them.recover(&mut on).unwrap();
-    }
+    them.brings_all(&mut on, c);
 }
 
 /// A restored server that knows them, but not yet that they were let in. A

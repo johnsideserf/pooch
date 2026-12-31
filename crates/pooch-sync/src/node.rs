@@ -2167,10 +2167,11 @@ impl SyncNode {
     /// anybody can sign those with somebody else's name on them.
     ///
     /// Nor does somebody have that share whom nobody ever let in: anybody
-    /// can make up people with codes, at one point each. Unless it is
-    /// handed over and not synced: then this server has seen that it is the
-    /// person with the code, and that they are in or have an invite. So a
-    /// restored server that doesn't know yet who was let in takes it too.
+    /// can make up people with codes, at one point each, and whoever syncs
+    /// those pays. One that is handed over goes by it all the same, or it
+    /// would have no limit: nobody brought it, and its key is a new one
+    /// each time, with nothing used up. (That is also why a restored server
+    /// that doesn't know yet who was let in takes it from its person.)
     fn pays_for_recovery(&self, e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
         let f = e.entry();
         let mut payers = self.payers(e, by);

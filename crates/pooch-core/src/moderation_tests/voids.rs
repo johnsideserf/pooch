@@ -286,8 +286,8 @@ fn a_newcomer_never_comes_to_the_limit() {
     assert!(t.opens("dora", &now));
 }
 
-/// The report says what an entry cancelled, not what it listed: the second
-/// time that is nothing, and a role that took nothing away stays.
+/// The report says what an entry cancelled, not what it listed: of two that
+/// list the same only one did, and a role that took nothing away stays.
 #[test]
 fn the_report_names_only_what_was_cancelled() {
     let mut t = town(1043, &["ann", "mo", "carl"]);
@@ -323,11 +323,10 @@ fn the_report_names_only_what_was_cancelled() {
     let who = |id: IdentityId| format!("member-{}", &id.to_hex()[..6]);
     let ann = t.id("ann");
     let want = format!("cancelled {}'s ban of {}", who(ann), who(mo));
-    assert_eq!(says(first), want);
-    assert_eq!(
-        says(second),
-        "cancelled something that didn't count any more"
-    );
+    // (Of two that list the same, the one with the lower ID did it.)
+    let none = "cancelled something that didn't count any more".to_string();
+    let (did, not) = (first.min(second), first.max(second));
+    assert_eq!((says(did), says(not)), (want, none));
 }
 
 /// Whoever keeps order sees it in their list, and whoever signed it in the
