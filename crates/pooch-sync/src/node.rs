@@ -229,6 +229,16 @@ pub const PERSON_BURST: u64 = 2 * DEVICE_BURST;
 /// Ticks (20 minutes) until a device gets one point back; a person gets one
 /// in half that time, 144 a day. Honest people change a few things a day.
 pub const POINT_EVERY: u64 = 24_000;
+/// How often one person who was let in can recover at once, or replace their
+/// code, whatever else has been used up: a thief who has a stolen device
+/// sign all it may mustn't hold up the recovery that puts it out. Nobody but
+/// whoever has the person's code can use these up. Each recovery names a new
+/// code, so
+/// without a limit one person could go on for ever. Beyond these they cost
+/// the person's points like everything else.
+pub const RECOVERIES: u64 = 10;
+/// Ticks (2.4 hours) until one of these is back: ten a day.
+pub const RECOVERY_EVERY: u64 = 172_800;
 /// Ticks (30 s) for which nothing of one kind is fetched from somebody who
 /// has sent too much of it. What they have waits there, and they say again
 /// and again that they have it. The other kinds go on: a ban doesn't wait
@@ -282,6 +292,8 @@ pub const LOOSE_ENDS: usize = 200;
 enum Payer {
     Person(IdentityId),
     Device(PublicKey),
+    /// Somebody's recoveries ([`RECOVERIES`]).
+    Codes(IdentityId),
 }
 
 /// What a person can add to a kind of log at once, and the ticks until they
@@ -2024,8 +2036,8 @@ impl SyncNode {
     /// refusal too: it is as much work. A stolen device mustn't use up the
     /// points that get rid of it. So the removal of a device goes only by
     /// what the one that signed it has used, up to twice as much, if that
-    /// one is the person's now; and a recovery needs no points: a code is
-    /// good for one.
+    /// one is the person's now; and somebody's recoveries have a share of
+    /// their own first ([`SyncNode::pays_for_recovery`]).
     fn door(&mut self, e: &SignedEntry, by: Option<Bringer>) -> Option<NotTaken> {
         let f = e.entry();
         let here = |id: &EntryId| self.store.contains(id);
@@ -2058,13 +2070,19 @@ impl SyncNode {
             return self.closed_to(e);
         }
         let class = LogClass::Membership;
-        let payers = self.payers(e, by);
+        let payers = match f.kind {
+            Kind::IDENTITY_RECOVER => self.pays_for_recovery(e, by),
+            _ => self.payers(e, by),
+        };
+        let full = |p: &Payer| match p {
+            Payer::Codes(_) => false, // looked at already
+            _ => self.used(class, p) >= most(class),
+        };
         let used_up = match f.kind {
-            Kind::IDENTITY_RECOVER => false,
             Kind::DEVICE_REMOVE if self.is_device_of(&f.device, &f.author) => {
                 self.used(class, &Payer::Device(f.device)) >= 2 * most(class)
             }
-            _ => payers.iter().any(|p| self.used(class, p) >= most(class)),
+            _ => payers.iter().any(full),
         };
         if used_up {
             return Some(NotTaken::TooMuch);
@@ -2100,6 +2118,7 @@ impl SyncNode {
         let owns = |p: &Payer| match p {
             Payer::Person(who) => *who == owner,
             Payer::Device(device) => self.is_device_of(device, &owner),
+            Payer::Codes(_) => false,
         };
         let all = (!who.iter().any(owns)).then_some(None);
         let who = who.into_iter().map(Some).chain(all);
@@ -2138,6 +2157,36 @@ impl SyncNode {
         all
     }
 
+    /// Who pays for a recovery. While the person has some of their
+    /// [`RECOVERIES`] left, only those: whatever else was used up, by a
+    /// thief too, holds up none. After that everybody who pays for other
+    /// entries, and the person, whose key it was.
+    ///
+    /// The person pays only if the key is one that can speak for them now.
+    /// A server that is getting its history back takes others too, and
+    /// anybody can sign those with somebody else's name on them.
+    ///
+    /// Nor does somebody have that share whom nobody ever let in: anybody
+    /// can make up people with codes, at one point each, and whoever syncs
+    /// those pays. One that is handed over goes by it all the same, or it
+    /// would have no limit: nobody brought it, and its key is a new one
+    /// each time, with nothing used up. (That is also why a restored server
+    /// that doesn't know yet who was let in takes it from its person.)
+    fn pays_for_recovery(&self, e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
+        let f = e.entry();
+        let mut payers = self.payers(e, by);
+        let view = self.store.membership();
+        let real = || by.is_none() || view.was_let_in(&f.author);
+        if view.recovery_key_open(&f.author, &f.device) == Some(true) && real() {
+            let own = Payer::Codes(f.author);
+            if self.used(LogClass::Membership, &own) <= (RECOVERIES - 1) * RECOVERY_EVERY {
+                return BTreeSet::from([own]);
+            }
+            payers.insert(Payer::Person(f.author));
+        }
+        payers
+    }
+
     /// What somebody has used up, in ticks until all of it is back.
     fn used(&self, class: LogClass, who: &Payer) -> u64 {
         let used = self.used.get(&(class, *who));
@@ -2152,6 +2201,7 @@ impl SyncNode {
             let ticks = match p {
                 Payer::Person(_) => points * every,
                 Payer::Device(_) => 2 * points * every,
+                Payer::Codes(_) => RECOVERY_EVERY,
             };
             self.used.entry((class, p)).or_default().add(time, ticks);
         }
@@ -2455,6 +2505,11 @@ impl SyncNode {
                     }
                 }
                 Inserted::Parked
+            }
+            Err(InsertError::UnknownLog(_)) => {
+                // Until this app is a newer one: that starts afresh.
+                self.turn_away(id);
+                Inserted::Known
             }
             Err(err) => Inserted::Invalid(err),
         }

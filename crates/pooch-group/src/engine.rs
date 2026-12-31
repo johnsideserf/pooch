@@ -49,10 +49,11 @@ use openmls::prelude::{
     LeafNodeIndex, MlsGroup, ProcessedMessageContent, Proposal, Sender, StagedCommit,
 };
 use openmls_libcrux_crypto::CryptoProvider;
-use pooch_auth::{CommunityState, MembershipView, Readers};
+use pooch_auth::{CommunityState, MembershipView, Past, Readers, Then};
 use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey, hash_blake3};
 use pooch_log::{CommunityStore, LogStatus, Opened};
 use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
+use pooch_wire::dag::BitSet;
 use pooch_wire::envelope::{SealHeader, file_refs};
 use pooch_wire::file::FileRefs;
 use pooch_wire::{CommunityId, Entry, EntryId, Hash, IdentityId, LogId, SignedEntry};
@@ -107,6 +108,9 @@ pub struct Config {
     pub delay_ms: u64,
     /// Set on a server: grant history to joiners under this policy.
     pub history: Option<HistoryPolicy>,
+    /// How many entries may be judged again to say what somebody coming
+    /// back was shut out of ([`pooch_auth::MOST_JUDGED`]).
+    pub most_judged: usize,
 }
 
 impl Default for Config {
@@ -114,6 +118,7 @@ impl Default for Config {
         Config {
             delay_ms: DEFAULT_DELAY_MS,
             history: None,
+            most_judged: pooch_auth::MOST_JUDGED,
         }
     }
 }
@@ -2014,7 +2019,10 @@ impl Engine {
     /// though they were a member. (A channel restricted, then opened
     /// again: they come back like someone joining it now, keeping only
     /// what they already had.) The same goes for what was written while
-    /// they were removed from the community, if they came back (spike 10).
+    /// they were removed from the community, if they came back (spike 10),
+    /// however they came back: a ban that counts for nothing any more did
+    /// keep them out while it counted. So this goes by what was known when
+    /// an entry was written as well as by what is known now.
     /// A key opens its whole period, so one such entry withholds the key,
     /// the current-period key included.
     fn shut_out_keys(
@@ -2028,35 +2036,77 @@ impl Engine {
         let GroupKind::Channel(channel) = kind else {
             return Vec::new();
         };
-        let mut at: BTreeMap<Vec<EntryId>, bool> = BTreeMap::new();
+        // An agent is read by whoever runs it, so it was shut out whenever
+        // they were, also before there was that agent.
+        let runs_it = view.identities().agent_of(view.graph(), identity);
+        let who: Vec<IdentityId> = [*identity].into_iter().chain(runs_it).collect();
+        // `was_in`: whether that one of them had been let in by then. (Not
+        // in yet, like a newcomer, or put out?)
+        let shut_out = |then: &CommunityState, was_in: &dyn Fn(usize) -> bool| {
+            let mut all = who.iter().enumerate();
+            let put_out = all.any(|(n, who)| !then.is_member(who) && was_in(n));
+            let left_out = matches!(
+                then.readers(&channel),
+                Some(Readers::Restricted(list)) if !list.contains(identity)
+            );
+            put_out || (left_out && then.is_member(identity))
+        };
         let mut keys: Vec<[u8; 32]> = Vec::new();
-        let adds = adds_of(view, identity);
-        for l in store.content_logs() {
-            let log = l.id(store.community());
-            if group_of(store, state, &log) != Some(kind) {
-                continue;
-            }
-            for id in store.display_order(&log).unwrap_or_default() {
-                let Some(e) = store.get(&id) else { continue };
-                let heads = &e.entry().auth_heads;
-                let out = *at.entry(heads.clone()).or_insert_with(|| {
-                    let then = view.state_at(heads);
-                    if !then.is_member(identity) {
-                        // Not in yet (a newcomer), or put out?
-                        let past = view.closure(heads);
-                        return adds.iter().any(|a| past.contains(*a));
+        let adds: Vec<Vec<usize>> = who.iter().map(|w| adds_of(view, w)).collect();
+        let entries: Vec<&SignedEntry> = store
+            .content_logs()
+            .iter()
+            .map(|l| l.id(store.community()))
+            .filter(|log| group_of(store, state, log) == Some(kind))
+            .flat_map(|log| store.display_order(&log).unwrap_or_default())
+            .filter_map(|id| store.get(&id))
+            .collect();
+        // Without one of these nobody can have been shut out, whatever was
+        // known, nor before anybody had let them in. (So nothing has to be
+        // judged again for a newcomer: what others did can't cost them keys.)
+        let could = puts_out(view, &who, &channel);
+        let came = lets_in(view, &who);
+        let can_be_out = |past: &BitSet| {
+            could.iter().any(|n| past.contains(*n))
+                && (who.contains(&view.owner()) || came.iter().any(|n| past.contains(*n)))
+        };
+        let heads: BTreeSet<&[EntryId]> =
+            entries.iter().map(|e| &e.entry().auth_heads[..]).collect();
+        let mut points: Vec<_> = heads
+            .into_iter()
+            .map(|heads| (view.closure(heads), heads))
+            .filter(|(past, _)| can_be_out(past))
+            .map(|(past, heads)| (past.len(), heads))
+            .collect();
+        // From small to large, or what was known then takes long to say:
+        // somebody can cite old points in any order.
+        points.sort_unstable();
+        let mut known = Then::new(view, self.cfg.most_judged);
+        let mut hidden: BTreeSet<&[EntryId]> = BTreeSet::new();
+        for (_, heads) in points {
+            let was_in = |n: usize| {
+                let past = view.closure(heads);
+                adds[n].iter().any(|a| past.contains(*a))
+            };
+            let out = shut_out(&view.state_at(heads), &was_in)
+                || match known.otherwise(heads) {
+                    Past::AsNow => false,
+                    Past::Other(then) => {
+                        shut_out(&then.state(), &|n| !adds_of(then, &who[n]).is_empty())
                     }
-                    matches!(
-                        then.readers(&channel),
-                        Some(Readers::Restricted(list)) if !list.contains(identity)
-                    )
-                });
-                if out
-                    && let Some(k) = self.key_for(store, e)
-                    && !keys.contains(&k)
-                {
-                    keys.push(k);
-                }
+                    // Rather a key too few than one too many.
+                    Past::TooMuch => true,
+                };
+            if out {
+                hidden.insert(heads);
+            }
+        }
+        for e in entries {
+            if hidden.contains(&e.entry().auth_heads[..])
+                && let Some(k) = self.key_for(store, e)
+                && !keys.contains(&k)
+            {
+                keys.push(k);
             }
         }
         keys
@@ -2647,6 +2697,32 @@ fn order(rec: &CommitRec) -> Body {
 /// back (spike 10) joined when they came back.
 fn joined_node(view: &MembershipView, identity: &IdentityId) -> Option<usize> {
     adds_of(view, identity).last().copied()
+}
+
+/// Every entry that can have shut the first of `who` out of the channel,
+/// whether it counts or not: bans and removals of any of them, and lists of
+/// readers without the first.
+fn puts_out(view: &MembershipView, who: &[IdentityId], channel: &EntryId) -> Vec<usize> {
+    let can = |e: &SignedEntry| match Body::decode(e.entry().kind, &e.entry().body) {
+        Ok(Body::Ban(b)) => who.contains(&b.target),
+        Ok(Body::MemberRemove(b)) => who.contains(&b.target),
+        Ok(Body::ChannelMembers(b)) => {
+            b.channel == *channel && b.members.is_some_and(|m| !m.contains(&who[0]))
+        }
+        _ => false,
+    };
+    let all = view.entries().iter().enumerate();
+    all.filter(|(_, e)| can(e)).map(|(n, _)| n).collect()
+}
+
+/// Every `member_add` of one of `who`, whether it counts or not.
+fn lets_in(view: &MembershipView, who: &[IdentityId]) -> Vec<usize> {
+    let can = |e: &SignedEntry| {
+        let body = Body::decode(e.entry().kind, &e.entry().body);
+        matches!(body, Ok(Body::MemberAdd(b)) if who.contains(&b.identity))
+    };
+    let all = view.entries().iter().enumerate();
+    all.filter(|(_, e)| can(e)).map(|(n, _)| n).collect()
 }
 
 /// Every effective add of `identity`, in topological order. Empty for the

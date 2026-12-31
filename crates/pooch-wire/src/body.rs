@@ -313,6 +313,17 @@ pub struct ProtocolLevel {
     pub level: u32,
 }
 
+/// Most entries one `void` can list.
+pub const MAX_VOID: usize = 100;
+
+/// Body of `void`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Void {
+    /// The entries that don't count: 1 to [`MAX_VOID`] bans, removals or
+    /// demotions.
+    pub entries: Vec<EntryId>,
+}
+
 /// Body of `channel_create`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelCreate {
@@ -606,6 +617,7 @@ pub enum Body {
     Unban(Unban),
     MemberRemove(MemberRemove),
     ProtocolLevel(ProtocolLevel),
+    Void(Void),
     ChannelCreate(ChannelCreate),
     ChannelSet(ChannelSet),
     AgentCert(AgentCert),
@@ -646,6 +658,7 @@ impl Body {
             Body::Unban(_) => Kind::UNBAN,
             Body::MemberRemove(_) => Kind::MEMBER_REMOVE,
             Body::ProtocolLevel(_) => Kind::PROTOCOL_LEVEL,
+            Body::Void(_) => Kind::VOID,
             Body::ChannelCreate(_) => Kind::CHANNEL_CREATE,
             Body::ChannelSet(_) => Kind::CHANNEL_SET,
             Body::AgentCert(_) => Kind::AGENT_CERT,
@@ -732,6 +745,9 @@ impl Body {
             }
             Body::ProtocolLevel(b) => {
                 e.array(1).u64(u64::from(b.level));
+            }
+            Body::Void(b) => {
+                e.array(1).hash_set(&b.entries);
             }
             Body::ChannelCreate(b) => {
                 e.array(2).str(&b.name).str(&b.topic);
@@ -933,6 +949,14 @@ impl Body {
             Kind::PROTOCOL_LEVEL => {
                 d.array_of(1)?;
                 Body::ProtocolLevel(ProtocolLevel { level: d.u32()? })
+            }
+            Kind::VOID => {
+                d.array_of(1)?;
+                let entries = d.hash_set()?;
+                if entries.is_empty() || entries.len() > MAX_VOID {
+                    return Err(WireError::Shape("void out of bounds".into()));
+                }
+                Body::Void(Void { entries })
             }
             Kind::CHANNEL_CREATE => {
                 d.array_of(2)?;
@@ -1358,6 +1382,9 @@ mod tests {
             Body::Unban(Unban { target: h(2) }),
             Body::MemberRemove(MemberRemove { target: h(2) }),
             Body::ProtocolLevel(ProtocolLevel { level: 2 }),
+            Body::Void(Void {
+                entries: vec![h(2), h(1)],
+            }),
             Body::ChannelCreate(ChannelCreate {
                 name: "general".into(),
                 topic: String::new(),
@@ -1562,6 +1589,16 @@ mod tests {
         };
         assert!(ok(1) && ok(MAX_RECOVER_DEVICES));
         assert!(!ok(0) && !ok(MAX_RECOVER_DEVICES + 1));
+    }
+
+    #[test]
+    fn a_void_out_of_bounds_is_rejected() {
+        let ok = |entries: usize| {
+            let entries = (0..entries as u8).map(h).collect();
+            Body::decode(Kind::VOID, &Body::Void(Void { entries }).encode()).is_ok()
+        };
+        assert!(ok(1) && ok(MAX_VOID));
+        assert!(!ok(0) && !ok(MAX_VOID + 1));
     }
 
     #[test]

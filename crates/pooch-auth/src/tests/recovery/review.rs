@@ -168,6 +168,34 @@ fn what_is_void_for_another_reason_than_its_device_is_cited() {
     assert!(must.contains(&ban) && !must.contains(&junk));
 }
 
+/// A thief with a device of Alice's demotes her as if from before her work,
+/// so that it doesn't count for now, and then removes the device she did it
+/// with. If the removal didn't have to have seen that work, it would be void
+/// for good, also once the demotion counts for nothing.
+#[test]
+fn a_removal_may_not_leave_out_what_is_void_for_now() {
+    let (mut log, _owner, alice, _bob, carol, head) = community();
+    let start = add_device(&mut log, &alice, 11, &[head]);
+    let ban = log.ban(&alice, &carol, &[start]);
+    let phone = with(&alice, 11);
+    let down = log.role(&phone, &alice, Role::Member, &[start]);
+    // This never counts, whatever becomes of the rest: the device wasn't hers.
+    let junk = log.ban(&with(&alice, 99), &carol, &[start]);
+    let view = log.view();
+    assert!(!view.is_effective(&ban) && !view.is_effective(&junk));
+    let mut voids = |device: u8, seen: &[EntryId]| {
+        let e = remove_device(&mut log, &phone, device, seen);
+        let at = log.entries.iter().position(|x| x.id() == e).expect("there");
+        view.voided_by_removal(&log.entries.remove(at))
+    };
+    assert_eq!(voids(10, &[down]), [ban]);
+    assert_eq!(voids(99, &[down]), []);
+    // An honest app has seen it, as it is in the server's log.
+    let mut both = [ban, down];
+    both.sort();
+    assert_eq!(voids(10, &both), []);
+}
+
 /// First review, finding 4, and spike 15's gap: what a removal would void
 /// is known before anybody takes it.
 #[test]

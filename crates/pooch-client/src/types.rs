@@ -134,6 +134,23 @@ pub enum PeopleWhat {
     Added,
     /// Was taken out of this channel.
     TakenOut,
+    /// The owner declared something void that had been done to them.
+    DeclaredVoid {
+        /// What it was; [`PeopleLine::signed_by`] says whose.
+        was: Undone,
+    },
+}
+
+/// What the owner declared void.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Undone {
+    /// A ban.
+    Ban,
+    /// A removal.
+    Removal,
+    /// A lower role.
+    Role,
 }
 
 /// Something that happened to somebody, for a quiet line between the
@@ -151,6 +168,12 @@ pub struct PeopleLine {
     /// Who did it. For an agent that joined: who runs it. `None` for a
     /// person who joined, which they did themselves.
     pub by: Option<Person>,
+    /// For [`PeopleWhat::DeclaredVoid`]: who had done what is void.
+    #[serde(default)]
+    pub signed_by: Option<Person>,
+    /// The owner declared this void since: it happened, and doesn't count.
+    #[serde(default)]
+    pub void: bool,
 }
 
 /// You compared numbers with somebody (spike 14). Only this device knows.
