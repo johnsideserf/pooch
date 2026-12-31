@@ -38,8 +38,7 @@ fn a_letter_says_which_members_and_devices_its_author_knew() {
     let id = letters(&c, "bob", "alice")[0];
     let l = c.nodes["bob"].core.private.letter(&id);
     assert_eq!(l.heads, c.host.store().membership().heads());
-    let all = DEVICES.map(|d| device(&c, d));
-    assert_eq!(l.devices, letter::devices_hash(&all));
+    assert!(l.left_out.is_empty());
     let view = c.nodes["bob"]
         .core
         .private_view(&c.identity("alice").unwrap());

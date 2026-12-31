@@ -9,7 +9,7 @@
 //! envelope goes the way from it up to that root. For one that came later
 //! there is none.
 //!
-//! **Nobody learns how many wait.** The tree always has [`LEVELS`] levels,
+//! **Nothing in it says how many wait.** The tree always has [`LEVELS`] levels,
 //! an envelope has a random place in it, and where there is nothing stands a
 //! hash made from a secret key, which looks like any other. So every way is
 //! equally long, and a tree of one envelope looks like one of a million. If

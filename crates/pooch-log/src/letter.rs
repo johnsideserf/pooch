@@ -30,7 +30,10 @@
 //! counts for nothing. And a server that signs a second line has two
 //! statements with one number: the proof that it can't be believed, for
 //! whoever gets both. Apps connect only to the server, so one that shows
-//! different people different lines isn't found out today.
+//! different people different lines can go unnoticed. A letter names the
+//! last such statement that its author has, and an app that was told
+//! something else says so ([`CommunityStore::told_otherwise`]). That is no
+//! proof, because the author can lie as well, so it decides nothing.
 //!
 //! What stays possible is what is possible in channels. A server can hide a
 //! removal from somebody, and until it signs the statement that covers it,
@@ -66,6 +69,13 @@ pub enum Standing {
     Counts,
     /// It doesn't, as far as the membership log is known here.
     Refused,
+    /// Nothing before it says that its device is its author's. Unlike a
+    /// refusal, that stays so whatever else comes: a ban that is taken back
+    /// can make an entry count again, but not put one there.
+    Never,
+    /// An agent wrote it. That doesn't mean anything yet, but isn't forged
+    /// either: a newer version may know what to do with it.
+    Agent,
     /// That can't be told yet: entries or statements are missing here.
     Waits,
 }
@@ -82,13 +92,18 @@ impl CommunityStore {
         let mut seen = graph.closure_of_ids(l.heads);
         let stands = |set: &BitSet| {
             let state = view.state_in(set);
-            view.identities().agent_of(graph, l.author).is_none()
-                && !state.servers.contains(l.author)
-                && view.standing_in(l.author, l.device, set).is_none()
+            !state.servers.contains(l.author) && view.standing_in(l.author, l.device, set).is_none()
         };
+        if !view.identities().is_named(l.author, l.device, &seen) {
+            return Standing::Never;
+        }
         if !stands(&seen) {
             return Standing::Refused;
         }
+        if view.identities().agent_of(graph, l.author).is_some() {
+            return Standing::Agent;
+        }
+        let mut changed = false;
         let had = graph.closure_of_ids(l.had);
         for &y in view.cut_offs_at(l.author, l.device, l.heads).iter() {
             let side = match l.root {
@@ -100,16 +115,35 @@ impl CommunityStore {
                 Side::Before => {}
                 Side::Undecided => return Standing::Waits,
                 Side::After => {
+                    changed = true;
                     seen.union_with(graph.past(y));
                     seen.insert(y);
                 }
             }
         }
-        if stands(&seen) {
+        if !changed || stands(&seen) {
             Standing::Counts
         } else {
             Standing::Refused
         }
+    }
+
+    /// The newest statement of a server here at which somebody or some
+    /// device was put out: what a letter names.
+    pub fn last_removal_stated(&self) -> Option<&HeadsStatement> {
+        let state = self.membership().state();
+        let nobody = PublicKey([0; 32]);
+        state.servers.iter().find_map(|s| {
+            let last = self.statement_before(s, &nobody)?;
+            self.statement(&self.step_after(last)?)
+        })
+    }
+
+    /// Whether a statement here contradicts that `device` signed `id` with
+    /// the number `n`: another one has that number.
+    pub fn told_otherwise(&self, device: &PublicKey, n: u64, id: &Hash) -> bool {
+        let mut all = self.statements();
+        all.any(|s| s.device == *device && s.seq == n && s.id() != *id)
     }
 
     /// Whether an envelope of the tree with `root` waited at the server

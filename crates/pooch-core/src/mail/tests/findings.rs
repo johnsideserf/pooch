@@ -625,8 +625,9 @@ fn an_agent_cant_write_private_messages() {
     }
     steps(&mut c, 40);
     assert!(texts(&c, "bob", "robo").is_empty());
-    let refused = c.nodes["bob"].core.private_unreadable().refused;
-    assert_eq!(refused, 1, "the server doesn't take it from the agent");
+    let r = c.nodes["bob"].core.private_unreadable();
+    let what = "the server doesn't take it from the agent, and it isn't forged";
+    assert_eq!((r.newer, r.refused), (1, 0), "{what}");
 }
 
 #[test]

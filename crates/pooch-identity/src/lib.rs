@@ -955,11 +955,15 @@ impl Identities {
     /// device all the same: it was removed, or the device that added it was
     /// removed at that moment (spike 15). False for a device nobody added.
     pub fn device_gone(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
-        let named = self
-            .ops
-            .claims(device)
-            .any(|(n, who)| set.contains(n) && who == *identity);
-        named && !self.device_valid_in(identity, device, set)
+        self.is_named(identity, device, set) && !self.device_valid_in(identity, device, set)
+    }
+
+    /// True if some entry in `set` says that `device` belongs to `identity`,
+    /// whether that counts or not. Unlike everything else here, entries
+    /// outside `set` don't change the answer.
+    pub fn is_named(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
+        let mut claims = self.ops.claims(device);
+        claims.any(|(n, who)| set.contains(n) && who == *identity)
     }
 
     /// Every identity with an effective genesis, sorted.

@@ -5,6 +5,7 @@
 mod common;
 
 use common::*;
+use pooch_crypto::SigningKey;
 use pooch_log::{Letter, Standing, StatementAdded};
 use pooch_wire::body::*;
 use pooch_wire::statement::{HeadsStatement, LogHeads};
@@ -116,6 +117,33 @@ fn if_nothing_changed_the_servers_word_isnt_asked_for() {
         ..l
     };
     assert_eq!(t.w.store.letter_standing(&unknown), Standing::Waits);
+}
+
+/// Dave writes right after he was let in. Then somebody bans whoever let
+/// him in, as if from before, and is put out for that. In between Dave's
+/// letter doesn't count. That isn't final, and must not look so.
+#[test]
+fn a_letter_can_count_again() {
+    let (mut w, owner, alice, bob, _carol, ch) = community();
+    let start = ch;
+    let dave = w.identity(91, &[start]);
+    let joined = w.add(&alice, &dave, &[dave.id]);
+    let standing = |w: &World, key: &SigningKey| {
+        w.store.letter_standing(&Letter {
+            author: &dave.id,
+            device: &key.public(),
+            heads: &[joined],
+            had: &[joined],
+            root: None,
+        })
+    };
+    assert_eq!(standing(&w, &dave.key), Standing::Counts);
+    w.ban(&bob, &alice, &[start]);
+    assert_eq!(standing(&w, &dave.key), Standing::Refused);
+    w.ban(&owner, &bob, &[start]);
+    assert_eq!(standing(&w, &dave.key), Standing::Counts);
+    // One that is signed with some other key never will.
+    assert_eq!(standing(&w, &key(200)), Standing::Never);
 }
 
 #[test]

@@ -51,6 +51,47 @@ fn step_or_crash(c: &mut MemCommunity, seed: u64) {
 struct Wrote {
     all: BTreeMap<(Hash, &'static str), Vec<String>>,
     gone: BTreeSet<String>,
+    /// What was deleted on one device only.
+    forgot: BTreeMap<&'static str, BTreeSet<String>>,
+}
+
+/// Deletes something on this device only, or throws away what isn't signed
+/// yet.
+fn away_with_one(
+    c: &mut MemCommunity,
+    who: &'static str,
+    talk: &Hash,
+    put_back: bool,
+    rng: &mut SimRng,
+    wrote: &mut Wrote,
+) {
+    let me = c.identity(who).unwrap();
+    let core = &mut c.node(who).unwrap().core;
+    let v = core.private_view_of(talk);
+    let unsent = v.unsent.iter().find_map(|u| match &u.content {
+        Content::Message { text, .. } => Some((u.item, text.clone())),
+        _ => None,
+    });
+    if let Some((item, text)) = unsent {
+        core.private_discard(item).unwrap();
+        let of = wrote.all.get_mut(&(*talk, who)).unwrap();
+        of.retain(|t| *t != text);
+        return;
+    }
+    if v.messages.is_empty() {
+        return;
+    }
+    let m = &v.messages[rng.index(v.messages.len())];
+    if let Shown::Text(t) = &m.shown {
+        // What it wrote itself, an edit too, is gone for good once the server
+        // had it for everybody. A server that is put back then can't get it
+        // again (`deleted_here_and_then_lost_by_the_server_shows_as_missing`).
+        if put_back && m.author == me {
+            return;
+        }
+        core.private_forget(&m.id).unwrap();
+        wrote.forgot.entry(who).or_default().insert(plain(t));
+    }
 }
 
 fn plain(text: &str) -> String {
@@ -119,6 +160,7 @@ fn random_run(seed: u64) {
         .all
         .insert((group, "alice"), vec!["alice 101".to_string()]);
     let mut backup = files(&c.host_dir);
+    let put_back = rng.below(2) == 0;
     // Losing one frame of a sign-in ends it, which no real connection does.
     // Those are lost by cutting the connection.
     c.net.set_faults_for(Some(CH_MAIL));
@@ -129,7 +171,8 @@ fn random_run(seed: u64) {
         } else {
             pair
         };
-        match rng.below(16) {
+        match rng.below(17) {
+            16 => away_with_one(&mut c, who, &talk, put_back, &mut rng, &mut wrote),
             k @ 0..=7 => {
                 let text = format!("{who} {n}");
                 let about = if k > 4 {
@@ -160,7 +203,7 @@ fn random_run(seed: u64) {
                 let k = all[rng.index(3)];
                 c.node(who).unwrap().core.groups_mut().kill_at(Some(k));
             }
-            13 if rng.below(2) == 0 => backup = files(&c.host_dir),
+            13 if !put_back || rng.below(2) == 0 => backup = files(&c.host_dir),
             13 => {
                 c.host.release_lock();
                 let mailbox = &backup[shelf::FILE];
@@ -212,7 +255,8 @@ fn compare(c: &MemCommunity, talk: &Hash, devices: &[&str], wrote: &Wrote, seed:
         let r = core.private_unreadable();
         assert_eq!(r, Unreadable::default(), "seed {seed}: {who}");
         let v = core.private_view_of(talk);
-        assert_eq!(v.missing, 0, "seed {seed}: {who}");
+        let bare = core.private.without_text();
+        assert_eq!(v.missing, 0, "seed {seed}: {who} {bare:#?}");
         let there = v.messages.into_iter().filter_map(|m| match m.shown {
             Shown::Text(t) => Some((t, m.reactions, m.twice)),
             _ => None, // taken back
@@ -229,7 +273,11 @@ fn compare(c: &MemCommunity, talk: &Hash, devices: &[&str], wrote: &Wrote, seed:
             let prefix = format!("{author} ");
             let theirs = got.iter().map(|(t, ..)| plain(t));
             let theirs: Vec<_> = theirs.filter(|t| t.starts_with(&prefix)).collect();
-            let all: Vec<_> = all.iter().filter(|t| !wrote.gone.contains(*t)).collect();
+            let here = |t: &&String| {
+                let forgot = wrote.forgot.get(who).is_some_and(|f| f.contains(*t));
+                !wrote.gone.contains(*t) && !forgot
+            };
+            let all: Vec<_> = all.iter().filter(here).collect();
             assert_eq!(
                 theirs.iter().collect::<Vec<_>>(),
                 all,
@@ -237,6 +285,7 @@ fn compare(c: &MemCommunity, talk: &Hash, devices: &[&str], wrote: &Wrote, seed:
             );
         }
         let sorted = |mut v: Vec<(String, _, bool)>| {
+            v.retain(|(t, ..)| !wrote.forgot.values().any(|f| f.contains(&plain(t))));
             v.sort_by(|a, b| a.0.cmp(&b.0));
             v
         };

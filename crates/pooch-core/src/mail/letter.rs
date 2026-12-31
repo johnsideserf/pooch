@@ -2,16 +2,30 @@
 //!
 //! ```text
 //! letter = [fields, signature, body / null]         fields as a byte string
-//! fields = ["pooch private letter", version, community, conversation,
-//!           start / null, [person…], author, device, n, {parent…}, {head…},
-//!           devices, ts, kind, about / null, BLAKE3(body)]
+//! fields = ["pooch private letter", version, community, author, device,
+//!           conversation, start / null, [person…], n, {parent…}, {head…},
+//!           stated / null, {left out…}, ts, kind, quiet, about / null,
+//!           BLAKE3(body)]
+//! start  = [random:16, conversation / null]
+//! stated = [device, n, statement]
 //! body   = salt:16  what it says
 //! id     = BLAKE3(fields)
 //! ```
 //!
+//! **What never changes**, in any version: that a letter has three parts,
+//! what the signature covers, and `fields` up to `device`. So every app can
+//! tell who signed a letter of a later version, and doesn't have to keep
+//! what comes from nobody.
+//!
 //! Everything in `fields` means the same whatever the kind is. So an app
 //! that doesn't know a kind can still tell who wrote the letter and where it
-//! belongs, keeps it, and says that it needs a newer Pooch.
+//! belongs, keeps it, and says that it needs a newer Pooch, or says nothing
+//! if the letter is `quiet`.
+//!
+//! **What can be added later** without a new version: kinds, and more items
+//! behind the text of a message or an edit. An app that doesn't know those
+//! shows the text and says that there is more. Files belong there: their
+//! IDs and keys go when the text goes.
 //!
 //! The signature covers only a hash of the body. So what a letter said can
 //! go, and the rest still shows whose it was and that none is missing: one
@@ -28,7 +42,7 @@ use super::{SIZES, sized};
 /// begins like that, and an entry in a log is a map and not a list: nobody
 /// can take a letter for something else, or put one into a log.
 const CONTEXT: &str = "pooch private letter";
-/// Changes only if `fields` itself does.
+/// Changes only if `fields` behind `device` does.
 const VERSION: u64 = 1;
 /// HPKE `info`.
 const ENVELOPE: &str = "pooch private envelope v1";
@@ -44,6 +58,8 @@ pub(crate) const MAX_PARENTS: usize = 16;
 /// Heads of the membership log that one letter names. The server ties loose
 /// ends together before there are more.
 pub(crate) const MAX_HEADS: usize = 32;
+/// Devices that one letter names as left out.
+pub(crate) const MAX_LEFT_OUT: usize = 12;
 /// The longest text, in bytes. With everything that can be around it, it
 /// fits into the largest envelope.
 pub const MAX_TEXT: usize = 24 * 1024;
@@ -59,29 +75,57 @@ pub const MAX_EMOJI: usize = 64;
 /// A letter's ID: the hash of its signed bytes (without the signature).
 pub type LetterId = Hash;
 
-/// The random start of a conversation between three people or more: the same
-/// ones can have several.
-pub type Start = [u8; 16];
+/// The start of a conversation between three people or more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// Random: the same people can have several.
+    pub random: [u8; 16],
+    /// The conversation that this one goes on from. When somebody is added
+    /// or leaves, that is a new conversation which names the old one: the
+    /// people are part of its ID, so nobody can be added in secret. No app
+    /// does that yet.
+    pub from: Option<Hash>,
+}
+
+impl Start {
+    pub(crate) fn write(&self, e: &mut Enc) {
+        e.array(2).bytes(&self.random).opt(&self.from, |e, h| {
+            e.hash(h);
+        });
+    }
+
+    pub(crate) fn read(d: &mut Dec<'_>) -> Result<Start, WireError> {
+        d.array_of(2)?;
+        Ok(Start {
+            random: sized(d)?,
+            from: d.opt(|d| d.hash())?,
+        })
+    }
+}
+
+/// The last statement of a server that its author had and at which somebody
+/// or some device was put out. The server can't read it here. So whoever was
+/// told something else by the server can notice
+/// ([`pooch_log::CommunityStore::told_otherwise`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stated {
+    /// The server's device.
+    pub device: PublicKey,
+    /// Its number.
+    pub n: u64,
+    /// Its ID.
+    pub id: Hash,
+}
 
 /// The ID of the conversation of these people. For two it is the same on
 /// every device, without anybody opening it. Whoever knows the members can
 /// work that one out, so it must never be anywhere but on the devices of
 /// the two.
 pub fn conversation(community: &CommunityId, people: &[IdentityId], start: Option<&Start>) -> Hash {
-    let mut m = community.0.to_vec();
-    m.extend(start.into_iter().flatten());
-    for p in sorted(people.to_vec()) {
-        m.extend_from_slice(&p.0);
-    }
-    Hash(derive_key("pooch private conversation v1", &m))
-}
-
-/// One hash for a set of devices.
-pub(crate) fn devices_hash(devices: &[PublicKey]) -> Hash {
-    let mut all: Vec<[u8; 32]> = devices.iter().map(|d| d.0).collect();
-    all.sort_unstable();
-    all.dedup();
-    Hash(derive_key("pooch private devices v1", &all.concat()))
+    let mut e = Enc::new();
+    e.array(3).hash(community).opt(&start, |e, s| s.write(e));
+    e.hash_set(&sorted(people.to_vec()));
+    Hash(derive_key("pooch private conversation v1", &e.into_bytes()))
 }
 
 fn sorted<T: Ord>(mut all: Vec<T>) -> Vec<T> {
@@ -170,21 +214,14 @@ impl Content {
     /// What isn't as this version writes it is kept as it came.
     pub(crate) fn decode(kind: u64, about: Option<LetterId>, body: &[u8]) -> Content {
         let target = || about.ok_or(WireError::Shape("about what?".into()));
+        // Behind the text there can be more ([`has_more`]).
+        let text = first_text(body).map(|(text, _)| text);
+        match (kind, text, about) {
+            (MESSAGE, Some(text), reply_to) => return Content::Message { text, reply_to },
+            (EDIT, Some(text), Some(target)) => return Content::Edit { target, text },
+            _ => {}
+        }
         let read = |d: &mut Dec<'_>| match kind {
-            MESSAGE => {
-                d.array_of(1)?;
-                Ok(Content::Message {
-                    text: d.str()?,
-                    reply_to: about,
-                })
-            }
-            EDIT => {
-                d.array_of(1)?;
-                Ok(Content::Edit {
-                    target: target()?,
-                    text: d.str()?,
-                })
-            }
             DELETE => {
                 d.array_of(0)?;
                 Ok(Content::Delete { target: target()? })
@@ -222,6 +259,15 @@ impl Content {
     }
 }
 
+/// The text that a message or an edit begins with, and whether there is
+/// more behind it.
+fn first_text(body: &[u8]) -> Option<(String, bool)> {
+    let mut d = Dec::new(body);
+    let n = d.array_any().ok().filter(|n| *n > 0)?;
+    let text = d.str().ok()?;
+    (n > 1 || d.finish().is_ok()).then_some((text, n > 1))
+}
+
 /// A letter to everybody in a conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Letter {
@@ -246,11 +292,15 @@ pub struct Letter {
     pub parents: Vec<LetterId>,
     /// The heads of the membership log that its author had.
     pub heads: Vec<EntryId>,
-    /// Which devices it was written to: a hash of the sorted list, the
-    /// author's own included.
-    pub devices: Hash,
+    /// What the server had told its author.
+    pub stated: Option<Stated>,
+    /// Devices of people in the conversation that it wasn't written to,
+    /// because they had never signed in: twelve of them at most.
+    pub left_out: Vec<PublicKey>,
     /// The author's clock (ms), only for display.
     pub ts: u64,
+    /// An app that doesn't know this kind doesn't mention it.
+    pub quiet: bool,
     /// What it says. Of a bare one: nothing, but what it was about.
     pub content: Content,
 }
@@ -272,8 +322,8 @@ pub struct Signed {
 /// Why something isn't a letter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unread {
-    /// It may be one, from a later version of Pooch.
-    Newer,
+    /// It is one from a later version of Pooch, signed by this device.
+    Newer(By),
     /// It makes no sense, or the signature is wrong.
     Junk,
 }
@@ -298,11 +348,31 @@ fn unwrap(bytes: &[u8]) -> Result<Parts, WireError> {
     decode_canonical(bytes, read, wrap)
 }
 
-/// The version that `fields` begins with, if it is a letter at all.
-fn version(fields: &[u8]) -> Option<u64> {
+/// Who signed a letter, in every version of the format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct By {
+    /// The community.
+    pub community: CommunityId,
+    /// Who it says it is from.
+    pub author: IdentityId,
+    /// The device whose signature it has.
+    pub device: PublicKey,
+}
+
+/// What `fields` begins with in every version.
+fn beginning(fields: &[u8]) -> Option<(u64, By)> {
     let mut d = Dec::new(fields);
-    d.array_any().ok()?;
-    (d.str().ok()? == CONTEXT).then(|| d.u64().ok())?
+    d.array_any().ok().filter(|n| *n > 5)?;
+    if d.str().ok()? != CONTEXT {
+        return None;
+    }
+    let version = d.u64().ok()?;
+    let by = By {
+        community: d.hash().ok()?,
+        author: d.hash().ok()?,
+        device: d.key().ok()?,
+    };
+    Some((version, by))
 }
 
 impl Letter {
@@ -314,6 +384,7 @@ impl Letter {
         self.talk = conversation(&self.community, &self.people, self.start.as_ref());
         self.parents = sorted(self.parents);
         self.heads = sorted(self.heads);
+        self.left_out = sorted(self.left_out);
         self.sign_as_it_is(key, salt)
     }
 
@@ -332,23 +403,26 @@ impl Letter {
     /// The bytes that are signed. `said` is the hash of the body.
     fn fields(&self, said: &Hash) -> Vec<u8> {
         let mut e = Enc::new();
-        e.array(16)
+        let left_out: Vec<Hash> = self.left_out.iter().map(|d| Hash(d.0)).collect();
+        e.array(18)
             .str(CONTEXT)
             .u64(VERSION)
             .hash(&self.community)
-            .hash(&self.talk)
-            .opt(&self.start, |e, s| {
-                e.bytes(s);
-            })
-            .hash_set(&self.people)
             .hash(&self.author)
             .key(&self.device)
+            .hash(&self.talk)
+            .opt(&self.start, |e, s| s.write(e))
+            .hash_set(&self.people)
             .u64(self.n)
             .hash_set(&self.parents)
             .hash_set(&self.heads)
-            .hash(&self.devices)
+            .opt(&self.stated, |e, s| {
+                e.array(3).key(&s.device).u64(s.n).hash(&s.id);
+            })
+            .hash_set(&left_out)
             .u64(self.ts)
             .u64(self.content.kind())
+            .bool(self.quiet)
             .opt(&self.content.target().copied(), |e, t| {
                 e.hash(t);
             })
@@ -359,33 +433,42 @@ impl Letter {
     fn read(fields: &[u8], body: Option<&[u8]>) -> Result<Letter, WireError> {
         let shape = |what: &str| WireError::Shape(what.into());
         let read = |d: &mut Dec<'_>| {
-            d.array_of(16)?;
+            d.array_of(18)?;
             if d.str()? != CONTEXT || d.u64()? != VERSION {
                 return Err(shape("not a letter"));
             }
-            let l = Letter {
+            let mut l = Letter {
                 community: d.hash()?,
-                talk: d.hash()?,
-                start: d.opt(sized)?,
-                people: d.hash_set()?,
                 author: d.hash()?,
                 device: d.key()?,
+                talk: d.hash()?,
+                start: d.opt(Start::read)?,
+                people: d.hash_set()?,
                 n: d.u64()?,
                 parents: d.hash_set()?,
                 heads: d.hash_set()?,
-                devices: d.hash()?,
+                stated: d.opt(|d| {
+                    d.array_of(3)?;
+                    Ok(Stated {
+                        device: d.key()?,
+                        n: d.u64()?,
+                        id: d.hash()?,
+                    })
+                })?,
+                left_out: d.hash_set()?.iter().map(|h| PublicKey(h.0)).collect(),
                 ts: d.u64()?,
-                content: {
-                    let (kind, about) = (d.u64()?, d.opt(|d| d.hash())?);
-                    let content = match body {
-                        Some(b) => b
-                            .get(size_of::<Salt>()..)
-                            .map(|b| Content::decode(kind, about, b)),
-                        None => Content::bare(kind, about),
-                    };
-                    content.ok_or(shape("nothing in it"))?
-                },
+                quiet: false,
+                content: Content::Delete { target: Hash::ZERO },
             };
+            let kind = d.u64()?;
+            l.quiet = d.bool()?;
+            let about = d.opt(|d| d.hash())?;
+            let said = body.map(|b| b.get(size_of::<Salt>()..));
+            let content = match said {
+                Some(b) => b.map(|b| Content::decode(kind, about, b)),
+                None => Content::bare(kind, about),
+            };
+            l.content = content.ok_or(shape("nothing in it"))?;
             Ok((l, d.hash()?))
         };
         let (l, said) = decode_canonical(fields, read, |(l, said)| l.fields(said))?;
@@ -404,6 +487,9 @@ impl Letter {
         if l.n == 0 || l.parents.len() > MAX_PARENTS {
             return Err(shape("too many parents, or no number"));
         }
+        if l.left_out.len() > MAX_LEFT_OUT {
+            return Err(shape("too many left out"));
+        }
         if l.heads.is_empty() || l.heads.len() > MAX_HEADS {
             return Err(shape("no heads, or too many"));
         }
@@ -415,19 +501,20 @@ impl Signed {
     /// Decodes strictly and checks the signature. Says nothing about whose
     /// device that is.
     pub fn decode(bytes: &[u8]) -> Result<Signed, Unread> {
-        let s = Signed::restore(bytes)?;
-        let by = s.letter.device;
-        by.verify(SigAlg::Ed25519, &s.fields, &Signature(s.sig))
+        let (fields, sig, _) = unwrap(bytes).map_err(|_| Unread::Junk)?;
+        let (_, by) = beginning(&fields).ok_or(Unread::Junk)?;
+        by.device
+            .verify(SigAlg::Ed25519, &fields, &Signature(sig))
             .map_err(|_| Unread::Junk)?;
-        Ok(s)
+        Signed::restore(bytes)
     }
 
     /// One that was checked before and kept on this device.
     pub(crate) fn restore(bytes: &[u8]) -> Result<Signed, Unread> {
         let (fields, sig, body) = unwrap(bytes).map_err(|_| Unread::Junk)?;
-        match version(&fields) {
-            Some(VERSION) => {}
-            Some(v) if v > VERSION => return Err(Unread::Newer),
+        match beginning(&fields) {
+            Some((VERSION, _)) => {}
+            Some((v, by)) if v > VERSION => return Err(Unread::Newer(by)),
             _ => return Err(Unread::Junk),
         }
         Ok(Signed {
@@ -442,6 +529,15 @@ impl Signed {
     /// Whether what it said is gone.
     pub fn is_bare(&self) -> bool {
         self.body.is_none()
+    }
+
+    /// Whether its text has something with it that this version doesn't
+    /// know.
+    pub fn has_more(&self) -> bool {
+        let kind = self.letter.content.kind();
+        let said = self.body.as_ref().and_then(|b| b.get(size_of::<Salt>()..));
+        let text = said.filter(|_| matches!(kind, MESSAGE | EDIT));
+        text.and_then(first_text).is_some_and(|(_, more)| more)
     }
 
     /// Lets go of what it said. True if there was something, and it is of a
@@ -528,8 +624,14 @@ mod tests {
             n: 1,
             parents: vec![Hash([9; 32]), Hash([8; 32])],
             heads: vec![Hash([7; 32])],
-            devices: Hash([6; 32]),
+            stated: Some(Stated {
+                device: PublicKey([4; 32]),
+                n: 6,
+                id: Hash([6; 32]),
+            }),
+            left_out: vec![PublicKey([5; 32])],
             ts: 1_800_000_000_000,
+            quiet: false,
             content: Content::Message {
                 text: text.into(),
                 reply_to: None,
@@ -538,6 +640,10 @@ mod tests {
     }
 
     const SALT: Salt = [5; 16];
+    const START: Start = Start {
+        random: [1; 16],
+        from: None,
+    };
 
     fn key() -> SigningKey {
         SigningKey::from_seed([7; 32])
@@ -614,20 +720,21 @@ mod tests {
     fn what_makes_no_sense_isnt_a_letter() {
         let good = letter("hi").sign(&key(), &SALT).letter().clone();
         assert!(as_it_is(&good).is_ok());
-        let changes: [fn(&mut Letter); 11] = [
+        let changes: [fn(&mut Letter); 12] = [
             |l| l.n = 0,
             |l| l.author = Hash([4; 32]),
             |l| l.people.truncate(1),
             |l| l.people.push(Hash([4; 32])), // three without a start
-            |l| l.start = Some([1; 16]),      // two with one
+            |l| l.start = Some(START),        // two with one
             |l| l.talk = Hash([5; 32]),
             |l| l.community = Hash([5; 32]), // the conversation is of another
             |l| l.heads.clear(),
             |l| l.heads = (0..33).map(|n| Hash([n; 32])).collect(),
             |l| l.parents = (0..17).map(|n| Hash([n; 32])).collect(),
+            |l| l.left_out = (0..13).map(|n| PublicKey([n; 32])).collect(),
             |l| {
                 l.people = (0..11).map(|n| Hash([n; 32])).collect();
-                l.start = Some([1; 16]);
+                l.start = Some(START);
                 l.talk = conversation(&l.community, &l.people, l.start.as_ref());
             },
         ];
@@ -653,19 +760,34 @@ mod tests {
         let back = Signed::decode(&s.bytes()).unwrap();
         assert_eq!(back.letter().content, l.content);
         assert_eq!(back.letter().author, Hash([2; 32]));
-        // A message with something more in it is one too.
+        // The text of a message can be read whatever else comes with it.
         let mut e = Enc::new();
         e.array(2).str("hi").u64(5);
         l.content = unknown(1, e.into_bytes());
-        let back = Signed::decode(&l.clone().sign(&key(), &SALT).bytes()).unwrap();
-        assert_eq!(back.letter().content, l.content);
-        // And one whose every other field may have changed.
+        let s = l.sign(&key(), &SALT);
+        let back = Signed::decode(&s.bytes()).unwrap();
+        assert_eq!(back.letter().content, letter("hi").content);
+        assert!(back.has_more() && back.bytes() == s.bytes());
+        assert!(!letter("hi").sign(&key(), &SALT).has_more());
+        // And of a later version whose every other field has changed, who
+        // signed it.
         let mut e = Enc::new();
-        e.array(3).str(CONTEXT).u64(2).str("who knows");
+        let by = By {
+            community: Hash([1; 32]),
+            author: Hash([2; 32]),
+            device: key().public(),
+        };
+        e.array(6).str(CONTEXT).u64(2).hash(&by.community);
+        e.hash(&by.author).key(&by.device).str("who knows");
         let fields = e.into_bytes();
-        let sig = key().sign(&fields).0;
-        let later = wrap(&(fields, sig, None));
-        assert_eq!(Signed::decode(&later), Err(Unread::Newer));
+        let mut sig = key().sign(&fields).0;
+        let later = wrap(&(fields.clone(), sig, None));
+        assert_eq!(Signed::decode(&later), Err(Unread::Newer(by)));
+        sig[7] ^= 1;
+        assert_eq!(
+            Signed::decode(&wrap(&(fields, sig, None))),
+            Err(Unread::Junk)
+        );
     }
 
     #[test]
@@ -676,7 +798,13 @@ mod tests {
             conversation(&c, &people, start.as_ref())
         };
         assert_eq!(of(&[2, 3], None), of(&[3, 2], None));
-        let (a, b) = (Some([1; 16]), Some([2; 16]));
+        let random = [2; 16];
+        let (a, b) = (Some(START), Some(Start { random, ..START }));
+        let from = Some(Hash([7; 32]));
+        assert_ne!(
+            of(&[2, 3, 4], a),
+            of(&[2, 3, 4], Some(Start { from, ..START }))
+        );
         assert_eq!(of(&[2, 3, 4], a), of(&[4, 2, 3], a));
         assert_ne!(of(&[2, 3, 4], a), of(&[2, 3, 4], b));
         assert_ne!(of(&[2, 3, 4], a), of(&[2, 3, 5], a));
@@ -699,7 +827,13 @@ mod tests {
         assert_eq!(pad(&short.bytes()).unwrap().len() + KEM + TAG, SIZES[0]);
         let mut l = letter(&"x".repeat(MAX_TEXT));
         l.people = (1..=MAX_PEOPLE as u8).map(|n| Hash([n; 32])).collect();
-        l.start = Some([1; 16]);
+        l.start = Some(Start {
+            from: Some(Hash([1; 32])),
+            ..START
+        });
+        l.left_out = (0..MAX_LEFT_OUT as u8)
+            .map(|n| PublicKey([n; 32]))
+            .collect();
         l.parents = (0..MAX_PARENTS as u8).map(|n| Hash([n; 32])).collect();
         l.heads = (0..MAX_HEADS as u8).map(|n| Hash([n; 32])).collect();
         let s = l.sign(&key(), &SALT);

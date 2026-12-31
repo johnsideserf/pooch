@@ -26,6 +26,7 @@ use crate::send::Draft;
 mod findings;
 mod format;
 mod kinds;
+mod lasting;
 mod limits;
 mod random;
 
@@ -195,8 +196,10 @@ fn letter(c: &MemCommunity, author: &str, people: [&str; 2], text: &str) -> Lett
         n: 1,
         parents: Vec::new(),
         heads: store.membership().heads(),
-        devices: Hash::ZERO,
+        stated: None,
+        left_out: Vec::new(),
         ts: 1,
+        quiet: false,
         content: kinds::message(text),
     }
 }

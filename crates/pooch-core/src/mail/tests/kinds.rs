@@ -6,7 +6,7 @@ use super::*;
 
 /// Alice and Bob with two devices each, and Carl and Dana, in one group.
 /// Alice has said "hello all".
-fn group(seed: u64) -> (tempfile::TempDir, MemCommunity, Hash) {
+pub(super) fn group(seed: u64) -> (tempfile::TempDir, MemCommunity, Hash) {
     let (d, mut c) = pack(seed);
     let others = ["bob", "carl"].map(|p| c.identity(p).unwrap());
     let talk = c
@@ -32,7 +32,7 @@ pub(super) fn write(c: &mut MemCommunity, who: &str, talk: &Hash, what: Content)
     core.private_write(talk, what).unwrap();
 }
 
-fn shown(c: &MemCommunity, who: &str, talk: &Hash) -> Vec<String> {
+pub(super) fn shown(c: &MemCommunity, who: &str, talk: &Hash) -> Vec<String> {
     let v = c.nodes[who].core.private_view_of(talk);
     let said = v.messages.into_iter().map(|m| match m.shown {
         Shown::Text(t) if m.edited => format!("{t} (edited)"),
@@ -48,7 +48,7 @@ fn ids(c: &MemCommunity, who: &str, talk: &Hash) -> Vec<LetterId> {
 }
 
 /// A letter in the group, as `author`'s modified app writes it.
-fn odd(c: &MemCommunity, author: &str, talk: &Hash, content: Content) -> Letter {
+pub(super) fn odd(c: &MemCommunity, author: &str, talk: &Hash, content: Content) -> Letter {
     let id = ids(c, "alice", talk)[0];
     let mut l = c.nodes["alice"].core.private.letter(&id).clone();
     l.author = c.identity(author).unwrap();
@@ -358,7 +358,7 @@ fn a_new_device_doesnt_look_for_what_is_older() {
     assert_eq!(c.nodes["bob3"].core.private_view_of(&talk).missing, 0);
 }
 
-/// What was taken back before it went out arrives as just that.
+/// What was taken back before it went out shows nowhere.
 #[test]
 fn what_is_taken_back_in_time_arrives_without_its_text() {
     let (_d, mut c, talk) = group(79);
@@ -377,7 +377,7 @@ fn what_is_taken_back_in_time_arrives_without_its_text() {
         .unwrap();
     steps(&mut c, 100);
     for who in ["bob", "bob2", "carl"] {
-        assert_eq!(shown(&c, who, &talk), ["hello all", "Deleted"], "{who}");
+        assert_eq!(shown(&c, who, &talk), ["hello all"], "{who}");
         let v = c.nodes[who].core.private_view_of(&talk);
         assert_eq!(v.missing, 0, "{who} has nothing to look for");
         let kept = files(&c.nodes[who].dir).remove(bag::FILE).unwrap();
@@ -400,7 +400,7 @@ fn nobody_can_take_back_a_message_of_somebody_else_by_handing_it_over_bare() {
         assert!(bare.strip());
         hand_over(&c, "carl", bob, seal_for(&c, "carl", &bare, &bob));
         steps(&mut c, 40);
-        assert_eq!(shown(&c, "bob", &talk).last().unwrap(), "Deleted");
+        assert_eq!(shown(&c, "bob", &talk).last().unwrap(), "NoText");
         if restart {
             c.restart("bob").unwrap();
             steps(&mut c, 100);
