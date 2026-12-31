@@ -13,9 +13,9 @@
 use pooch_group::chain::KeyLog;
 use pooch_group::{Config, Engine, FORK_WINDOW_MS, GroupKind, Records};
 use pooch_sim::{Sim, SimBuilder, SimError, T0};
-use pooch_wire::EntryId;
-use pooch_wire::body::{Body, Role};
+use pooch_wire::body::{Body, MlsCommit, MlsOrder, Role};
 use pooch_wire::codec::Dec;
+use pooch_wire::{EntryId, SignedEntry};
 
 const ALL: [&str; 5] = ["server", "owner", "alice", "bob", "carl"];
 
@@ -515,6 +515,180 @@ fn a_copy_of_a_commit_given_up_holds_up_nothing() {
     sim.run(100);
     let next = proposed(&sim, "owner", last);
     assert!(next.is_some_and(|c| c != owners));
+}
+
+/// `body`, for the slot after `prev`, signed as `who`'s app would if it knew
+/// only `heads` of the membership log: what a thief of the device can do.
+fn signed_again(
+    sim: &mut Sim,
+    who: &str,
+    commit: &EntryId,
+    from: &str,
+    prev: EntryId,
+    heads: &[EntryId],
+) -> SignedEntry {
+    let entry = sim.store(from).unwrap().get(commit).cloned().unwrap();
+    let body = Body::decode(entry.entry().kind, &entry.entry().body).unwrap();
+    let Body::MlsCommit(body) = body else {
+        unreachable!()
+    };
+    let prev = Some(prev);
+    let body = Body::MlsCommit(MlsCommit { prev, ..body });
+    let store = sim.store(who).unwrap();
+    let (c, keys) = (store.community(), store.key_log());
+    let parents = store.heads(&keys);
+    let author = sim.author_mut(who).unwrap();
+    author.sign(c, keys, &body, &parents, heads, T0)
+}
+
+/// Somebody has Bob's device key, and signs the Commit that Bob's app has set
+/// aside once more: the same bytes, for the same epoch, but after the
+/// owner's Commit. What is set aside belongs to another branch. With it
+/// Bob's app couldn't follow anybody any more.
+#[test]
+fn the_same_bytes_for_another_slot_are_not_taken_up() {
+    let mut b = before(9320, false);
+    go_back(&mut b);
+    let owners = *chain(&b.sim, "owner").last().unwrap();
+    assert_eq!(chain(&b.sim, "bob").last(), Some(&owners));
+    let kept = bobs_aside(&b);
+    let heads = b.sim.store("bob").unwrap().heads(&b.sim.community());
+    let copy = signed_again(&mut b.sim, "bob", &b.second, "bob", owners, &heads);
+    b.sim.inject("bob", &copy).unwrap();
+    b.sim.step();
+    assert!(bobs_aside(&b) == kept, "it is taken up in the wrong place");
+    b.sim
+        .partition(&[&["owner", "bob"], &["server", "carl"], &["alice"]])
+        .unwrap();
+    b.sim.ban("owner", "fred").unwrap();
+    b.sim.run(60);
+    let theirs = chain(&b.sim, "owner");
+    assert_ne!(theirs.last(), Some(&owners), "there is a next one");
+    assert_eq!(chain(&b.sim, "bob"), theirs);
+    post(&mut b.sim, "owner", "after the thief");
+    b.sim.run(20);
+    read_once(&b.sim, &["owner", "bob"], &["after the thief"]);
+}
+
+/// The same for the right slot, but as if the owner's app knew nothing of the
+/// community. That is wrong for everybody, ordered or not, so the app
+/// doesn't wait for it: it makes the next Commit.
+#[test]
+fn a_commit_given_up_that_was_signed_again_wrongly_holds_up_nothing() {
+    for (seed, ordered) in [(9321, false), (9322, true)] {
+        let (mut sim, last, owners) = given_up(seed);
+        let genesis = sim.genesis().id();
+        let copy = signed_again(&mut sim, "owner", &owners, "bob", last, &[genesis]);
+        sim.inject("owner", &copy).unwrap();
+        if ordered {
+            let Body::MlsCommit(c) = Body::decode(copy.entry().kind, &copy.entry().body).unwrap()
+            else {
+                unreachable!()
+            };
+            let order = Body::MlsOrder(MlsOrder {
+                group: c.group,
+                epoch: c.epoch,
+                commit: copy.id(),
+            });
+            sim.key_entry("owner", &order).unwrap();
+        }
+        sim.ban("owner", "fred").unwrap();
+        sim.run(100);
+        let log = KeyLog::read(sim.store("owner").unwrap());
+        let mut next = log.commits.values().filter(|c| c.prev == Some(last));
+        assert!(next.any(|c| c.id != copy.id()), "ordered: {ordered}");
+    }
+}
+
+const YEAR: u64 = 365 * 24 * 3_600_000;
+
+/// How many copies for going back `e` has on the disk.
+fn copies(e: &Engine) -> usize {
+    let records = e.records();
+    let mut keys = records.keys().filter(|k| k.starts_with(b"g/"));
+    keys.by_ref()
+        .filter(|k| k[34..].starts_with(b"/n/"))
+        .count()
+}
+
+/// The clock of Bob's computer is a year ahead when his app goes back, and
+/// right again afterwards. What it keeps for a while goes as soon as
+/// otherwise, and not in a year.
+#[test]
+fn a_clock_that_was_ahead_keeps_nothing_longer() {
+    let mut b = before(9323, false);
+    let mut e = Engine::from_records(&b.sim.engine("bob").unwrap().records(), Config::default())
+        .unwrap()
+        .unwrap();
+    hand_over(&mut b.sim, "owner", "bob");
+    let key = b.sim.author("bob").unwrap().key();
+    let store = b.sim.store("bob").unwrap();
+    let now = T0 + b.sim.now() * 1000;
+    e.step(store, key, now + YEAR);
+    assert_eq!(aside(&e).len(), 1);
+    assert_eq!(e.secret_count().1, 1, "of the branch that Bob left");
+    e.step(store, key, now);
+    e.step(store, key, now + FORK_WINDOW_MS - 1000);
+    assert_eq!(aside(&e).len(), 1, "not too early either");
+    e.step(store, key, now + FORK_WINDOW_MS);
+    assert!(aside(&e).is_empty());
+    // (He wrote something there, so these stay for four weeks.)
+    e.step(store, key, now + 28 * 24 * 3_600_000);
+    assert_eq!(e.secret_count().1, 0);
+}
+
+/// The same for the copies from before each Commit, which every app has.
+#[test]
+fn old_copies_go_in_time_although_the_clock_was_ahead() {
+    let mut b = before(9324, true);
+    b.sim.set_clock_ahead("carl", YEAR as i64).unwrap();
+    b.sim.heal();
+    settle(&mut b.sim);
+    let kept = |b: &Before| copies(b.sim.engine("carl").unwrap());
+    assert!(kept(&b) > 0);
+    b.sim.set_clock_ahead("carl", 0).unwrap();
+    b.sim.run(5);
+    assert!(kept(&b) > 0, "not at once");
+    b.sim.skip_clock(FORK_WINDOW_MS);
+    b.sim.run(5);
+    assert_eq!(kept(&b), 0);
+}
+
+/// Going back deletes copies, and it can leave more to save than fits into
+/// one transaction: the file is written anew.
+#[test]
+fn going_back_writes_the_file_anew() {
+    let mut b = before(9325, false);
+    let mut app = App::start(b.sim.engine("bob").unwrap().records());
+    app.engine.take_forgot_key();
+    hand_over(&mut b.sim, "owner", "bob");
+    app.step(&b.sim, true);
+    assert!(!app.engine.chain(general(&b.sim)).contains(&b.first));
+    assert!(app.engine.take_forgot_key());
+}
+
+/// Bob's computer was off for a month. What is set aside goes when his app
+/// is opened, in its first step.
+#[test]
+fn what_is_set_aside_goes_when_a_closed_app_starts() {
+    let mut b = before(9326, false);
+    go_back(&mut b);
+    assert_eq!(bobs_aside(&b).len(), 1);
+    b.sim.skip_clock(30 * 24 * 3_600_000);
+    let records = b.sim.engine("bob").unwrap().records();
+    let mut e = Engine::from_records(&records, Config::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(aside(&e).len(), 1);
+    let key = b.sim.author("bob").unwrap().key();
+    let month = 30 * 24 * 3_600_000;
+    e.step(
+        b.sim.store("bob").unwrap(),
+        key,
+        T0 + b.sim.now() * 1000 + month,
+    );
+    assert!(aside(&e).is_empty());
+    assert!(e.take_forgot_key());
 }
 
 /// When only what is set aside goes, and no other copy with it, the file is

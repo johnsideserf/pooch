@@ -1146,8 +1146,18 @@ fn a_commit_by_somebody_who_was_out_does_not_count() {
         });
         let order = signed_citing(&mut sim, "server", &order, &now);
         store.insert_signed(order).unwrap();
+        // It is listed now, but whether it was allowed is asked by who comes
+        // to the slot (more of that in `ordered.rs`).
         let log = KeyLog::read(&store);
-        assert_eq!(log.commits.contains_key(&e.id()), taken, "{heads:?}");
+        assert_eq!(log.commits[&e.id()].counts, taken, "{heads:?}");
+        assert_eq!(store.old_states(), 0);
+        let mut server = sim
+            .load_engine(&sim.saved_engine("server").unwrap())
+            .unwrap();
+        let key = sim.author("server").unwrap().key();
+        server.step(&store, key, pooch_sim::T0 + sim.now() * 1000);
+        let chain = server.chain(g);
+        assert!(!chain.is_empty() && !chain.contains(&e.id()), "{heads:?}");
         assert_eq!(sim.inject("server", &e).is_ok(), taken, "{heads:?}");
     }
     // Somebody banned can always pretend not to have heard of it. That puts

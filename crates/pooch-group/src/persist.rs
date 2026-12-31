@@ -20,6 +20,7 @@
 //! x/<group:32><epoch:u64be><branch:32>   [secret, created_at, orphaned_at / null]
 //! h/<key id:16>             a history (period) key from a grant
 //! i/<entry:32>              a Commit found invalid (empty)
+//! l/<entry:32>              a Commit that this device can't check: 1 if it looks right, or 0
 //! d/<entry:32>              a history grant already opened (empty)
 //!
 //! pending = [epoch, prev / null, commit, welcome / null]
@@ -267,6 +268,9 @@ impl Engine {
         for i in &self.invalid {
             r.insert(prefixed(b"i/", &i.0), Vec::new());
         }
+        for (i, right) in &self.looks {
+            r.insert(prefixed(b"l/", &i.0), vec![u8::from(*right)]);
+        }
         for i in &self.done_grants {
             r.insert(prefixed(b"d/", &i.0), Vec::new());
         }
@@ -480,13 +484,20 @@ impl Engine {
             );
         }
 
+        let mut aside = BTreeSet::new();
         for (k, v) in under(records, b"a/") {
             if k.len() != 2 * 32 {
                 return Err(GroupError::Decode("set-aside key".into()));
             }
             let (g, commit) = k.split_at(32);
             let key = (hash_of(g).map_err(bad)?, hash_of(commit).map_err(bad)?);
-            e.aside.insert(key, dec_snap(&v).map_err(bad)?);
+            aside.insert(key);
+            // Only for a rare case: without it the app still works. The next
+            // save deletes a bad one.
+            match dec_snap(&v) {
+                Ok(s) => drop(e.aside.insert(key, s)),
+                Err(_) => e.forgot_key = true,
+            }
         }
 
         for (k, v) in records.range(b"x/".to_vec()..) {
@@ -523,6 +534,9 @@ impl Engine {
         for k in under(records, b"i/").keys() {
             e.invalid.insert(hash_of(k).map_err(bad)?);
         }
+        for (k, v) in under(records, b"l/") {
+            e.looks.insert(hash_of(&k).map_err(bad)?, v == [1]);
+        }
         for k in under(records, b"d/").keys() {
             e.done_grants.insert(hash_of(k).map_err(bad)?);
         }
@@ -534,7 +548,7 @@ impl Engine {
             small: e.small_records(),
             groups: e.groups.keys().copied().collect(),
             snaps: e.snap_ids(),
-            aside: e.aside.keys().copied().collect(),
+            aside,
             full: false,
         };
         Ok(Some(e))
@@ -581,5 +595,23 @@ mod tests {
         assert_eq!(group_key(&g, b"m").len(), 2 + 32 + 2);
         assert!(snap_key(&g, 3).starts_with(&group_prefix(&g)));
         assert_eq!(&snap_key(&g, 3)[35..37], b"n/");
+    }
+
+    /// What is set aside is only for a rare case. If it can't be read, the
+    /// app starts without it, and it goes from the disk.
+    #[test]
+    fn a_bad_record_of_what_is_set_aside_stops_nothing() {
+        let id = |n: u8| Hash([n; 32]);
+        let key = pooch_crypto::SigningKey::from_seed([1; 32]);
+        let e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
+        let mut records = e.records();
+        let bad = aside_key(&(id(3), id(4)));
+        records.insert(bad.clone(), vec![7; 40]);
+        let mut e = Engine::from_records(&records, Config::default())
+            .unwrap()
+            .unwrap();
+        assert!(e.aside.is_empty());
+        assert_eq!(e.take_changes(), [KvOp::Delete(bad)]);
+        assert!(e.take_forgot_key(), "the file still has it");
     }
 }

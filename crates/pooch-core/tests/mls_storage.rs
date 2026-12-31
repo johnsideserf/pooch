@@ -358,10 +358,24 @@ fn a_prepared_commit_that_was_set_aside_is_gone_from_the_disk() {
     let kept = aside(&mut c);
     assert_eq!(kept.len(), 1);
     let dir = c.node("bob").unwrap().dir.clone();
+    // Not the record as a whole, but what it had prepared for the second
+    // Commit, the secrets of the next epoch with it: that was in the file
+    // before, in a copy under another name. (The secrets of the epoch
+    // before it stay: they are what was prepared for the first Commit, and
+    // that belongs to the one copy that is kept while Bob is alone.)
+    let mut d = pooch_wire::codec::Dec::new(&kept[0]);
+    d.array_of(3).unwrap();
+    let state = d.list(|d| {
+        d.array_of(2)?;
+        Ok((d.bytes()?.to_vec(), d.bytes()?.to_vec()))
+    });
+    let mut state = state.unwrap().into_iter();
+    let (_, prepared) = state.find(|(k, _)| k.starts_with(b"GroupState")).unwrap();
+    assert!(prepared.len() > 1000);
     let on_disk = || {
         let files = all_files(&dir);
         let mut all = files.values();
-        all.any(|f| f.windows(kept[0].len()).any(|w| w == kept[0]))
+        all.any(|f| f.windows(prepared.len()).any(|w| w == prepared))
     };
     assert!(on_disk());
     let all = |c: &mut MemCommunity| c.node("bob").unwrap().core.groups().engine().records();
