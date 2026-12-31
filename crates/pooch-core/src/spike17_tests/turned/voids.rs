@@ -5,6 +5,7 @@ use pooch_wire::Hash;
 use pooch_wire::body::Void;
 
 use super::*;
+use crate::moderation::BanWith;
 
 fn void(entries: &[EntryId]) -> Body {
     let mut entries = entries.to_vec();
@@ -71,6 +72,53 @@ fn the_door_takes_a_void_by_the_owner_and_nobody_else() {
         let mut texts = view.messages.iter().map(|m| m.text.as_str());
         assert!(texts.any(|m| m == "back again"), "{who}");
     }
+}
+
+/// Bob's phone is stolen. The thief demotes Bob as if from before he banned
+/// Carl, so that the ban doesn't count for now, and then removes the device
+/// he did it with. The server doesn't take that: the ban would be void for
+/// good. So the owner can bring it back.
+#[test]
+fn a_void_brings_back_what_a_thief_wanted_gone() {
+    let (mut t, _) = two_admins(4153);
+    let (bob, carl, good) = (t.id("bob"), t.id("carl"), t.key("bob"));
+    let before = t.heads();
+    t.core("bob").ban_member(carl, BanWith::default()).unwrap();
+    t.put_out("carl");
+    t.settle();
+    let banned = t.heads();
+    t.steps_of(pooch_sync::GRACE as u32 + 1);
+    let down = t.enters("phone", before.clone(), &role(bob, Role::Member));
+    assert_eq!(t.role_of(&bob), Some(Role::Member));
+    assert_eq!(t.role_of(&carl), Some(Role::Admin), "the ban fell with it");
+    let gone = Body::DeviceRemove(DeviceChange { device: good });
+    let said = t.door_says("phone", vec![down], &gone);
+    assert_eq!(said, Some(NotTaken::HasntSeen));
+
+    t.enters("owner", t.heads(), &void(&[down]));
+    assert_eq!(t.role_of(&bob), Some(Role::Admin));
+    assert_eq!(t.role_of(&carl), None, "the ban is back");
+    assert!(
+        banned
+            .iter()
+            .all(|e| t.c.host.store().membership().is_effective(e))
+    );
+    // Bob puts the thief out as anybody does, although they do it again and
+    // go on with more that doesn't count for now.
+    t.enters("phone", before.clone(), &role(bob, Role::Mod));
+    for n in 0..3 {
+        t.enters(
+            "phone",
+            before.clone(),
+            &role(carl, [Role::Member, Role::Mod][n % 2]),
+        );
+    }
+    let phone = t.key("phone");
+    t.remove("bob", phone);
+    t.settle();
+    let view = t.c.host.store().membership();
+    assert!(!view.device_valid_at(&bob, &phone, &view.heads()));
+    assert!(view.device_valid_at(&bob, &good, &view.heads()));
 }
 
 /// The owner puts the server out and takes that back. Whoever the server
