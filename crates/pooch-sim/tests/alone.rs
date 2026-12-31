@@ -420,7 +420,9 @@ fn an_app_alone_for_forty_weeks_keeps_26_old_copies() {
         .unwrap();
     let (mut first, mut most) = (None, 0);
     for week in 1..=40 {
-        days(&mut sim, 7);
+        // (Day by day it takes seven times as long and shows the same.)
+        sim.skip_clock(7 * DAY);
+        sim.run(40);
         let now = T0 + sim.now() * 1000 + skipped + week * 7 * DAY;
         // (When each was made.)
         let mut old = copies(&sim, "bob", now);

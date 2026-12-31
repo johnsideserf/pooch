@@ -2016,7 +2016,7 @@ impl Engine {
         if !clean {
             return Err(Blocked::PendingRemoval);
         }
-        if self.is_agent(&view) && store.cite_as_agent(log, &self.device, None).is_none() {
+        if self.is_agent(view) && store.cite_as_agent(log, &self.device, None).is_none() {
             return Err(Blocked::AgentsInARow);
         }
         Ok((g, l.group.epoch().as_u64()))
@@ -2068,7 +2068,7 @@ impl Engine {
         ts: u64,
     ) -> Result<SignedEntry, Blocked> {
         let (g, epoch) = self.sendable(store, &log)?;
-        let parents = if self.is_agent(&store.membership()) {
+        let parents = if self.is_agent(store.membership()) {
             store
                 .cite_as_agent(&log, &key.public(), target_of(body))
                 .ok_or(Blocked::AgentsInARow)?

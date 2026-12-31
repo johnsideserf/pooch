@@ -273,6 +273,8 @@ fn junk_for_a_dm_is_looked_at_once() {
     let states = |sim: &Sim, who: &str| sim.engine(who).unwrap().states_worked_out();
     for who in ["server", "owner"] {
         let before = states(&sim, who);
+        // Each had its turn: a real one after them doesn't wait for good.
+        assert!(before >= 50, "{who}: {before}");
         sim.run(5);
         assert_eq!(states(&sim, who) - before, 0, "{who}");
     }
