@@ -49,7 +49,7 @@ use openmls::prelude::{
 use openmls_libcrux_crypto::CryptoProvider;
 use pooch_auth::{CommunityState, MembershipView, Readers};
 use pooch_crypto::{AeadAlg, AlgIds, PublicKey, SigningKey};
-use pooch_log::{AGENT_LOOP_LIMIT, CommunityStore, LogStatus, Opened};
+use pooch_log::{CommunityStore, LogStatus, Opened};
 use pooch_wire::body::{Blob, Body, GroupRef, HistoryGrant, KeyPackageBody, MlsCommit, MlsOrder};
 use pooch_wire::envelope::{SealHeader, file_refs};
 use pooch_wire::file::FileRefs;
@@ -2016,11 +2016,15 @@ impl Engine {
         if !clean {
             return Err(Blocked::PendingRemoval);
         }
-        let agent = view.identities().agent_of(view.graph(), &self.me).is_some();
-        if agent && store.agents_in_a_row(log) >= AGENT_LOOP_LIMIT {
+        if self.is_agent(&view) && store.cite_as_agent(log, &self.device, None).is_none() {
             return Err(Blocked::AgentsInARow);
         }
         Ok((g, l.group.epoch().as_u64()))
+    }
+
+    fn is_agent(&self, view: &MembershipView) -> bool {
+        let agent = view.identities().agent_of(view.graph(), &self.me);
+        agent.is_some()
     }
 
     /// A sealed content entry in `log`, or why not now.
@@ -2064,6 +2068,13 @@ impl Engine {
         ts: u64,
     ) -> Result<SignedEntry, Blocked> {
         let (g, epoch) = self.sendable(store, &log)?;
+        let parents = if self.is_agent(&store.membership()) {
+            store
+                .cite_as_agent(&log, &key.public(), target_of(body))
+                .ok_or(Blocked::AgentsInARow)?
+        } else {
+            store.cite(&log, &key.public(), target_of(body))
+        };
         let branch = self
             .heads
             .get(&g)
@@ -2105,7 +2116,7 @@ impl Engine {
             kind: body.kind(),
             author,
             seq,
-            parents: store.cite(&log, &key.public(), target_of(body)),
+            parents,
             auth_heads: store.heads(&c),
             ts,
             alg: AlgIds {

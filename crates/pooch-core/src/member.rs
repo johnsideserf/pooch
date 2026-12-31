@@ -700,6 +700,11 @@ impl MemberCore {
         Ok(m)
     }
 
+    /// The key of this device.
+    pub fn device(&self) -> PublicKey {
+        self.profile.device.public()
+    }
+
     /// The group engine.
     pub fn groups(&self) -> &Groups {
         &self.groups

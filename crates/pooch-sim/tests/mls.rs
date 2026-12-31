@@ -714,6 +714,41 @@ fn an_agent_signs_nothing_that_counts_for_nobody() {
     }
 }
 
+/// Alice asks the owner's agent something at the same moment as her own
+/// agent writes its fifth entry in a row. Her agent has to wait for a
+/// person, but the other one answers: it leaves out the full row.
+#[test]
+fn an_agents_full_row_does_not_silence_the_others() {
+    let mut sim = SimBuilder::new(47)
+        .mls()
+        .member("alice", Role::Member)
+        .agent("noisy", "alice")
+        .agent("bot", "owner")
+        .build();
+    settle(&mut sim);
+    for i in 0..4 {
+        post(&mut sim, "noisy", "general", &format!("noise {i}"));
+    }
+    settle(&mut sim);
+    sim.partition(&[&["server", "owner", "alice", "bot"], &["noisy"]])
+        .unwrap();
+    post(&mut sim, "noisy", "general", "noise 4");
+    post(&mut sim, "alice", "general", "bot, are you there?");
+    sim.run(5);
+    sim.heal();
+    settle(&mut sim);
+    assert!(sim.post("noisy", "general", "too many").is_err());
+    for i in 0..5 {
+        sim.post("bot", "general", &format!("yes {i}")).unwrap();
+        settle(&mut sim);
+    }
+    assert!(sim.post("bot", "general", "one too many").is_err());
+    let all = statuses_of(&sim, "bot");
+    assert_eq!(all.len(), 5);
+    assert!(all.iter().all(EntryStatus::is_accepted), "{all:?}");
+    assert!(reads(&sim, "alice", "general", "yes 4"));
+}
+
 /// An agent wrote six messages on a branch that lost, with its owner in
 /// between. Sealed again they are six in a row. The sixth waits until a
 /// person has written; it isn't signed again at every step for good.
