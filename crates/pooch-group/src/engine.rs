@@ -36,9 +36,10 @@
 //! entry's `auth_heads` (so the answer never changes later): it parses as
 //! a `PublicMessage` Commit for the group and epoch; openmls accepts it
 //! (signatures, tree, confirmation tag); the MLS sender is the entry's own
-//! identity and device; it contains only Add and Remove proposals; every
-//! added leaf is wanted in the group and every removed leaf is not; the
-//! committer's new leaf keeps its credential and key.
+//! identity and device, one that has a say in the group and has seen as
+//! much as the Commit before; it contains only Add and Remove proposals;
+//! every added leaf is wanted in the group and every removed leaf is not;
+//! the committer's new leaf keeps its credential and key.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -346,6 +347,22 @@ fn fits(
         }
     }
     true
+}
+
+/// Whether the author of `rec` cites at least as much of the membership log
+/// as the Commit before it does. An honest app always does: it can't have
+/// that one without what it cites. Otherwise somebody could go back to a
+/// state of long ago and put out everybody who came since.
+fn keeps_up(view: &MembershipView, log: &KeyLog, rec: &CommitRec) -> bool {
+    let Some(prev) = rec.prev else {
+        return true;
+    };
+    let Some(prev) = log.commits.get(&prev) else {
+        return false;
+    };
+    let seen = view.closure(&rec.auth_heads);
+    let mut node = prev.auth_heads.iter().map(|h| view.graph().idx(h));
+    node.all(|n| n.is_some_and(|n| seen.contains(n)))
 }
 
 /// Whether key-log entry `later` has `earlier` among its causal ancestors
@@ -818,7 +835,7 @@ impl Engine {
                     })
                     && let Some(rec) = log.commits.get(&c)
                 {
-                    match self.looks_right(view, rec, kind) {
+                    match self.looks_right(view, log, rec, kind) {
                         Some(true) => {}
                         Some(false) => continue,
                         None => return false,
@@ -1011,11 +1028,20 @@ impl Engine {
 
     /// Checks `c` against the local state at its slot. Never changes the
     /// state: it is restored from a snapshot afterwards.
-    fn check(&mut self, view: &MembershipView, rec: &CommitRec, g: &GroupRef) -> Check {
+    fn check(
+        &mut self,
+        view: &MembershipView,
+        log: &KeyLog,
+        rec: &CommitRec,
+        g: &GroupRef,
+    ) -> Check {
         let community = self.community;
         let Some(kind) = self.groups.get(g).map(|l| l.kind) else {
             return Check::Invalid;
         };
+        if !keeps_up(view, log, rec) {
+            return Check::Invalid;
+        }
         let spec = self.spec_at(view, &rec.auth_heads, kind);
         let Some(l) = self.groups.get_mut(g) else {
             return Check::Invalid;
@@ -1090,7 +1116,7 @@ impl Engine {
             };
             (l.storage.snapshot(), l.applied.len(), l.pending.clone())
         };
-        let checked = self.check(view, rec, g);
+        let checked = self.check(view, log, rec, g);
         let Some(l) = self.groups.get_mut(g) else {
             return Ok(false);
         };
@@ -1274,7 +1300,7 @@ impl Engine {
             }
             for c in cands {
                 let rec = log.commits.get(&c)?;
-                match self.check(view, rec, &g) {
+                match self.check(view, log, rec, &g) {
                     Check::Invalid => {
                         self.invalid.insert(c);
                         self.dirty = true;
@@ -1302,7 +1328,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if self.looks_right(view, rec, kind) != Some(true) {
+                if self.looks_right(view, log, rec, kind) != Some(true) {
                     continue;
                 }
                 self.ordered.insert((c, Some(rec.author)));
@@ -1352,7 +1378,7 @@ impl Engine {
             let mut mine = log.orders.iter().filter(|o| o.author == self.me);
             if mine.any(|o| slot.contains(&o.commit))
                 || self.ordered.iter().any(|(o, _)| slot.contains(o))
-                || !(member || self.looks_right(view, rec, kind) == Some(true))
+                || !(member || self.looks_right(view, log, rec, kind) == Some(true))
             {
                 continue;
             }
@@ -1371,13 +1397,15 @@ impl Engine {
     fn looks_right(
         &mut self,
         view: &MembershipView,
+        log: &KeyLog,
         rec: &CommitRec,
         kind: GroupKind,
     ) -> Option<bool> {
         if let Some(known) = self.looks.get(&rec.id) {
             return Some(*known);
         }
-        let mut right = mls::parse_commit(&rec.commit, &rec.group, rec.epoch).is_ok();
+        let mut right = mls::parse_commit(&rec.commit, &rec.group, rec.epoch).is_ok()
+            && keeps_up(view, log, rec);
         if right {
             if self.new_looks >= NEW_LOOKS {
                 return None;
@@ -1510,7 +1538,7 @@ impl Engine {
             };
             if rec.author != self.me
                 && !self.invalid.contains(c)
-                && self.looks_right(view, rec, kind) != Some(false)
+                && self.looks_right(view, log, rec, kind) != Some(false)
             {
                 return None;
             }
@@ -1591,7 +1619,8 @@ impl Engine {
         let leaves: Vec<Leaf> = mls::members(&self.community, &l.group)
             .into_iter()
             .filter_map(|(_, l)| l)
-            .filter(|l| l.device != self.device)
+            // Somebody banned may still be in the group for a moment.
+            .filter(|l| l.device != self.device && spec.leaves.contains(l))
             .collect();
         let mut out = Vec::new();
         for leaf in leaves {

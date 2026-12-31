@@ -1070,6 +1070,86 @@ fn post_in(sim: &mut Sim, who: &str, log: LogId, text: &str) {
     }
 }
 
+/// Alice makes a Commit as if she had never heard of Carl, who joined after
+/// her: by what she cites he isn't wanted. But she builds on the Commit that
+/// let him in, so she has heard of him.
+#[test]
+fn a_commit_cannot_go_back_to_an_older_membership() {
+    let mut sim = SimBuilder::new(42)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .member("carl", Role::Member)
+        .pending("carl")
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let before = sim.store("alice").unwrap().heads(&sim.community());
+    sim.add_member("owner", "carl").unwrap();
+    settle(&mut sim);
+    assert!(open_epoch(&sim, "carl").is_some());
+    let body = sim.rogue_commit("alice", g, &["carl"], None).unwrap();
+    let hers = signed_citing(&mut sim, "alice", &body, &before);
+    sim.inject("alice", &hers).unwrap();
+    settle(&mut sim);
+    for who in ["server", "owner", "alice", "bob", "carl"] {
+        let chain = sim.engine(who).unwrap().chain(g);
+        assert!(!chain.contains(&hers.id()), "{who}");
+    }
+    post(&mut sim, "alice", "general", "hello carl");
+    settle(&mut sim);
+    assert!(reads(&sim, "carl", "general", "hello carl"));
+}
+
+/// Bob lets Eve into a channel that is closed to others while the server is
+/// away, and the owner bans her. When the server is back it hears of both at
+/// once: Eve is in the group for a moment, but gets no more keys.
+#[test]
+fn somebody_banned_gets_no_history_any_more() {
+    let mut sim = SimBuilder::new(43)
+        .mls()
+        .member("bob", Role::Admin)
+        .member("carl", Role::Member)
+        .member("eve", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    sim.restrict("owner", "general", Some(&["owner", "bob", "carl"]))
+        .unwrap();
+    settle(&mut sim);
+    sim.skip_clock(WEEK_MS);
+    post(&mut sim, "carl", "general", "only for us");
+    settle(&mut sim);
+    let eve = sim.author("eve").unwrap().key().public();
+    let server = sim.identity("server").unwrap();
+    let grants = |sim: &Sim| {
+        let grants = KeyLog::read(sim.store("server").unwrap()).grants;
+        let hers = grants.iter().filter(|g| g.device == eve);
+        hers.filter(|g| g.author == server).count()
+    };
+    let before = grants(&sim);
+    sim.partition(&[&["bob", "eve"], &["owner", "carl"], &["server"]])
+        .unwrap();
+    sim.restrict("bob", "general", Some(&["owner", "bob", "carl", "eve"]))
+        .unwrap();
+    sim.run(100);
+    let leaves = sim.engine("bob").unwrap().leaves(g);
+    assert!(leaves.iter().any(|l| l.device == eve));
+    sim.ban("owner", "eve").unwrap();
+    // All of it is there at the server's next step.
+    let community = sim.community();
+    let keys = sim.store("server").unwrap().key_log();
+    for (who, log) in [("bob", community), ("owner", community), ("bob", keys)] {
+        for e in sim.log_entries(who, &log).unwrap() {
+            let _ = sim.inject("server", &e);
+        }
+    }
+    sim.run(1);
+    sim.heal();
+    settle(&mut sim);
+    assert_eq!(grants(&sim), before);
+}
+
 /// The channel is closed to Alice, who is still in the group for a moment.
 /// What she commits then, knowing that, is refused by those in the group as
 /// well, not only by those who can't check it.
