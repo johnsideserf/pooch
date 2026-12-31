@@ -38,9 +38,9 @@ use crate::{Core, apply};
 pub const TICK: Duration = Duration::from_millis(50);
 /// How long to wait for the relay before trying direct paths anyway.
 const ONLINE_WAIT: Duration = Duration::from_secs(5);
-/// How long a server tries to get its port. Its last run lets go of it in
-/// the background; under load that was seen to take more than three
-/// seconds.
+/// How long a server tries to get each of its ports. Its last run lets go
+/// of them in the background; under load that was seen to take more than
+/// three seconds.
 const PORT_WAIT: Duration = Duration::from_secs(12);
 
 /// [`apply`], and a line on standard error about what couldn't be sent. The
@@ -856,19 +856,30 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
         server: PeerId(endpoint_id(&profile.transport_secret)),
     };
     let relay_at = SocketAddr::new(bind_ip, host.relay_port);
-    let relay = CommunityRelay::spawn_with_urls(relay_at, rules, |_| relay_urls)
-        .await
-        .map_err(|e| CoreError::Network(format!("the relay could not start: {e}")))?;
+    // Members know both ports, so it has to be these. Another program may
+    // have one for a moment, or the server that has just stopped: closing
+    // takes a moment longer than `stop` waits. So each is tried for a while.
+    let start = Instant::now();
+    let relay = loop {
+        let urls = relay_urls.clone();
+        match CommunityRelay::spawn_with_urls(relay_at, rules, |_| urls).await {
+            Ok(relay) => break relay,
+            Err(IrohError::PortInUse(_)) if start.elapsed() < PORT_WAIT => {
+                tokio::time::sleep(TICK).await;
+            }
+            Err(e) => {
+                return Err(CoreError::Network(format!(
+                    "the relay could not start: {e}"
+                )));
+            }
+        }
+    };
     // With a backup relay the server makes that its home relay, so
     // members who can only reach the backup still reach the server.
     let home_relay = match &reach.case {
         crate::reach::Case::BackupRelay(url) => url.clone(),
         _ => own_url.clone(),
     };
-    // Somebody who stops hosting and starts again at once finds the port
-    // still taken by the server that just stopped: closing it takes a
-    // moment longer than `stop` waits. It has to be this port, because
-    // members know it, so it is tried for a while.
     let start = Instant::now();
     let mut net = loop {
         let mut cfg = IrohConfig::new(profile.transport_secret, Some(home_relay.clone()));
