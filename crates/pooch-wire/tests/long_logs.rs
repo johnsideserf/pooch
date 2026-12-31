@@ -13,6 +13,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use pooch_wire::Hash;
+use pooch_wire::dag::CausalGraph;
 use pooch_wire::dag::LogGraph as Graph;
 
 /// How the entries of a log cite each other.
@@ -133,6 +134,40 @@ fn what_a_long_log_costs() {
          order {order:.1?}, closure {closure:.1?}",
         far.0, far.1, near.0, near.1
     );
+}
+
+/// So many lines side by side, tied together now and then or never.
+fn lines(lines: usize, n: usize, ties: bool) -> CausalGraph {
+    let mut g = CausalGraph::new();
+    g.insert(id(0), &[]).unwrap();
+    for i in 1..n {
+        let mut on = vec![id(i.saturating_sub(lines))];
+        if ties && i % 50 == 0 {
+            on.push(id(i - 1));
+        }
+        on.sort();
+        on.dedup();
+        g.insert(id(i), &on).unwrap();
+    }
+    g
+}
+
+/// The membership log keeps what was before each of its entries. That grows
+/// with the entries and not with their square, also if somebody writes many
+/// lines that don't know of each other.
+#[test]
+fn what_was_before_takes_little_room() {
+    let shapes = [1, 2, 30].map(|n| [(n, false), (n, true)]);
+    for (side_by_side, ties) in shapes.into_iter().flatten() {
+        let each = |n: usize| lines(side_by_side, n, ties).bytes() / n;
+        let (half, whole) = (each(10_000), each(20_000));
+        println!("{side_by_side} lines, tied: {ties}: {half} and {whole} bytes for each");
+        assert!(whole < 700, "{whole} bytes for each entry");
+        assert!(
+            whole < half + half / 2 + 20,
+            "{half}, then {whole} for each"
+        );
+    }
 }
 
 /// The worst that a member can do within the limits: a line that cites as

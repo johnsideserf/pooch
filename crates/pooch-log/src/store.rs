@@ -99,6 +99,8 @@ pub struct CommunityStore {
     /// Who may do what, worked out from `membership` when somebody asks
     /// ([`CommunityStore::membership`]).
     view: OnceLock<MembershipView>,
+    /// The last one, from before the newest entries.
+    earlier: Earlier,
     content: BTreeMap<LogId, ContentLog>,
     /// Which log each entry is in.
     location: HashMap<EntryId, LogRef>,
@@ -148,6 +150,22 @@ impl std::fmt::Debug for OldAnswers {
     }
 }
 
+/// A membership view that is out of date, to go on from.
+#[derive(Default)]
+struct Earlier(Mutex<Option<Box<MembershipView>>>);
+
+impl Clone for Earlier {
+    fn clone(&self) -> Self {
+        Earlier::default()
+    }
+}
+
+impl std::fmt::Debug for Earlier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Earlier")
+    }
+}
+
 /// How an entry's body is protected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Protection {
@@ -181,6 +199,7 @@ impl CommunityStore {
             community,
             membership: vec![g.clone()],
             view: OnceLock::from(view),
+            earlier: Earlier::default(),
             content: BTreeMap::new(),
             location: HashMap::new(),
             channels: HashSet::new(),
@@ -272,10 +291,22 @@ impl CommunityStore {
     /// after new entries came in, not with each of them: a thousand at once,
     /// as on starting or joining, would otherwise take a thousand times as
     /// long. It depends on nothing but the entries, so when it is asked for
-    /// changes nothing.
+    /// changes nothing. What can't have changed is taken from the last one.
     pub fn membership(&self) -> &MembershipView {
         self.view.get_or_init(|| {
-            MembershipView::build(self.membership.clone()).unwrap_or_else(|e| {
+            let earlier = &mut *self
+                .earlier
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let view = match earlier.take() {
+                Some(v) => {
+                    let new = self.membership.iter().skip(v.entries().len());
+                    v.with(new.cloned())
+                }
+                None => MembershipView::build(self.membership.clone()),
+            };
+            view.unwrap_or_else(|e| {
                 // `check_membership_refs` looked at all that could be wrong.
                 unreachable!("a stored membership log: {e}")
             })
@@ -443,7 +474,9 @@ impl CommunityStore {
         match log {
             LogRef::Membership => {
                 self.membership.push(e.clone());
-                self.view = OnceLock::new();
+                if let Some(view) = self.view.take() {
+                    self.earlier = Earlier(Mutex::new(Some(Box::new(view))));
+                }
                 if kind == Kind::CHANNEL_CREATE || kind == Kind::DM_OPEN {
                     self.channels.insert(id);
                 }
@@ -546,6 +579,9 @@ impl CommunityStore {
                 thread: f.log,
                 channel: *channel,
             }
+        } else if self.location.contains_key(&f.log) {
+            // Something else, for good: nothing to wait for.
+            return Err(InsertError::NotALog(f.log));
         } else {
             // The channel_create or thread_open that makes this log.
             return Err(InsertError::MissingDependencies(vec![f.log]));
@@ -915,7 +951,7 @@ impl CommunityStore {
                 Side::Undecided => return Err(None),
                 Side::After => {
                     late = true;
-                    seen.union_with(graph.past(y));
+                    graph.past(y).add_to(&mut seen);
                     seen.insert(y);
                 }
             }

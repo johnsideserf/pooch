@@ -491,7 +491,7 @@ proptest! {
             prop_assert_eq!(a.verdict(&id), b.verdict(&id));
             let at = |v: &MembershipView| {
                 let set = v.closure(&[id]);
-                v.identities().devices_in(&p.alice.id, &set)
+                v.identities().devices_in(v.graph(), &p.alice.id, &set)
             };
             prop_assert_eq!(at(&a), at(&b));
         }

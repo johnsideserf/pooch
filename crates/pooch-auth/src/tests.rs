@@ -13,6 +13,8 @@ use pooch_wire::{Entry, EntryId, Hash, IdentityId, Kind, SignedEntry};
 
 use crate::*;
 
+#[expect(clippy::pedantic, reason = "kept as it was")]
+mod before;
 mod devices;
 mod junk;
 mod moderation;
@@ -20,6 +22,7 @@ mod people;
 mod props;
 mod quarrels;
 mod recovery;
+mod same;
 mod servers;
 
 /// A participant: a device key and the identity it signs for.

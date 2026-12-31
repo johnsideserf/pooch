@@ -47,7 +47,7 @@ impl Ana {
             let ids = Identities::resolve(&graph, &order);
             let set = graph.closure_of_ids(&graph.heads());
             let now: Vec<u8> = (1..=60)
-                .filter(|n| ids.device_valid_in(&self.id, &key(*n).public(), &set))
+                .filter(|n| ids.device_valid_in(&graph, &self.id, &key(*n).public(), &set))
                 .collect();
             assert!(round == 0 || now == all, "the order changed the answer");
             all = now;
@@ -376,10 +376,11 @@ fn a_removed_device_is_told_apart_from_an_unknown_one() {
     a.remove(LAPTOP, PHONE, &[start]);
     a.add(PHONE, 20, &[start]);
     let ids = a.log.resolve();
-    let all = a.log.graph.closure_of_ids(&a.log.graph.heads());
-    let gone = |d: u8| ids.device_gone(&a.id, &key(d).public(), &all);
+    let graph = &a.log.graph;
+    let all = graph.closure_of_ids(&graph.heads());
+    let gone = |d: u8| ids.device_gone(graph, &a.id, &key(d).public(), &all);
     assert!(gone(PHONE) && gone(20));
     assert!(!gone(LAPTOP), "still a device");
     assert!(!gone(33), "never heard of");
-    assert!(!ids.device_gone(&a.log.community, &key(PHONE).public(), &all));
+    assert!(!ids.device_gone(graph, &a.log.community, &key(PHONE).public(), &all));
 }

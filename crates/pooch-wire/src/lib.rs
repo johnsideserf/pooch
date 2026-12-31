@@ -16,7 +16,7 @@
 //!   (spike 9).
 //! - [`dag`]: a per-log causal graph (reachability, concurrency,
 //!   deterministic topological order).
-//! - [`label`]: the generic labelling engine both conflict resolvers use.
+//! - [`label`]: the verdict on one entry, as both conflict resolvers give it.
 //! - [`codec`]: the strict deterministic-CBOR helpers, shared with the
 //!   sync messages in `pooch-sync`.
 //! - [`statement`]: heads statements, signed by sequencers (spike 2;
