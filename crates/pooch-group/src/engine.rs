@@ -329,6 +329,9 @@ pub struct Engine {
     pub(crate) looks: BTreeMap<EntryId, bool>,
     /// How many old states were worked out in this step ([`NEW_LOOKS`]).
     new_looks: usize,
+    /// The group with which the next step starts: the first that came after
+    /// there were enough new ones ([`NEW_LOOKS`]).
+    turn: Option<GroupRef>,
     /// Private keys were deleted since [`Engine::take_forgot_key`].
     pub(crate) forgot_key: bool,
     /// How much time has passed, whatever the computer's clock says: what is
@@ -493,6 +496,7 @@ impl Engine {
             worked_out: 0,
             looks: BTreeMap::new(),
             new_looks: 0,
+            turn: None,
             forgot_key: false,
             clock: Clock::default(),
             clock_saved: Clock::default(),
@@ -756,10 +760,24 @@ impl Engine {
             .is_some_and(|since| my_place.is_some() || at >= since.saturating_add(WHOLE_AFTER_MS));
         let mut kinds: BTreeSet<GroupKind> = specs.keys().copied().collect();
         kinds.extend(self.groups.values().map(|l| l.kind));
-        for kind in kinds {
-            let g = kind.group_ref(&self.community);
+        // Junk in one group must not hold up the others: whoever came too
+        // late for a new look goes first in the next step, one after the
+        // other.
+        let mut kinds: Vec<(GroupKind, GroupRef)> = kinds
+            .into_iter()
+            .map(|k| (k, k.group_ref(&self.community)))
+            .collect();
+        let turn = self.turn.take();
+        let first = kinds.iter().position(|(_, g)| Some(*g) == turn);
+        kinds.rotate_left(first.unwrap_or(0));
+        for (i, (kind, g)) in kinds.into_iter().enumerate() {
             let spec = specs.get(&kind).cloned().unwrap_or_default();
-            if !self.follow(view, &log, &by_server, whole, &seqs, kind, g, at) {
+            let through = self.follow(view, &log, &by_server, whole, &seqs, kind, g, at);
+            // (The first has had its turn.)
+            if self.new_looks >= NEW_LOOKS && i > 0 {
+                self.turn.get_or_insert(g);
+            }
+            if !through {
                 continue;
             }
             if let Some(place) = my_place {

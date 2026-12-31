@@ -36,10 +36,18 @@ enum Junk {
     /// Alice's own for the next slot of #general. She is in it, and only
     /// what they do is wrong: they put Carl out.
     Signed,
+    /// The same for #den, putting Bob out.
+    SignedDen,
     /// The phone's, for the next slot of #den, which Carl and Dave can't
     /// read. They cite states of the community without the phone: they
     /// never were allowed.
     Never,
+}
+
+impl Junk {
+    fn is_alices(self) -> bool {
+        matches!(self, Junk::Signed | Junk::SignedDen)
+    }
 }
 
 struct Pack {
@@ -80,6 +88,7 @@ fn pack(what: Junk, by: &str, n: usize, long: usize) -> Pack {
         Junk::Dm => (GroupKind::Dm(dm), &[]),
         Junk::Channel => (channel("general"), &[]),
         Junk::Signed => (channel("general"), &["carl"]),
+        Junk::SignedDen => (channel("den"), &["bob"]),
         Junk::Never => (channel("den"), &[]),
     };
     let mut store = sim.store("server").unwrap().clone();
@@ -116,7 +125,7 @@ fn pack(what: Junk, by: &str, n: usize, long: usize) -> Pack {
         // (The newest always: a Commit has to know what the one before it
         // knew.)
         let mut heads = vec![older[0], older[i], older[j]];
-        if !matches!(what, Junk::Signed | Junk::Never) {
+        if !what.is_alices() && what != Junk::Never {
             heads.push(add.id());
         }
         heads.sort();
@@ -129,7 +138,7 @@ fn pack(what: Junk, by: &str, n: usize, long: usize) -> Pack {
         let parents = store.heads(&keys);
         let body = Body::MlsCommit(commit);
         let author = match what {
-            Junk::Signed => sim.author_mut("alice").unwrap(),
+            _ if what.is_alices() => sim.author_mut("alice").unwrap(),
             _ => &mut phone,
         };
         let e = author.sign(c, keys, &body, &parents, &heads, T0);
@@ -151,7 +160,7 @@ fn pack(what: Junk, by: &str, n: usize, long: usize) -> Pack {
     store.insert_signed(remove.clone()).unwrap();
     for e in junk.iter().step_by(2) {
         let counts = store.status(&e.id()).unwrap().is_accepted();
-        assert_eq!(counts, what == Junk::Signed);
+        assert_eq!(counts, what.is_alices());
     }
     Pack {
         sim,
@@ -313,6 +322,32 @@ fn the_server_confirms_in_turns() {
         all += new;
     }
     assert_eq!(all, 150);
+}
+
+/// While an app works off the junk in one channel, a real Commit in another
+/// has its turn soon, whichever of the two comes first. Here the server
+/// orders one that takes out the tablet.
+#[test]
+fn junk_in_one_channel_holds_up_no_other() {
+    for (junk, other) in [(Junk::Signed, "den"), (Junk::SignedDen, "general")] {
+        let mut p = pack(junk, "bob", 200, 60);
+        let kind = GroupKind::Channel(p.sim.channel(other).unwrap());
+        let body = p.sim.rogue_commit("owner", kind, &["tablet"], None);
+        let owner = p.sim.author_mut("owner").unwrap();
+        let real = owner.key_entry(&p.store, &body.unwrap(), T0);
+        p.store.insert_signed(real.clone()).unwrap();
+        let mut e = p.load("server");
+        let mut orders = Vec::new();
+        for _ in 0..2 {
+            let before = states(&e, &p.store);
+            orders.extend(p.step("server", &mut e, &p.store));
+            let now = states(&e, &p.store) - before;
+            // (One more for the other channel.)
+            assert!(now <= 9, "{junk:?}: {now} in one step");
+        }
+        let is = |b: &Body| matches!(b, Body::MlsOrder(o) if o.commit == real.id());
+        assert!(orders.iter().any(is), "{junk:?}: {orders:?}");
+    }
 }
 
 /// Whether the junk is there before the removal or comes after it, all at
