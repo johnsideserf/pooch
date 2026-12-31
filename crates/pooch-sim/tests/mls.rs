@@ -8,12 +8,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use pooch_group::chain::KeyLog;
 use pooch_group::period::WEEK_MS;
 use pooch_group::{FORK_WINDOW_MS, GroupKind, HistoryPolicy};
 use pooch_log::EntryStatus;
 use pooch_sim::{SeedGuard, Sim, SimBuilder, SimError, seeds};
 use pooch_transport_mem::{Faults, SimRng};
-use pooch_wire::body::{AgentCap, AgentCaps, Body, ChannelScope, Role};
+use pooch_wire::body::{AgentCap, AgentCaps, Ban, Body, ChannelScope, Role};
+use pooch_wire::{EntryId, SignedEntry};
 
 const SETTLE: u64 = 4000;
 
@@ -878,6 +880,110 @@ fn a_log_that_is_only_partly_back_is_waited_for() {
     post(&mut sim, "owner", "general", "all there again");
     settle(&mut sim);
     assert!(reads(&sim, "alice", "general", "all there again"));
+}
+
+/// Signs `body` for the key log as `who`, citing `auth_heads` of the
+/// membership log. (An app cites all it knows; a changed one what it likes.)
+fn signed_citing(sim: &mut Sim, who: &str, body: &Body, auth_heads: &[EntryId]) -> SignedEntry {
+    let c = sim.community();
+    let store = sim.store(who).unwrap();
+    let keys = store.key_log();
+    let parents = store.heads(&keys);
+    let author = sim.author_mut(who).unwrap();
+    author.sign(c, keys, body, &parents, auth_heads, pooch_sim::T0)
+}
+
+/// Bob, an admin, lets Eve in, and she makes a Commit that the server
+/// orders. Then the owner's ban of Bob comes, from before he did that: Eve
+/// never was a member. Her Commit stays where it is in the chain all the
+/// same, or the server would stand behind it for good.
+#[test]
+fn a_commit_by_somebody_who_never_counted_still_stands() {
+    let mut sim = SimBuilder::new(37)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Admin)
+        .member("carl", Role::Member)
+        .member("eve", Role::Member)
+        .pending("eve")
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let c = sim.community();
+    sim.partition(&[&["server", "alice", "bob", "carl", "eve"], &["owner"]])
+        .unwrap();
+    let before = sim.store("server").unwrap().heads(&c);
+    let start = sim.now();
+    sim.add_member("bob", "eve").unwrap();
+    while open_epoch(&sim, "eve").is_none() {
+        sim.step();
+    }
+    let body = sim.rogue_commit("eve", g, &[], None).unwrap();
+    let hers = sim.key_entry("eve", &body).unwrap();
+    while !sim.engine("server").unwrap().chain(g).contains(&hers) {
+        sim.step();
+        assert!(sim.now() < start + 150, "too late for the ban");
+    }
+    let bob = sim.identity("bob").unwrap();
+    let ban = Body::Ban(Ban {
+        target: bob,
+        reason: None,
+    });
+    let owner = sim.author_mut("owner").unwrap();
+    let ban = owner.sign(c, c, &ban, &before, &[], pooch_sim::T0);
+    sim.inject("alice", &ban).unwrap();
+    sim.run(400);
+    let server = sim.store("server").unwrap();
+    assert!(server.contains(&ban.id()), "the server didn't take the ban");
+    let state = server.membership().state();
+    assert!(!state.is_member(&sim.identity("eve").unwrap()));
+    // Nobody with a say in it is there but the server.
+    let e = sim.engine("server").unwrap();
+    assert!(e.chain(g).contains(&hers));
+    assert_eq!(e.epoch(g), Some(e.chain(g).len() as u64));
+    assert_eq!(e.leaves(g).len(), 4, "server, owner, alice and carl");
+}
+
+/// Whoever was out when they signed is out, whatever they cite.
+#[test]
+fn a_commit_by_somebody_who_was_out_does_not_count() {
+    let mut sim = SimBuilder::new(38)
+        .mls()
+        .member("alice", Role::Member)
+        .member("eve", Role::Member)
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    // She would put everybody out.
+    let body = sim
+        .rogue_commit("eve", g, &["owner", "server", "alice"], None)
+        .unwrap();
+    sim.partition(&[&["server", "owner", "alice"], &["eve"]])
+        .unwrap();
+    let before = sim.store("eve").unwrap().heads(&sim.community())[0];
+    let ban = sim.ban("owner", "eve").unwrap();
+    sim.run(200);
+    let genesis = sim.genesis().id();
+    // From before she was let in, and the ban itself. (With no heads at all
+    // the store doesn't take it.)
+    let none = signed_citing(&mut sim, "eve", &body, &[]);
+    assert!(sim.inject("server", &none).is_err());
+    for (heads, taken) in [(genesis, false), (ban, false), (before, true)] {
+        let e = signed_citing(&mut sim, "eve", &body, &[heads]);
+        // (A store without the door that a server has before it.)
+        let mut store = sim.store("server").unwrap().clone();
+        store.insert_signed(e.clone()).unwrap();
+        let log = KeyLog::read(&store);
+        assert_eq!(log.commits.contains_key(&e.id()), taken, "{heads:?}");
+        assert_eq!(sim.inject("server", &e).is_ok(), taken, "{heads:?}");
+    }
+    // Somebody banned can always pretend not to have heard of it. That puts
+    // nobody out.
+    sim.heal();
+    settle(&mut sim);
+    for who in ["server", "owner", "alice"] {
+        assert_eq!(sim.engine(who).unwrap().leaves(g).len(), 3, "{who}");
+    }
 }
 
 /// Random churn (bans, re-adds, joins, role changes), partitions, faults

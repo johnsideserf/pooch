@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use pooch_crypto::PublicKey;
 use pooch_log::CommunityStore;
 use pooch_wire::body::{Body, GroupRef};
-use pooch_wire::{EntryId, Hash, IdentityId};
+use pooch_wire::{EntryId, Hash, IdentityId, Kind};
 
 use crate::blob::resolve;
 
@@ -116,13 +116,22 @@ pub struct KeyLog {
 }
 
 impl KeyLog {
-    /// Collects the store's accepted key-log entries.
+    /// Collects the store's accepted key-log entries, and Commits that were
+    /// allowed when they were made.
     pub fn read(store: &CommunityStore) -> KeyLog {
         let mut k = KeyLog::default();
         let mut bodies = Vec::new();
         let mut pieces: HashMap<Hash, Vec<u8>> = HashMap::new();
         for e in store.key_entries() {
-            if !store.status(&e.id()).is_some_and(|s| s.is_accepted()) {
+            // A Commit and its pieces count if they were allowed by what
+            // their author knew, whatever has become of the author since.
+            // Others may have built on it: without it the chain would end
+            // there for everybody, the server included. (The next Commit
+            // takes the author out.) That answer never changes.
+            let commit = matches!(e.entry().kind, Kind::MLS_COMMIT | Kind::KEY_BLOB);
+            if !store.status(&e.id()).is_some_and(|s| s.is_accepted())
+                && !(commit && store.never_allowed(e).is_none())
+            {
                 continue;
             }
             let f = e.entry();
