@@ -283,6 +283,10 @@ fn the_loop_limit_counts_agent_posts_in_a_row() {
     }
     let over = w.say(&bot, ch, "one too many", &[last], &[head]);
     assert_eq!(w.status(&over), EntryStatus::Invalid(Invalid::LoopLimit));
+    assert_eq!(w.store.agents_in_a_row(&ch), AGENT_LOOP_LIMIT);
+    // Somebody who writes at the same time doesn't end the row.
+    w.say(&carol, ch, "meanwhile", &[], &[head]);
+    assert_eq!(w.store.agents_in_a_row(&ch), AGENT_LOOP_LIMIT);
     // Merging two runs doesn't reset it: the longest run counts.
     let branch = w.say(&bot2, ch, "side", &[last], &[head]);
     assert_eq!(w.status(&branch), EntryStatus::Invalid(Invalid::LoopLimit));

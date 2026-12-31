@@ -568,6 +568,7 @@ impl MemberCore {
                 return Ok(Step::Wait(Waiting::Keys));
             }
             Err(Blocked::PendingRemoval) => return Ok(Step::Wait(Waiting::Removal)),
+            Err(Blocked::AgentsInARow) => return Ok(Step::Wait(Waiting::Person)),
             Err(Blocked::NotAllowed) => {
                 let why = format!("You can no longer post in {}.", self.log_label(&it.log));
                 self.fail(it, why)?;

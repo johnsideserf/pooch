@@ -16,7 +16,7 @@ use pooch_files::sniff::FileKind;
 use pooch_log::{LogRef, MessageView};
 use pooch_wire::body::{AgentCaps, Body, TaskSet, TaskStatus};
 use pooch_wire::file::FileId;
-use pooch_wire::{ChannelId, EntryId, IdentityId, LogId};
+use pooch_wire::{ChannelId, EntryId, LogId};
 use serde::Serialize;
 
 /// Consecutive agent entries allowed in one log since the last human one
@@ -201,26 +201,11 @@ fn tag_of(core: &MemberCore, id: &EntryId, channel: ChannelId, now_ms: u64) -> T
     )
 }
 
-fn is_agent(core: &MemberCore, id: &IdentityId) -> bool {
-    let v = core.store().membership();
-    v.identities().agent_of(v.graph(), id).is_some()
-}
-
-/// Consecutive agent-authored entries at the end of a log, plus this
-/// agent's posts there still in its outbox (they'll land after them).
+/// Consecutive agent-authored entries that a new one would follow, as every
+/// member's app counts them, plus this agent's posts there still in its
+/// outbox (they'll land after them).
 fn agent_streak(core: &MemberCore, log: &LogId) -> usize {
-    let order = core.store().display_order(log).unwrap_or_default();
-    let stored = order
-        .iter()
-        .rev()
-        .filter_map(|id| core.store().get(id))
-        .filter(|e| {
-            core.store()
-                .status(&e.id())
-                .is_some_and(|s| s.is_accepted())
-        })
-        .take_while(|e| is_agent(core, &e.entry().author))
-        .count();
+    let stored = core.store().agents_in_a_row(log);
     let queued = core
         .outbox()
         .items()
