@@ -361,7 +361,18 @@ impl Actor {
             let mut hits = all.iter().filter(|(t, _)| t.to_hex().starts_with(start));
             return hits.next().map(|t| t.0).filter(|_| hits.next().is_none());
         }
-        let others = core.parse_people(s.strip_prefix('@').map(|_| s)?).ok()?;
+        let names = s.strip_prefix('@').map(|_| s)?;
+        let Ok(others) = core.parse_people(names) else {
+            // Somebody in it isn't a member any more: the name in the list.
+            let parts = |s: &str| {
+                let all = s.split(['@', ',']).map(|p| p.trim().to_lowercase());
+                let all: BTreeSet<String> = all.filter(|p| !p.is_empty()).collect();
+                all
+            };
+            let want = parts(names);
+            let mut hits = all.iter().filter(|(_, p)| parts(&core.dm_label(p)) == want);
+            return hits.next().map(|t| t.0).filter(|_| hits.next().is_none());
+        };
         self.private_among(&others).or_else(|| {
             // (Always there, also before anything is written.)
             let [one] = others.as_slice() else {

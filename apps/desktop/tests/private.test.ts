@@ -238,8 +238,16 @@ it('what was lost is said once, and damage has a way out', async () => {
   await t.fireEvent.click(t.within(box).getByRole('button', { name: 'OK' }));
   await t.waitFor(() => expect(t.screen.queryByRole('button', { name: /Private messages:/ })).toBeNull());
 
+  // (Without the one with the agent, which stays.)
+  const agents = t.app.communities[t.cid].channels.filter((c) => c.kind === 'dm' && !c.private);
+  const c = [...t.backend.communities.values()][0];
+  c.channels = c.channels.filter((x) => !agents.some((a) => a.id === x.id));
+  t.app.communities[t.cid].channels = t.app.communities[t.cid].channels.filter((x) => !agents.includes(x));
   t.backend.damage();
   await t.fireEvent.click(await t.screen.findByRole('button', { name: "Private messages can't be opened" }));
+  await t.waitFor(() => expect(t.app.communities[t.cid].channels.some((x) => x.kind === 'dm')).toBe(false));
+  // There may well be some.
+  expect(t.screen.queryByText('No direct messages yet.')).toBeNull();
   box = await t.screen.findByRole('dialog', { name: 'Private messages' });
   t.within(box).getByText(/Nothing was deleted/);
   await t.fireEvent.click(t.within(box).getByRole('button', { name: 'Start anew' }));

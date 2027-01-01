@@ -285,7 +285,9 @@
       {#each lists.dms as ch (ch.id)}
         {@render item(ch, true)}
       {:else}
-        <li class="empty"><PoochMark size={28} /> No direct messages yet.</li>
+        {#if !(app.privately && c?.private?.trouble)}
+          <li class="empty"><PoochMark size={28} /> No direct messages yet.</li>
+        {/if}
       {/each}
     </ul>
   </nav>

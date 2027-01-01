@@ -284,6 +284,12 @@ async fn a_group_and_somebody_who_is_banned() {
         all[0].private.as_ref().unwrap().cant_write.is_some()
     })
     .await;
+    // Nobody is left. What is in the list can still be read by its name.
+    assert_eq!(talk_of(ana).await[0].label, g.label);
+    let typed = g.label.replace(", ", ",");
+    for name in [&g.label, &typed] {
+        assert!(texts(ana, name).await.contains(&"picnic".into()), "{name}");
+    }
     let e = ana.send(&g.id, "hello?", None).await.unwrap_err();
     assert!(e.message.contains("any more"), "{e:?}");
     p.stop().await;
