@@ -90,6 +90,13 @@ mod threads_tests;
 
 pub use error::CoreError;
 
+/// Which Pooch this is, for people: the version, and for a package also the
+/// commit it was made from (`packaging/linux/build.sh` sets `POOCH_BUILD`).
+pub const VERSION: &str = match option_env!("POOCH_BUILD") {
+    Some(build) => build,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 use pooch_transport::{DialInfo, Frame, PeerId, Transport, TransportEvent};
 
 /// Something a core wants done.

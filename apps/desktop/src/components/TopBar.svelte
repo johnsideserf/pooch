@@ -397,4 +397,28 @@
       gap: 0;
     }
   }
+
+  /* No room for the name and the buttons side by side. */
+  @media (max-width: 699px) {
+    .topbar {
+      flex-wrap: wrap;
+      height: auto;
+      padding: 8px 8px 4px 16px;
+      gap: 0;
+    }
+
+    .where {
+      flex-basis: 100%;
+    }
+
+    .tools {
+      margin-left: -8px;
+    }
+
+    .search {
+      width: 32px;
+      font-size: 0;
+      gap: 0;
+    }
+  }
 </style>
