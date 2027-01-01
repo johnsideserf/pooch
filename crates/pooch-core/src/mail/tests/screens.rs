@@ -32,7 +32,7 @@ pub(super) fn view(c: &MemCommunity, who: &str, with: &str) -> bag::PrivateView 
     c.nodes[who].core.private_view(&with, ALL_OF_IT)
 }
 
-fn events(c: &mut MemCommunity, who: &str) -> Vec<CoreEvent> {
+pub(super) fn events(c: &mut MemCommunity, who: &str) -> Vec<CoreEvent> {
     let core = &mut c.node(who).unwrap().core;
     std::iter::from_fn(|| core.next_event()).collect()
 }

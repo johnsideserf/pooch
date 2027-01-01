@@ -436,7 +436,17 @@ impl HostCore {
         node.came_in_by(links(&book));
         let groups = Groups::load(&profile)?;
         let on = crate::mail::switch::is_on();
-        let mail = on.then(|| Desk::open(profile.dir())).transpose()?;
+        let mut mail = on.then(|| Desk::open(profile.dir())).transpose()?;
+        // Perhaps it stopped after a statement with the root was saved and
+        // before that was noted. No other may carry it.
+        if let Some(mail) = &mut mail
+            && let Some(root) = mail.root()
+        {
+            let mut mine = node.store().statements();
+            if mine.any(|s| s.device == statement_key && s.mail == root) {
+                mail.root_is_stated()?;
+            }
+        }
         let (aside, pieces) = mail.as_ref().map(Desk::damage).unwrap_or_default();
         let damaged = aside || pieces > 0;
         let damaged = damaged.then_some(HostEvent::MailDamaged { aside, pieces });
@@ -788,6 +798,14 @@ impl HostCore {
     #[cfg(test)]
     pub(crate) fn mail_is_unstated(&self) -> bool {
         self.mail.as_ref().is_some_and(Desk::is_unstated)
+    }
+
+    /// That a root is stated can't be written down (tests).
+    #[cfg(test)]
+    pub(crate) fn mail_root_stays(&mut self) {
+        if let Some(mail) = &mut self.mail {
+            mail.shelf().root_stays = true;
+        }
     }
 
     fn today(&self) -> u32 {

@@ -27,6 +27,7 @@ mod apart;
 mod damage;
 mod findings;
 mod format;
+mod fourth;
 mod golden;
 mod kinds;
 mod lasting;
@@ -669,6 +670,13 @@ fn the_log_says_nothing() {
             .any(|s| *s != PrivateState::Sent),
         "at the limit"
     );
+    // Only who sent so much. Not to whom.
+    let (alice, name) = (c.identity("alice").unwrap(), None);
+    let flood = crate::host::HostEvent::MailFlood {
+        identity: alice,
+        name,
+    };
+    assert_eq!(c.host.next_event(), Some(flood));
     assert!(c.host.next_event().is_none());
 }
 

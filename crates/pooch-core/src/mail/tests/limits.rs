@@ -424,7 +424,8 @@ fn made_up_receipts_cost_points() {
     }
     assert!(!taken(&drop_n(&mut d, carl, bob, 1)));
     assert!(taken(&drop_n(&mut d, bob, carl, 1)));
-    assert!(d.take_floods().is_empty(), "his device, not yet himself");
+    let named = d.take_floods().into_iter().collect::<Vec<_>>();
+    assert_eq!(named, [who(carl).identity]);
 }
 
 // ---------------------------------------------------------------------
