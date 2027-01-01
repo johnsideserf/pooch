@@ -113,6 +113,35 @@ test('without an icon in the tray, closing asks only while this computer hosts',
   await expect.poll(() => state(page)).toEqual({ closed: true, hidden: false, choice: undefined });
 });
 
+// Logging out closes every window in the same way, and KDE gives each ten
+// seconds before it holds the logout up. So nobody answering is an answer.
+test('without an answer a host closes after eight seconds, so that logging out goes on', async ({ page }) => {
+  await page.clock.install();
+  await openSeeded(page);
+  await pressX(page);
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(q.getByText(/closes by itself after 8 seconds/)).toBeVisible();
+  // Kept open: the time is over for good.
+  await q.getByRole('button', { name: 'Keep it open' }).click();
+  await page.clock.runFor(20_000);
+  expect((await state(page)).closed).toBe(false);
+  // Somebody moving about in it with the keyboard is there.
+  await pressX(page);
+  await expect(q).toBeVisible();
+  await page.keyboard.press('Shift+Tab');
+  await page.clock.runFor(20_000);
+  await expect(q).toBeVisible();
+  expect((await state(page)).closed).toBe(false);
+  await q.getByRole('button', { name: 'Keep it open' }).click();
+  // Nobody there.
+  await pressX(page);
+  await expect(q).toBeVisible();
+  await page.clock.runFor(7_000);
+  expect((await state(page)).closed).toBe(false);
+  await page.clock.runFor(1_500);
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
 test('without an icon in the tray, and hosting nothing, X just closes', async ({ page }) => {
   await openSeeded(page);
   await page.evaluate(() => window.__poochMock!.handle('stop_hosting', { community: window.__poochMock!.order[0] }));

@@ -364,8 +364,9 @@ impl Backend {
     /// tiling one has no X). `tray`: there is an icon in the tray to bring
     /// the window back. Without one, whoever hosts from here is asked, each
     /// time: a shortcut that closes windows would take the community offline
-    /// without a word. It can't hold up the end of a session: that takes the
-    /// display away or ends the process, and neither comes through here.
+    /// without a word. Some desktops end a session with the same request to
+    /// every window (KDE, Omarchy), and can't be told apart. So the window
+    /// closes by itself if nobody answers (OnCloseDialog.svelte).
     pub fn press_x(&self, tray: bool) -> Press {
         let choice = if tray {
             crate::tray::choice(&self.prefs())
