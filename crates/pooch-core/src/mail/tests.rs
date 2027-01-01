@@ -23,6 +23,7 @@ use crate::memnet::MemCommunity;
 use crate::moderation::BanWith;
 use crate::send::Draft;
 
+mod apart;
 mod findings;
 mod format;
 mod golden;
@@ -826,7 +827,7 @@ fn flood(c: &mut MemCommunity, who: &str, to: PublicKey, many: usize) {
 fn one_abuser_cant_close_bobs_box() {
     let (_d, mut c) = pack(17);
     let limits = MailLimits {
-        slots: 40,
+        slots: 80, // 40 for each of Bob's devices
         each: 4,
         drawn: false,
         ..MailLimits::default()

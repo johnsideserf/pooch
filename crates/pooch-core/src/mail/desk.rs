@@ -8,17 +8,22 @@
 //! they may write elsewhere. What is sent to a device a second time is on
 //! that device.
 //!
-//! **A mailbox that somebody fills:** at most 20,000 slots of 2 KiB for one
-//! device, and a million for all together (2 GB). From half of either on,
-//! each person can add only so many more until it is less again. For this
-//! the server counts, in memory, who added how many. In ordinary use it
-//! never does. "Half" and "so many" are drawn at random each time a mailbox
-//! is empty, or somebody could work out from them how much waits.
+//! **No limit depends on what others do,** or whoever reaches one would hear
+//! of it. Each member has the same share of the whole, which follows only
+//! from how many members there are, and everybody knows that:
+//! - *On disk*, 200 MB for all up to 100 members and 2 MB each beyond that,
+//!   at most 40 MB for one. A person's devices divide it.
+//! - *Copies for one's own devices*, in memory: 64 MiB for all, at most
+//!   4 MiB for a device. If a person's share is full, the oldest go of the
+//!   device of theirs that has the most, and the app that sent them hands
+//!   them over again later.
 //!
-//! **Copies for one's own devices** stay in memory, up to 4 MiB for each
-//! device and 64 MiB in all. If that is full, the oldest go of the device
-//! that has the most, and the app that sent them hands them over again
-//! later. So a laptop in a drawer takes room from nobody else.
+//! **A mailbox that somebody fills:** from half of it on, each person can add
+//! only so many more until it is less again. For this the server counts, in
+//! memory, who added how many. In ordinary use it never does. "Half" and "so
+//! many" are drawn at random each time a mailbox is empty, or somebody could
+//! work out from them how much waits. Somebody who was put out and could come
+//! back keeps little.
 //!
 //! **After a removal** nothing is taken until the server has signed it:
 //! whoever it is for may not know of the removal yet and would believe
@@ -31,15 +36,17 @@
 //! frame. One that is never confirmed is sent ever more seldom and holds up
 //! nothing.
 //!
-//! Nothing here makes a [`crate::host::HostEvent`]: whatever is printed on
-//! the server's console must not say that somebody wrote a private message.
+//! Whoever runs the server hears who hands over far more than anybody
+//! writes, when a lot of room is used up, and when the file was damaged.
+//! Nothing else: what is printed on the server's console must not say that
+//! somebody wrote a private message.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use pooch_crypto::{PublicKey, hash_blake3, random_bytes};
 use pooch_transport::PeerId;
-use pooch_wire::posted::Way;
+use pooch_wire::posted::{Tree, Way};
 use pooch_wire::{EntryId, Hash, IdentityId};
 
 use super::shelf::{DATA, Shelf};
@@ -58,6 +65,8 @@ const TRIES: u32 = 3;
 const SWEEP: u64 = 72_000;
 /// Ticks that have to pass between two days (20 hours).
 const DAY: u64 = 20 * SWEEP;
+/// Slots that each person can add to a mailbox over half full, at least.
+const LEAST_EACH: usize = 28;
 /// IDs that are remembered for a device to tell it that they were fetched.
 const MAX_FETCHED: usize = 4096;
 
@@ -70,16 +79,18 @@ pub struct MailLimits {
     pub slots: usize,
     /// Slots each person can add to one that is half full.
     pub each: usize,
-    /// Slots in all mailboxes together.
+    /// Slots in all mailboxes together. Each person has an equal part.
     pub all_slots: usize,
-    /// Slots each person can add once half of these are in use.
-    pub each_of_all: usize,
+    /// But no less than this.
+    pub least: usize,
+    /// Slots for somebody who isn't a member any more.
+    pub out: usize,
     /// Whether "half" and `each` are drawn at random (tests may want them
     /// exact).
     pub drawn: bool,
     /// Bytes of copies for one device from another of the same person.
     pub copies: usize,
-    /// The same for everybody together.
+    /// The same for everybody together. Each person has an equal part.
     pub all_copies: usize,
 }
 
@@ -89,8 +100,9 @@ impl Default for MailLimits {
             points: 10_000,
             slots: 20_000,
             each: 200,
-            all_slots: 1_000_000,
-            each_of_all: 10_000,
+            all_slots: 100_000,
+            least: 1_000,
+            out: 200,
             drawn: true,
             copies: 4 << 20,
             all_copies: 64 << 20,
@@ -140,7 +152,7 @@ pub(crate) struct People {
     /// The same as the mailbox last knew it. `None` if nobody can tell.
     pub(crate) before: Option<BTreeMap<PublicKey, IdentityId>>,
     /// Devices of people who aren't members, but were, and could be again.
-    pub(crate) out: BTreeSet<PublicKey>,
+    pub(crate) out: BTreeMap<PublicKey, IdentityId>,
 }
 
 /// From how many slots on a mailbox counts as half full, and how many each
@@ -162,11 +174,10 @@ pub(crate) struct Desk {
     used: BTreeMap<Payer, u64>,
     /// Slots each person added to a mailbox that is half full.
     brought: BTreeMap<(PublicKey, IdentityId), usize>,
-    /// Slots each person added since all together were.
-    brought_all: BTreeMap<IdentityId, usize>,
-    /// What was drawn for each mailbox that isn't empty, and for all.
+    /// What was drawn for each mailbox that isn't empty.
     halves: BTreeMap<PublicKey, Half>,
-    half_of_all: Option<Half>,
+    /// Who had used up their points, until that was told.
+    floods: BTreeSet<IdentityId>,
     /// Somebody was put out, and no statement says so yet.
     unstated: bool,
     copies: BTreeMap<PublicKey, Vec<Kept>>,
@@ -217,15 +228,15 @@ impl Desk {
     pub(crate) fn open(dir: &Path) -> Result<Desk, CoreError> {
         let shelf = Shelf::open(dir)?;
         Ok(Desk {
-            unstated: shelf.root().is_some(),
+            // Until the last statement is known to cover all there is.
+            unstated: true,
             shelf,
             limits: MailLimits::default(),
             people: BTreeMap::new(),
             used: BTreeMap::new(),
             brought: BTreeMap::new(),
-            brought_all: BTreeMap::new(),
             halves: BTreeMap::new(),
-            half_of_all: None,
+            floods: BTreeSet::new(),
             copies: BTreeMap::new(),
             fetched: BTreeMap::new(),
             dropped: BTreeMap::new(),
@@ -257,13 +268,56 @@ impl Desk {
         self.unstated
     }
 
-    /// A statement that says so is on the disk.
-    pub(crate) fn is_stated(&mut self) -> Result<(), CoreError> {
+    /// A statement with [`Desk::root`] is on the disk. Whatever it covers
+    /// besides, no other may carry it: two of them with the same would say
+    /// that something waited.
+    pub(crate) fn root_is_stated(&mut self) -> Result<(), CoreError> {
+        self.shelf.root_is_stated()
+    }
+
+    /// The last statement covers all that the mailbox knows of.
+    pub(crate) fn all_is_stated(&mut self) {
         self.unstated = false;
-        if self.shelf.root().is_some() {
-            self.shelf.root_is_stated()?;
-        }
-        Ok(())
+    }
+
+    /// Whether the next statement has to wait, because its root isn't ready.
+    pub(crate) fn is_building(&self) -> bool {
+        self.shelf.is_building()
+    }
+
+    /// Those who used up all they may hand over since this was last asked.
+    pub(crate) fn take_floods(&mut self) -> BTreeSet<IdentityId> {
+        std::mem::take(&mut self.floods)
+    }
+
+    /// How much of the room on disk is used, in percent.
+    pub(crate) fn used_percent(&self) -> usize {
+        let people: BTreeSet<&IdentityId> = self.people.values().collect();
+        let all = self.share() * people.len().max(1);
+        self.shelf.used() * 100 / all.max(1)
+    }
+
+    /// See [`Shelf::damage`].
+    pub(crate) fn damage(&self) -> (bool, usize) {
+        self.shelf.damage()
+    }
+
+    fn members(&self) -> usize {
+        let people: BTreeSet<&IdentityId> = self.people.values().collect();
+        people.len().max(1)
+    }
+
+    /// Slots for the mailboxes of one person together.
+    fn share(&self) -> usize {
+        let lim = self.limits;
+        let part = (lim.all_slots / self.members()).max(lim.least);
+        part.min(lim.slots)
+    }
+
+    /// The devices of `who`.
+    fn devices(&self, who: IdentityId) -> impl Iterator<Item = &PublicKey> {
+        let all = self.people.iter();
+        all.filter(move |(_, w)| **w == who).map(|(d, _)| d)
     }
 
     /// Something in the membership log changed. Before anything else is
@@ -287,18 +341,26 @@ impl Desk {
         self.step()?;
         self.close_boxes(&now, &before, &out)?;
         self.step()?;
-        let ways = self.shelf.now_at(heads, lost, &new)?;
+        let tree = self.shelf.now_at(heads, lost, &new)?;
         self.step()?;
-        for c in self.copies.values_mut().flatten() {
-            c.way = c.way.take().or_else(|| ways.get(&c.id).cloned());
-        }
-        let stays = |d: &PublicKey| now.contains_key(d) || out.contains(d);
+        self.is_built(tree);
+        let stays = |d: &PublicKey| now.contains_key(d) || out.contains_key(d);
         self.copies.retain(|d, _| stays(d));
         self.fetched.retain(|d, _| stays(d));
         self.dropped.retain(|d, _| stays(d));
         self.here.retain(|_, l| now.contains_key(&l.device));
         self.people = now;
         Ok(())
+    }
+
+    /// A tree is ready: gives the copies in memory their ways.
+    fn is_built(&mut self, tree: Option<Tree>) {
+        let Some(tree) = tree else {
+            return;
+        };
+        for c in self.copies.values_mut().flatten() {
+            c.way = c.way.take().or_else(|| tree.way(&c.id));
+        }
     }
 
     /// Here the server may stop (tests).
@@ -320,14 +382,19 @@ impl Desk {
         &mut self,
         now: &BTreeMap<PublicKey, IdentityId>,
         before: &BTreeMap<PublicKey, IdentityId>,
-        out: &BTreeSet<PublicKey>,
+        out: &BTreeMap<PublicKey, IdentityId>,
     ) -> Result<(), CoreError> {
         let mut theirs: BTreeMap<IdentityId, Vec<PublicKey>> = BTreeMap::new();
         for (d, who) in now {
             theirs.entry(*who).or_default().push(*d);
         }
         for d in self.shelf.boxes() {
-            if now.contains_key(&d) || out.contains(&d) {
+            if now.contains_key(&d) {
+                continue;
+            }
+            if let Some(who) = out.get(&d) {
+                let theirs = out.values().filter(|w| *w == who).count();
+                self.shelf.trim(&d, self.limits.out / theirs.max(1))?;
                 continue;
             }
             // A person whose devices were all gone, or a device.
@@ -413,7 +480,7 @@ impl Desk {
                 self.out.push_back((from.peer, answer));
                 self.is_due(&to);
             }
-            MailMsg::Got { ids } => self.got(&from, &ids),
+            MailMsg::Got { ids } => self.got(&from, ids),
             MailMsg::GotMissed { tally, count } => {
                 self.shelf.told_missed(&from.device, &tally, count)?;
                 if let Some(l) = self.here.get_mut(&from.peer) {
@@ -439,6 +506,9 @@ impl Desk {
         envelope: Vec<u8>,
     ) -> Result<Result<Receipt, NotTaken>, CoreError> {
         if !self.may(from.identity, from.device) {
+            if self.used_up(&Payer::Person(from.identity)) {
+                self.floods.insert(from.identity);
+            }
             return Ok(Err(NotTaken::Slow));
         }
         let slots = envelope.len().div_ceil(DATA);
@@ -471,37 +541,32 @@ impl Desk {
         slots: usize,
     ) -> Result<Result<Receipt, NotTaken>, CoreError> {
         let lim = self.limits;
+        let share = self.share();
+        let whose = self.people.get(&to).copied().unwrap_or(from.identity);
+        let theirs: Vec<&PublicKey> = self.devices(whose).collect();
+        let most = share.div_ceil(theirs.len().max(1));
+        let person: usize = theirs.iter().map(|d| self.shelf.used_by(d)).sum();
         let used = self.shelf.used_by(&to) + slots;
-        let all = self.shelf.used() + slots;
-        let (key, me) = ((to, from.identity), from.identity);
-        let (from_here, each) = match self.halves.get(&to) {
+        let key = (to, from.identity);
+        let (half, each) = match self.halves.get(&to) {
             Some(drawn) => *drawn,
-            None => self.draw(lim.slots, lim.each)?,
+            None => {
+                // In a small mailbox less, but enough for a long letter.
+                let each = lim.each * most / lim.slots.max(1);
+                self.draw(most, each.max(lim.each.min(LEAST_EACH)))?
+            }
         };
-        let (from_all, each_of_all) = match self.half_of_all {
-            Some(drawn) => drawn,
-            None => self.draw(lim.all_slots, lim.each_of_all)?,
-        };
-        let (half, half_all) = (used > from_here, all > from_all);
+        let over_half = used > half;
         let brought = self.brought.get(&key).copied().unwrap_or(0) + slots;
-        let brought_all = self.brought_all.get(&me).copied().unwrap_or(0) + slots;
-        if used > lim.slots
-            || all > lim.all_slots
-            || (half && brought > each)
-            || (half_all && brought_all > each_of_all)
-        {
+        if used > most || person + slots > share || (over_half && brought > each) {
             return Ok(Err(NotTaken::Full));
         }
         let Some(receipt) = self.shelf.put(to, id, envelope)? else {
             return Ok(Err(NotTaken::Full));
         };
-        self.halves.insert(to, (from_here, each));
-        self.half_of_all = Some((from_all, each_of_all));
-        if half {
+        self.halves.insert(to, (half, each));
+        if over_half {
             self.brought.insert(key, brought);
-        }
-        if half_all {
-            self.brought_all.insert(me, brought_all);
         }
         Ok(Ok(receipt))
     }
@@ -521,16 +586,19 @@ impl Desk {
         envelope: Vec<u8>,
     ) -> Result<(), NotTaken> {
         let bytes = |c: &Vec<Kept>| c.iter().map(|c| c.envelope.len()).sum::<usize>();
-        let mut each: BTreeMap<PublicKey, usize> =
-            self.copies.iter().map(|(d, c)| (*d, bytes(c))).collect();
+        // Only their own: nobody may hear of what others have here.
+        let theirs = self.devices(from.identity);
+        let theirs = theirs.filter_map(|d| Some((*d, bytes(self.copies.get(d)?))));
+        let mut each: BTreeMap<PublicKey, usize> = theirs.collect();
+        let share = self.limits.all_copies / self.members();
         let mine = each.remove(&to).unwrap_or(0) + envelope.len();
         if mine > self.limits.copies {
             return Err(NotTaken::Full);
         }
-        // How many of whose have to go, so that nobody has less than `to`.
+        // How many of which have to go, so that no device has less than `to`.
         let mut all = each.values().sum::<usize>() + mine;
         let mut go: BTreeMap<PublicKey, usize> = BTreeMap::new();
-        while all > self.limits.all_copies {
+        while all > share {
             let most = each.iter_mut().max_by_key(|(_, n)| **n);
             let Some((d, n)) = most.filter(|(_, n)| **n > mine) else {
                 return Err(NotTaken::Full);
@@ -563,38 +631,45 @@ impl Desk {
         Ok(())
     }
 
-    fn got(&mut self, from: &Who, ids: &[EnvelopeId]) {
-        for id in ids {
-            if self.shelf.remove(&from.device, id) {
-                continue;
-            }
-            let Some(copies) = self.copies.get_mut(&from.device) else {
-                continue;
-            };
-            if let Some(n) = copies.iter().position(|c| c.id == *id) {
-                let c = copies.remove(n);
-                let of = self.fetched.entry(c.from).or_default();
-                // If its app never comes for them, it hands them over again
-                // some day, and nobody is hurt.
-                if of.len() < MAX_FETCHED {
-                    of.push(c.id);
+    fn got(&mut self, from: &Who, ids: Vec<EnvelopeId>) {
+        if !self.may(from.identity, from.device) {
+            return;
+        }
+        let named: BTreeSet<EnvelopeId> = ids.into_iter().collect();
+        let mut ids = named.clone();
+        ids.retain(|id| !self.shelf.remove(&from.device, id));
+        let mut found = named.len() - ids.len();
+        let copies = self.copies.get_mut(&from.device);
+        let mut fetched = Vec::new();
+        if let Some(copies) = copies.filter(|_| !ids.is_empty()) {
+            copies.retain(|c| {
+                let got = ids.contains(&c.id);
+                if got {
+                    fetched.push((c.from, c.id));
                 }
-                self.tell_fetched(&c.from);
+                !got
+            });
+        }
+        found += fetched.len();
+        for (by, id) in fetched {
+            // If its app never comes for them, it hands them over again
+            // some day, and nobody is hurt.
+            let of = self.fetched.entry(by).or_default();
+            if of.len() < MAX_FETCHED {
+                of.push(id);
             }
+            self.tell_fetched(&by);
+        }
+        if found == 0 {
+            self.pay(from.identity, from.device, 1);
         }
         if let Some(l) = self.here.get_mut(&from.peer) {
             l.speaks = true;
-            l.sent.retain(|id, _| !ids.contains(id));
+            l.sent.retain(|id, _| !named.contains(id));
         }
         if self.shelf.used_by(&from.device) == 0 {
             self.brought.retain(|(to, _), _| *to != from.device);
             self.halves.remove(&from.device);
-        }
-        if self.half_of_all.is_some_and(|h| self.shelf.used() <= h.0) {
-            self.brought_all.clear();
-        }
-        if self.shelf.used() == 0 {
-            self.half_of_all = None;
         }
         self.is_due(&from.device);
     }
@@ -678,7 +753,10 @@ impl Desk {
         for id in next {
             let copies = self.copies.get(&device).into_iter().flatten();
             let found = match copies.into_iter().find(|c| c.id == id) {
-                Some(c) => Some((c.envelope.clone(), c.way.clone())),
+                Some(c) => {
+                    let way = c.way.clone().or_else(|| self.shelf.way_soon(&id));
+                    Some((c.envelope.clone(), way))
+                }
                 None => self.shelf.get(&device, &id)?,
             };
             let Some((envelope, way)) = found else {
@@ -697,6 +775,8 @@ impl Desk {
     pub(crate) fn tick(&mut self, date: u32) -> Result<(), CoreError> {
         self.tick += 1;
         let tick = self.tick;
+        let tree = self.shelf.go_on()?;
+        self.is_built(tree);
         if date != self.shelf.date() && self.day_at.is_none_or(|t| tick >= t + DAY) {
             self.day_at = Some(tick);
             self.shelf.date_is(date)?;

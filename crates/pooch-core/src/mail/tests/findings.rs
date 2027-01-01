@@ -35,7 +35,7 @@ pub(super) fn were(d: &mut Desk, heads: &[EntryId], before: &[PublicKey], now: &
     let people = People {
         now: some_people(now),
         before: Some(some_people(before)),
-        out: BTreeSet::new(),
+        out: BTreeMap::new(),
     };
     d.community_is(heads, people).unwrap();
 }
@@ -43,6 +43,7 @@ pub(super) fn were(d: &mut Desk, heads: &[EntryId], before: &[PublicKey], now: &
 pub(super) fn a_desk(dir: &Path, all: &[PublicKey]) -> Desk {
     let mut d = Desk::open(dir).unwrap();
     were(&mut d, &[Hash([9; 32])], all, all);
+    d.all_is_stated();
     d
 }
 
@@ -699,28 +700,35 @@ fn a_damaged_slot_stops_nobody() {
 }
 
 #[test]
-fn all_mailboxes_together_have_a_limit_and_one_person_cant_reach_it() {
+fn all_mailboxes_together_have_a_limit_that_nobody_hears_of() {
     let dir = tempfile::tempdir().unwrap();
     let people: Vec<PublicKey> = (1..8).map(|n| PublicKey([n; 32])).collect();
-    let mut d = a_desk(dir.path(), &people);
+    let second = PublicKey([23; 32]); // of person 7
+    let mut d = a_desk(dir.path(), &[&people[..], &[second]].concat());
     d.limits = MailLimits {
-        all_slots: 40,
-        each_of_all: 4,
+        all_slots: 70,
+        least: 1,
+        each: 100,
         drawn: false,
         ..MailLimits::default()
     };
-    for n in 0..60 {
-        let to = people[n as usize % 5 + 2];
-        d.handle(who(people[0]), drop_for(to, n, SIZES[0])).unwrap();
+    let mut takes = |from: PublicKey, to: PublicKey, n: std::ops::Range<u32>| {
+        n.filter(|n| {
+            d.handle(who(from), drop_for(to, *n, SIZES[0])).unwrap();
+            matches!(d.drain().unwrap()[..], [(_, MailMsg::Dropped { .. })])
+        })
+        .count()
+    };
+    // Everybody has room for ten, whatever waits for others. The two
+    // devices of the last one divide it.
+    for (k, to) in people[1..6].iter().enumerate() {
+        let n = k as u32 * 100;
+        assert_eq!(takes(people[0], *to, n..n + 60), 10);
     }
-    assert_eq!(d.shelf().used(), 24);
-    d.drain().unwrap();
-    d.handle(who(people[1]), drop_for(people[2], 99, SIZES[0]))
-        .unwrap();
-    assert!(matches!(
-        d.drain().unwrap()[..],
-        [(_, MailMsg::Dropped { .. })]
-    ));
+    assert_eq!(takes(people[0], people[6], 600..660), 5);
+    assert_eq!(takes(people[1], second, 700..760), 5);
+    assert_eq!(takes(people[1], people[0], 800..860), 10);
+    assert_eq!(d.shelf().used(), 70);
 }
 
 #[test]
@@ -810,9 +818,16 @@ fn a_damaged_record_costs_only_itself() {
     assert_eq!(c.nodes["alice"].core.private_unreadable().unopened, 1);
 }
 
+/// The mailbox must not keep the community from starting.
 #[test]
-fn nothing_opens_a_shelf_of_another_kind() {
+fn a_file_that_is_none_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(shelf::FILE), vec![1; 30_000]).unwrap();
-    assert!(Shelf::open(dir.path()).is_err());
+    for junk in [vec![1; 30_000], vec![1; 3], Vec::new()] {
+        std::fs::write(dir.path().join(shelf::FILE), &junk).unwrap();
+        let s = Shelf::open(dir.path()).unwrap();
+        assert_eq!(s.damage(), (true, 0));
+        let aside = dir.path().join(format!("{}.damaged", shelf::FILE));
+        assert_eq!(std::fs::read(aside).unwrap(), junk);
+    }
+    assert_eq!(Shelf::open(dir.path()).unwrap().damage(), (false, 0));
 }

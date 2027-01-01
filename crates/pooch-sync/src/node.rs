@@ -551,6 +551,7 @@ pub struct SyncNode {
     last_statement: Option<HeadsStatement>,
     /// See [`SyncNode::state_mail`].
     mail: Option<Hash>,
+    mail_soon: bool,
     last_statement_at: Option<u64>,
     // Member side.
     statements: BTreeMap<(u64, pooch_wire::Hash), HeadsStatement>,
@@ -735,6 +736,7 @@ impl SyncNode {
             stmt_seq: last,
             last_statement: None,
             mail: None,
+            mail_soon: false,
             last_statement_at: None,
             statements: BTreeMap::new(),
             pending_pairs: BTreeMap::new(),
@@ -1003,8 +1005,11 @@ impl SyncNode {
     /// there is nothing to say, which nobody can tell from the outside. The
     /// first statement after a removal has to carry the root, so this comes
     /// before [`SyncNode::tick`], which signs.
-    pub fn state_mail(&mut self, root: Option<Hash>) {
-        self.mail = root;
+    ///
+    /// `soon`: there is one, but it isn't ready. The next statement waits for
+    /// it, a few seconds at most.
+    pub fn state_mail(&mut self, root: Option<Hash>, soon: bool) {
+        (self.mail, self.mail_soon) = (root, soon);
     }
 
     /// The last statement this node signed (server).
@@ -2822,7 +2827,7 @@ impl SyncNode {
         let due = self
             .last_statement_at
             .is_none_or(|t| self.now >= t + lim.statement_every);
-        if !due {
+        if !due || self.mail_soon {
             return;
         }
         if self.cfg.role != Role::Server {
@@ -2867,6 +2872,7 @@ impl SyncNode {
         if let Some(l) = latest
             .as_ref()
             .filter(|l| l.signer == signer.identity && l.lists(heads.clone()))
+            .filter(|l| self.mail.is_none_or(|root| root == l.mail))
         {
             // Nothing new to state. A server that just restarted still has
             // to say its last statement again: its peers' connections are

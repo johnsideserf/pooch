@@ -66,54 +66,105 @@ fn empty(key: &[u8; 32], level: usize, place: u32) -> Hash {
     h(EMPTY, &[key, &[level as u8], &place.to_be_bytes()])
 }
 
-/// A tree over `envelopes`: its root, and the way of each. `key` is random,
-/// secret and used for this tree only. What is beyond [`MOST`] is left out.
-pub fn tree(key: &[u8; 32], envelopes: &[Hash]) -> (Hash, BTreeMap<Hash, Way>) {
-    let mut ways: BTreeMap<Hash, Way> = BTreeMap::new();
-    let mut row: BTreeMap<u32, Hash> = BTreeMap::new();
-    for e in envelopes.iter().take(MOST) {
-        // Both come from the key, so only the server can tell.
-        let salt = h(EMPTY, &[key, b"salt", &e.0]).0;
-        let mut n = 0u32;
-        let place = loop {
-            let r = h(EMPTY, &[key, b"place", &e.0, &n.to_be_bytes()]).0;
-            let place = u32::from_be_bytes([r[0], r[1], r[2], r[3]]) >> (32 - LEVELS);
-            if !row.contains_key(&place) || ways.contains_key(e) {
-                break place;
+/// A tree over some envelopes. It is made at once; the ways can be taken
+/// from it one by one.
+#[derive(Clone)]
+pub struct Tree {
+    key: [u8; 32],
+    places: BTreeMap<Hash, u32>,
+    /// What isn't empty in each level, by place.
+    rows: Vec<Vec<(u32, Hash)>>,
+}
+
+/// Says nothing about what is in it.
+impl std::fmt::Debug for Tree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tree").finish_non_exhaustive()
+    }
+}
+
+fn at(key: &[u8; 32], row: &[(u32, Hash)], level: usize, place: u32) -> Hash {
+    match row.binary_search_by_key(&place, |(p, _)| *p) {
+        Ok(n) => row[n].1,
+        Err(_) => empty(key, level, place),
+    }
+}
+
+impl Tree {
+    /// `key` is random, secret and used for this tree only. What is beyond
+    /// [`MOST`] is left out.
+    pub fn new(key: &[u8; 32], envelopes: &[Hash]) -> Tree {
+        let mut places: BTreeMap<Hash, u32> = BTreeMap::new();
+        let mut row: BTreeMap<u32, Hash> = BTreeMap::new();
+        for e in envelopes.iter().take(MOST) {
+            if places.contains_key(e) {
+                continue;
             }
-            n += 1;
-        };
-        if ways.contains_key(e) {
-            continue;
+            let mut n = 0u32;
+            let place = loop {
+                let r = h(EMPTY, &[key, b"place", &e.0, &n.to_be_bytes()]).0;
+                let place = u32::from_be_bytes([r[0], r[1], r[2], r[3]]) >> (32 - LEVELS);
+                if !row.contains_key(&place) {
+                    break place;
+                }
+                n += 1;
+            };
+            row.insert(place, leaf(&salt(key, e), e));
+            places.insert(*e, place);
         }
-        row.insert(place, leaf(&salt, e));
-        let siblings = Vec::with_capacity(LEVELS);
-        ways.insert(
-            *e,
-            Way {
-                place,
-                salt,
-                siblings,
-            },
-        );
-    }
-    for level in 0..LEVELS {
-        let at = |place: u32| {
-            let there = row.get(&place).copied();
-            there.unwrap_or_else(|| empty(key, level, place))
-        };
-        for w in ways.values_mut() {
-            w.siblings.push(at((w.place >> level) ^ 1));
+        let mut rows: Vec<Vec<(u32, Hash)>> = vec![row.into_iter().collect()];
+        for level in 0..LEVELS {
+            let below = &rows[level];
+            let mut above: Vec<(u32, Hash)> = Vec::with_capacity(below.len());
+            let mut n = 0;
+            while let Some((place, hash)) = below.get(n) {
+                let pair = below.get(n + 1).filter(|(p, _)| *p == place | 1);
+                let b = match pair {
+                    Some((_, right)) if place & 1 == 0 => {
+                        n += 1;
+                        branch(hash, right)
+                    }
+                    _ if place & 1 == 0 => branch(hash, &empty(key, level, place ^ 1)),
+                    _ => branch(&empty(key, level, place ^ 1), hash),
+                };
+                above.push((place >> 1, b));
+                n += 1;
+            }
+            rows.push(above);
         }
-        let above: Vec<u32> = row.keys().map(|p| p >> 1).collect();
-        let above = above
-            .into_iter()
-            .map(|p| (p, branch(&at(2 * p), &at(2 * p + 1))));
-        let above: BTreeMap<u32, Hash> = above.collect();
-        row = above;
+        let key = *key;
+        Tree { key, places, rows }
     }
-    let root = row.get(&0).copied();
-    (root.unwrap_or_else(|| empty(key, LEVELS, 0)), ways)
+
+    /// Its root.
+    pub fn root(&self) -> Hash {
+        at(&self.key, &self.rows[LEVELS], LEVELS, 0)
+    }
+
+    /// The way from `envelope`, if that is in it.
+    pub fn way(&self, envelope: &Hash) -> Option<Way> {
+        let place = *self.places.get(envelope)?;
+        let levels = self.rows.iter().take(LEVELS).enumerate();
+        let other =
+            |(level, row): (usize, &Vec<_>)| at(&self.key, row, level, (place >> level) ^ 1);
+        Some(Way {
+            place,
+            salt: salt(&self.key, envelope),
+            siblings: levels.map(other).collect(),
+        })
+    }
+}
+
+/// It comes from the key, so only the server can tell.
+fn salt(key: &[u8; 32], envelope: &Hash) -> [u8; 32] {
+    h(EMPTY, &[key, b"salt", &envelope.0]).0
+}
+
+/// A [`Tree`] as its root and all ways.
+pub fn tree(key: &[u8; 32], envelopes: &[Hash]) -> (Hash, BTreeMap<Hash, Way>) {
+    let t = Tree::new(key, envelopes);
+    let ways = t.places.keys().filter_map(|e| Some((*e, t.way(e)?)));
+    (t.root(), ways.collect())
 }
 
 impl Way {

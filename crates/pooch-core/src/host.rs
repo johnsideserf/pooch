@@ -221,6 +221,29 @@ pub enum HostEvent {
         /// themselves and how many. At most three.
         most: Vec<(IdentityId, Option<String>, usize)>,
     },
+    /// Somebody's app handed over more private messages than it may: far
+    /// more than anybody writes. Once per person and hour. Nothing says for
+    /// whom they were.
+    MailFlood {
+        /// Whose app.
+        identity: IdentityId,
+        /// What they call themselves.
+        name: Option<String>,
+    },
+    /// More than half of the room for private messages that wait is used.
+    /// Once a day.
+    MailFilling {
+        /// How much of it.
+        percent: usize,
+    },
+    /// At the start, something in the file with the private messages that
+    /// wait couldn't be read.
+    MailDamaged {
+        /// Nothing in it could. It was set aside, and a new one begun.
+        aside: bool,
+        /// Otherwise: how many pieces.
+        pieces: usize,
+    },
 }
 
 /// Ticks between two looks at who has room for a thread or DM.
@@ -276,6 +299,10 @@ pub struct HostCore {
     no_room: BTreeMap<IdentityId, u64>,
     /// Who was told that there is no room for a thread or DM of theirs.
     told_no_room: BTreeSet<PeerId>,
+    /// When [`HostEvent::MailFlood`] was said of each person, and
+    /// [`HostEvent::MailFilling`].
+    mail_flood: BTreeMap<IdentityId, u64>,
+    mail_filling: Option<u64>,
     /// Sealed envelopes that wait for their devices.
     mail: Desk,
     /// The membership heads the mailbox knows. `None`: not since the start.
@@ -408,7 +435,12 @@ impl HostCore {
         node.came_in_by(links(&book));
         let groups = Groups::load(&profile)?;
         let mail = Desk::open(profile.dir())?;
+        let (aside, pieces) = mail.damage();
+        let damaged = aside || pieces > 0;
+        let damaged = damaged.then_some(HostEvent::MailDamaged { aside, pieces });
         Ok(HostCore {
+            mail_flood: BTreeMap::new(),
+            mail_filling: None,
             mail,
             mail_at: None,
             mail_error: None,
@@ -424,7 +456,7 @@ impl HostCore {
             out: VecDeque::new(),
             tick: 0,
             dials,
-            events: VecDeque::new(),
+            events: damaged.into_iter().collect(),
             clock: crate::entries::now_secs,
             presence: BTreeMap::new(),
             presence_sent: Vec::new(),
@@ -473,6 +505,31 @@ impl HostCore {
                     device,
                 });
             }
+        }
+    }
+
+    /// Tells whoever runs the server who fills mailboxes, and when a lot of
+    /// the room is used.
+    fn tell_mail_floods(&mut self) {
+        let now = self.time();
+        self.mail_flood.retain(|_, at| now < *at + HOUR);
+        for identity in self.mail.take_floods() {
+            if self.mail_flood.insert(identity, now).is_none() {
+                let state = self.node.store().membership().state();
+                let name = state.profiles.get(&identity).map(|p| p.name.clone());
+                self.events
+                    .push_back(HostEvent::MailFlood { identity, name });
+            }
+        }
+        if !self.tick.is_multiple_of(LOOK_FOR_ROOM)
+            || self.mail_filling.is_some_and(|at| now < at + 24 * HOUR)
+        {
+            return;
+        }
+        let percent = self.mail.used_percent();
+        if percent >= 50 {
+            self.mail_filling = Some(now);
+            self.events.push_back(HostEvent::MailFilling { percent });
         }
     }
 
@@ -742,20 +799,28 @@ impl HostCore {
         let now = people_at(view, &heads);
         let past = view.graph().closure_of_ids(&heads);
         let ever = view.ever_added();
-        let all = ever
-            .iter()
-            .flat_map(|id| view.identities().devices_in(view.graph(), id, &past));
-        let out = all.filter(|d| !now.contains_key(d)).collect();
+        let all = ever.iter().flat_map(|id| {
+            let all = view.identities().devices_in(view.graph(), id, &past);
+            all.into_iter().map(|d| (d, *id))
+        });
+        let out = all.filter(|(d, _)| !now.contains_key(d)).collect();
         let before = was.map(|was| people_at(view, &was));
         self.mail
             .community_is(&heads, People { now, before, out })?;
-        self.node.state_mail(self.mail.root());
         self.mail_at = Some(heads);
+        self.state_mail();
         Ok(())
     }
 
-    /// Lets the mailbox go on once a statement is on the disk that covers
-    /// all that it knows of, with its root if it has one.
+    /// Tells the node what the next statement has to say about the mailbox.
+    fn state_mail(&mut self) {
+        self.node
+            .state_mail(self.mail.root(), self.mail.is_building());
+    }
+
+    /// Lets the mailbox go on once its root is in a statement that is on the
+    /// disk, and the last one covers all that it knows of. These can be two:
+    /// more may have come in right after the first was signed.
     fn mail_is_stated(&mut self) -> Result<(), CoreError> {
         if !self.mail.is_unstated() {
             return Ok(());
@@ -763,13 +828,16 @@ impl HostCore {
         let Some((s, at)) = self.node.last_statement().zip(self.mail_at.as_ref()) else {
             return Ok(());
         };
+        if self.mail.root() == Some(s.mail) {
+            self.mail.root_is_stated()?;
+        }
         let graph = self.node.store().membership().graph();
         let covered = graph.closure_of_ids(s.heads_of(&self.node.store().community()));
         let covers = |h: &EntryId| graph.idx(h).is_some_and(|n| covered.contains(n));
-        if at.iter().all(covers) && self.mail.root().is_none_or(|r| r == s.mail) {
-            self.mail.is_stated()?;
-            self.node.state_mail(None);
+        if at.iter().all(covers) && self.mail.root().is_none() && !self.mail.is_building() {
+            self.mail.all_is_stated();
         }
+        self.state_mail();
         Ok(())
     }
 
@@ -2093,6 +2161,7 @@ impl Core for HostCore {
         if let Err(e) = self.mail.tick(self.today()) {
             self.mail_error = Some(e);
         }
+        self.state_mail();
         let (tick, time) = (self.tick, self.time());
         let stale: Vec<PeerId> = self
             .sessions
@@ -2126,6 +2195,7 @@ impl Core for HostCore {
         self.tell_put_back()?;
         self.tell_limited();
         self.tell_no_room();
+        self.tell_mail_floods();
         self.tell_room();
         if std::mem::take(&mut self.group_due) {
             self.run_groups()?;

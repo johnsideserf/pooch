@@ -42,8 +42,10 @@
 //! that. While the server is off, things only wait longer.
 //!
 //! **Trouble with the disk** ends nothing. What can't be written isn't
-//! taken. What can't be read is counted as missed. What can't be wiped is
-//! wiped later.
+//! taken. An envelope that can't be read is counted as missed; if not even
+//! its header can, whoever runs the server hears of it. What can't be wiped
+//! is wiped later. If the disk doesn't say that all is written, what came
+//! since the last time is let go of, and its sender hands it over again.
 //!
 //! Every slot has a checksum. One that was half written when the power went
 //! has a wrong one and is wiped at the next start; nobody was told that it
@@ -58,7 +60,7 @@ use pooch_crypto::{PublicKey, aead, hash_blake3, random_bytes};
 use pooch_store::StoreError;
 use pooch_store::files::{Privacy, write_atomic};
 use pooch_wire::codec::{Dec, Enc};
-use pooch_wire::posted::{Way, tree};
+use pooch_wire::posted::{Tree, Way};
 use pooch_wire::{EntryId, Hash, WireError};
 
 use super::{EnvelopeId, KEEP_DAYS, Receipt, Run, sized};
@@ -135,10 +137,34 @@ pub(crate) struct Shelf {
     run: Run,
     taken: u64,
     dirty: bool,
+    /// What was taken, and which slots were wiped, since the last time that
+    /// everything was on the disk.
+    fresh: Vec<(PublicKey, EnvelopeId)>,
+    wiped: Vec<u32>,
+    building: Option<Building>,
+    /// Slots that made no sense when the file was opened.
+    nonsense: usize,
+    /// The file was none, and another one was begun.
+    aside: bool,
     /// Writes fail from now on, as on a full disk (tests).
     #[cfg(test)]
     pub(crate) disk_full: bool,
+    /// The next [`Shelf::sync`] fails (tests).
+    #[cfg(test)]
+    pub(crate) sync_fails: bool,
 }
+
+/// A tree whose ways aren't all written down yet.
+#[derive(Debug)]
+struct Building {
+    tree: Tree,
+    left: Vec<(PublicKey, EnvelopeId)>,
+    /// What to note when it is done.
+    heads: Vec<EntryId>,
+}
+
+/// Ways that are written down in one tick.
+const PIECE: usize = 1024;
 
 #[derive(Clone, Copy, Debug)]
 struct RunRow {
@@ -273,10 +299,32 @@ fn random_below(n: usize) -> Result<usize, CoreError> {
     Ok((u64::from_le_bytes(random()?) % (n.max(1) as u64)) as usize)
 }
 
+/// Whether `path` is such a file.
+fn is_one(path: &Path) -> bool {
+    let mut head = vec![0; BASE];
+    // One that can't be opened at all stays where it is; that is for whoever
+    // runs the server.
+    let Ok(mut f) = File::open(path) else {
+        return true;
+    };
+    f.read_exact(&mut head).is_ok() && head.starts_with(MAGIC)
+}
+
 impl Shelf {
     /// Opens the file in the profile folder `dir`, or makes it.
     pub(crate) fn open(dir: &Path) -> Result<Shelf, CoreError> {
         let path = dir.join(FILE);
+        let aside = path.exists() && !is_one(&path);
+        if aside {
+            // Nothing in it can be used. That must not keep the community
+            // from starting. Apps hand over again what they still have.
+            let away = dir.join(format!("{FILE}.damaged"));
+            std::fs::rename(&path, &away).map_err(|source| StoreError::Io {
+                path: path.clone(),
+                doing: "set aside",
+                source,
+            })?;
+        }
         if !path.exists() {
             let mut b = MAGIC.to_vec();
             b.resize(BASE, 0);
@@ -297,9 +345,6 @@ impl Shelf {
         let len = file.metadata().map_err(|e| io("read", e))?.len();
         let mut head = vec![0; BASE];
         file.read_exact(&mut head).map_err(|e| io("read", e))?;
-        if !head.starts_with(MAGIC) {
-            return Err(CoreError::corrupt(&path, "not a mailbox"));
-        }
         let rows = head[MAGIC.len()..].chunks(RUN).enumerate();
         let runs = rows.filter_map(|(n, b)| Some((n, RunRow::read(b)?)));
         let mut s = Shelf {
@@ -320,8 +365,15 @@ impl Shelf {
             run: random()?,
             taken: 0,
             dirty: false,
+            fresh: Vec::new(),
+            wiped: Vec::new(),
+            building: None,
+            nonsense: 0,
+            aside,
             #[cfg(test)]
             disk_full: false,
+            #[cfg(test)]
+            sync_fails: false,
         };
         s.look()?;
         Ok(s)
@@ -336,8 +388,9 @@ impl Shelf {
         let mut ways: Vec<(Head, u32)> = Vec::new();
         let mut b = vec![0; SLOT];
         for n in 0..self.slots {
+            // Perhaps it can be read at the next start.
             if self.read_at(n, &mut b).is_err() {
-                bad.push(n);
+                self.nonsense += 1;
                 continue;
             }
             if b.iter().all(|x| *x == 0) {
@@ -345,6 +398,7 @@ impl Shelf {
                 continue;
             }
             let Some((h, data)) = read_slot(&b) else {
+                self.nonsense += 1;
                 bad.push(n);
                 continue;
             };
@@ -443,7 +497,10 @@ impl Shelf {
     fn wipe(&mut self, slots: &[u32]) {
         for n in slots {
             match self.write(Self::at(*n), &[0; SLOT]) {
-                Ok(()) => self.free.push(*n),
+                Ok(()) => {
+                    self.free.push(*n);
+                    self.wiped.push(*n);
+                }
                 Err(_) => self.unwiped.push(*n),
             }
         }
@@ -504,12 +561,46 @@ impl Shelf {
         self.dirty
     }
 
-    /// Everything so far is on the disk if this returns true.
+    /// Everything so far is on the disk if this returns true. If not, what
+    /// was taken since the last time isn't here any more: after a failure
+    /// nobody can tell what is on the disk, and the next try succeeds
+    /// without it. Whoever handed it over gets no answer and does it again.
     pub(crate) fn sync(&mut self) -> bool {
-        if self.dirty {
-            self.dirty = self.file.sync_data().is_err();
+        if !self.dirty {
+            return true;
         }
-        !self.dirty
+        let done = self.file.sync_data().is_ok();
+        #[cfg(test)]
+        let done = done && !std::mem::take(&mut self.sync_fails);
+        let fresh = std::mem::take(&mut self.fresh);
+        let wiped = std::mem::take(&mut self.wiped);
+        if done {
+            self.dirty = false;
+            return true;
+        }
+        for (to, id) in fresh {
+            self.remove(&to, &id);
+        }
+        // Wiped once more by the next sweep, unless something is there now.
+        let again: BTreeSet<u32> = wiped.into_iter().collect();
+        self.free.retain(|n| !again.contains(n));
+        let used: BTreeSet<u32> = self.in_use().collect();
+        self.unwiped.extend(again.difference(&used));
+        false
+    }
+
+    /// The slots with something in them.
+    fn in_use(&self) -> impl Iterator<Item = u32> + '_ {
+        let all = self.waiting.values().flat_map(|w| w.values());
+        all.flat_map(|w| w.slots.iter().copied().chain(w.way))
+            .chain(self.missed.values().map(|(_, n, _)| *n))
+            .chain(self.record_at.1)
+    }
+
+    /// Whether the file had to be set aside when it was opened, and how
+    /// many slots made no sense.
+    pub(crate) fn damage(&self) -> (bool, usize) {
+        (self.aside, self.nonsense)
     }
 
     /// Takes an envelope. It may be confirmed after [`Shelf::sync`], with
@@ -553,6 +644,7 @@ impl Shelf {
         }
         let way = None;
         self.waits_now(to, id, Waits { slots, day, way });
+        self.fresh.push((to, id));
         self.receipt().map(Some)
     }
 
@@ -653,7 +745,12 @@ impl Shelf {
         let read = w.way.filter(|n| self.read_at(*n, &mut b).is_ok());
         let data = read.and_then(|_| read_slot(&b)?.1);
         let way = data.and_then(|d| Way::read(&mut Dec::new(d)).ok());
-        Ok(Some((all, way)))
+        Ok(Some((all, way.or_else(|| self.way_soon(id)))))
+    }
+
+    /// The way of an envelope in a tree that isn't all written down yet.
+    pub(crate) fn way_soon(&self, id: &EnvelopeId) -> Option<Way> {
+        self.building.as_ref()?.tree.way(id)
     }
 
     /// Wipes an envelope. True if it was there.
@@ -695,7 +792,8 @@ impl Shelf {
 
     /// The membership log has `heads` now. `lost`: somebody or some device
     /// was put out since the last time. Then what waits, here and in memory
-    /// (`copies`), is put into a tree. Returns the ways of the copies.
+    /// (`copies`), is put into a tree. It is returned once all its ways are
+    /// written down: see [`Shelf::go_on`].
     ///
     /// One statement can only carry one root. Nothing new is here if the last
     /// one isn't stated yet: until then nothing is taken (`desk.rs`).
@@ -704,46 +802,78 @@ impl Shelf {
         heads: &[EntryId],
         lost: bool,
         copies: &[EnvelopeId],
-    ) -> Result<BTreeMap<EnvelopeId, Way>, CoreError> {
-        let mut out = BTreeMap::new();
+    ) -> Result<Option<Tree>, CoreError> {
+        if let Some(b) = &mut self.building {
+            b.heads = heads.to_vec();
+            return Ok(None);
+        }
         if lost && self.record.root.is_none() {
             let boxes = self.waiting.iter();
             let new = boxes.flat_map(|(to, w)| {
                 let new = w.iter().filter(|(_, w)| w.way.is_none());
                 new.map(|(id, _)| (*to, *id))
             });
-            let new: Vec<(PublicKey, EnvelopeId)> = new.collect();
-            let mut all: Vec<EnvelopeId> = new.iter().map(|(_, id)| *id).collect();
+            let left: Vec<(PublicKey, EnvelopeId)> = new.collect();
+            let mut all: Vec<EnvelopeId> = left.iter().map(|(_, id)| *id).collect();
             all.extend(copies);
             if !all.is_empty() {
-                let n = self.record.trees + 1;
-                let (root, ways) = tree(&random()?, &all);
-                for (to, id) in new {
-                    let Some(way) = ways.get(&id) else { continue };
-                    let mut e = Enc::new();
-                    way.write(&mut e);
-                    let h = Head {
-                        kind: WAY,
-                        part: 0,
-                        parts: 1,
-                        to,
-                        id,
-                        day: 0,
-                        n,
-                    };
-                    let at = self.place(&h, &e.into_bytes())?;
-                    if let Some(w) = self.waiting.get_mut(&to).and_then(|w| w.get_mut(&id)) {
-                        w.way = at;
-                    }
-                }
-                self.record.trees = n;
-                self.record.root = Some(root);
-                out = ways;
+                let tree = Tree::new(&random()?, &all);
+                let heads = heads.to_vec();
+                self.building = Some(Building { tree, left, heads });
+                return self.go_on();
             }
         }
         self.record.heads = Some(heads.to_vec());
         self.save_record()?;
-        Ok(out)
+        Ok(None)
+    }
+
+    /// Whether the ways of a tree are still being written down.
+    pub(crate) fn is_building(&self) -> bool {
+        self.building.is_some()
+    }
+
+    /// Writes down some more ways, once per tick, so that the server never
+    /// stands still for long. The root and the heads are noted last: if the
+    /// server stops before that, it makes the whole tree anew. Until then
+    /// nobody has seen the root.
+    pub(crate) fn go_on(&mut self) -> Result<Option<Tree>, CoreError> {
+        let Some(mut b) = self.building.take() else {
+            return Ok(None);
+        };
+        let n = self.record.trees + 1;
+        let rest = b.left.split_off(b.left.len().min(PIECE));
+        for (to, id) in std::mem::replace(&mut b.left, rest) {
+            // It may have been fetched meanwhile.
+            let here = self.waiting.get(&to).is_some_and(|w| w.contains_key(&id));
+            let Some(way) = b.tree.way(&id).filter(|_| here) else {
+                continue;
+            };
+            let mut e = Enc::new();
+            way.write(&mut e);
+            let h = Head {
+                kind: WAY,
+                part: 0,
+                parts: 1,
+                to,
+                id,
+                day: 0,
+                n,
+            };
+            let at = self.place(&h, &e.into_bytes())?;
+            if let Some(w) = self.waiting.get_mut(&to).and_then(|w| w.get_mut(&id)) {
+                w.way = at;
+            }
+        }
+        if !b.left.is_empty() {
+            self.building = Some(b);
+            return Ok(None);
+        }
+        self.record.trees = n;
+        self.record.root = Some(b.tree.root());
+        self.record.heads = Some(b.heads);
+        self.save_record()?;
+        Ok(Some(b.tree))
     }
 
     /// Every device, or person, for whom there is something.
@@ -756,6 +886,26 @@ impl Shelf {
     /// told about yet included.
     pub(crate) fn count(&self, to: &PublicKey) -> u64 {
         self.waits(to).count() as u64 + self.missed(to).map_or(0, |m| m.1)
+    }
+
+    /// Keeps `most` slots of what waits for `to`, the oldest, and counts the
+    /// others as missed.
+    pub(crate) fn trim(&mut self, to: &PublicKey, most: usize) -> Result<(), CoreError> {
+        let mut left = most;
+        let all = self.waiting.get(to).into_iter().flatten();
+        let mut all: Vec<(u32, EnvelopeId, usize)> =
+            all.map(|(id, w)| (w.day, *id, w.slots.len())).collect();
+        all.sort_unstable();
+        all.retain(|(_, _, n)| {
+            let fits = left >= *n;
+            left = if fits { left - n } else { 0 };
+            !fits
+        });
+        self.add_missed(to, all.len() as u64)?;
+        for (_, id, _) in all {
+            self.remove(to, &id);
+        }
+        Ok(())
     }
 
     /// Wipes the mailbox of `to`.
@@ -1110,9 +1260,9 @@ mod tests {
         assert_eq!(s.root(), None);
         assert_eq!(s.get(&BOB, &a).unwrap().unwrap().1, None);
         let copy = Hash([9; 32]);
-        let ways = s.now_at(&[h1], true, &[copy]).unwrap();
+        let ways = s.now_at(&[h1], true, &[copy]).unwrap().unwrap();
         let root = s.root().unwrap();
-        assert_eq!(ways[&copy].root(&copy), root);
+        assert_eq!(ways.way(&copy).unwrap().root(&copy), root);
         // One more removal before that was stated: what came since waits
         // for the next tree.
         let (b, e) = envelope(2, 2048);

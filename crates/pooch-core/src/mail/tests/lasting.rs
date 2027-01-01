@@ -15,7 +15,8 @@ const NONE: MailLimits = MailLimits {
     slots: 0,
     each: 0,
     all_slots: 1_000_000,
-    each_of_all: 10_000,
+    least: 0,
+    out: 200,
     drawn: false,
     copies: 4 << 20,
     all_copies: 64 << 20,
@@ -43,9 +44,8 @@ fn ahead() -> u64 {
 
 /// There is room for one envelope and no more.
 const ONE: MailLimits = MailLimits {
-    slots: 20_000,
+    slots: 1,
     each: 200,
-    all_slots: 1,
     ..NONE
 };
 
@@ -189,7 +189,7 @@ fn after_a_start_it_may_be_out() {
     assert_ne!(forget(&mut c, "alice", &id), Forgotten::NeverSent);
 }
 
-/// In a group one has it and for the others there is no room.
+/// In a group some have it and for the others there is no room.
 #[test]
 fn what_one_of_them_has_is_out() {
     let (_d, mut c, talk) = group(252);
@@ -199,7 +199,7 @@ fn what_one_of_them_has_is_out() {
     c.host.set_mail_limits(ONE);
     write(&mut c, "alice", &talk, message("see you at eight"));
     steps(&mut c, 60);
-    assert_eq!(slots(&c.host_dir).len(), 1);
+    assert_eq!(slots(&c.host_dir).len(), 2, "one for each person");
     let id = c.nodes["alice"].core.private_view_of(&talk).messages[1].id;
     let out = Forgotten::OnItsWay { to_others: true };
     assert_eq!(forget(&mut c, "alice", &id), out);
@@ -1120,33 +1120,39 @@ fn an_older_app_shows_what_it_can() {
 // Copies
 // ---------------------------------------------------------------------
 
-/// The server had to let go of copies. The app that sent them hears it and
-/// hands them over again.
+/// The server had to let go of copies, because Alice has one more device
+/// that is off. Her app hears it and hands them over again. Bob's has no
+/// part in it.
 #[test]
 fn copies_that_had_to_go_come_again() {
     let (_d, mut c) = pack(227);
+    c.link_device("alice3", "alice").unwrap();
+    c.settle(20_000).unwrap();
     for who in ["alice2", "bob2"] {
         c.go_offline(who).unwrap();
     }
     for n in 0..4 {
         say(&mut c, "alice", "bob", &format!("{n}"));
+        say(&mut c, "bob", "carl", &format!("{n}"));
         steps(&mut c, 40);
     }
+    c.go_offline("alice3").unwrap();
     c.host.set_mail_limits(MailLimits {
-        all_copies: 4 * SIZES[0],
+        all_copies: 5 * 4 * SIZES[0],
         ..MailLimits::default()
     });
-    say(&mut c, "bob", "alice", "one of mine");
+    say(&mut c, "alice", "bob", "one more");
     steps(&mut c, 40);
-    let done = |c: &MemCommunity, who: &str| c.nodes[who].core.private_all_done();
-    assert!(!done(&c, "alice") && !done(&c, "bob"));
     let todo = |c: &MemCommunity, who: &str| c.nodes[who].core.private.describe();
-    assert!(todo(&c, "alice").contains("todo 1"), "one had to go");
-    assert!(todo(&c, "bob").contains("todo 0"), "Bob's was taken");
+    assert!(!todo(&c, "alice").contains("todo 0"), "one had to go");
+    assert!(todo(&c, "bob").contains("todo 0"), "Bob's stay");
     c.host.set_mail_limits(MailLimits::default());
     c.come_back("alice2").unwrap();
-    c.run_until(4000, |c| texts(c, "alice2", "bob").len() == 5)
-        .unwrap();
+    c.come_back("alice3").unwrap();
+    c.run_until(4000, |c| {
+        texts(c, "alice2", "bob").len() == 5 && texts(c, "alice3", "bob").len() == 5
+    })
+    .unwrap();
 }
 
 /// A laptop that is off for more than 90 days.

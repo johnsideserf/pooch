@@ -4,6 +4,7 @@
 use super::desk::Desk;
 use super::findings::{a_desk, some_people, were, who};
 use super::*;
+use crate::host::HostEvent;
 
 fn drop_n(d: &mut Desk, from: PublicKey, to: PublicKey, n: u32) -> MailMsg {
     let mut envelope = vec![7; SIZES[0]];
@@ -32,7 +33,7 @@ fn change(
     let people = desk::People {
         now: some_people(now),
         before: Some(some_people(before)),
-        out: BTreeSet::new(),
+        out: BTreeMap::new(),
     };
     d.community_is(heads, people)
 }
@@ -51,7 +52,7 @@ fn a_laptop_in_a_drawer_doesnt_stop_the_tablet() {
 }
 
 #[test]
-fn eight_laptops_in_drawers_stop_nobody() {
+fn laptops_in_drawers_stop_nobody_else() {
     let dir = tempfile::tempdir().unwrap();
     let all: Vec<PublicKey> = (1..10)
         .flat_map(|n| [n, n + 16])
@@ -59,7 +60,7 @@ fn eight_laptops_in_drawers_stop_nobody() {
         .collect();
     let mut d = a_desk(dir.path(), &all);
     d.limits.copies = 4 * SIZES[0];
-    d.limits.all_copies = 8 * 4 * SIZES[0];
+    d.limits.all_copies = 9 * 4 * SIZES[0];
     d.handle(who(all[0]), MailMsg::Collect).unwrap();
     for p in all[..16].chunks(2) {
         for n in 0..4 {
@@ -146,7 +147,7 @@ fn nothing_is_taken_until_a_removal_is_stated() {
         &[carl, bob, dana],
     );
     assert!(!taken(&drop_n(&mut d, carl, dana, 1)));
-    d.is_stated().unwrap();
+    d.all_is_stated();
     assert!(taken(&drop_n(&mut d, carl, dana, 1)));
 }
 
@@ -304,4 +305,263 @@ fn how_much_fits_doesnt_say_how_much_was_there() {
     let some: Vec<usize> = (0..12).map(|_| fits(10)).collect();
     assert!(none.iter().min() < some.iter().max(), "{none:?} {some:?}");
     assert!(none.iter().max() > none.iter().min());
+}
+
+// ---------------------------------------------------------------------
+// The disk
+// ---------------------------------------------------------------------
+
+/// Who has been banned keeps little, whoever filled it.
+#[test]
+fn a_ban_empties_a_full_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let [carl, bob, bob2, dana] = [3, 2, 18, 4].map(|n| PublicKey([n; 32]));
+    let mut d = a_desk(dir.path(), &[carl, bob, bob2, dana]);
+    for n in 0..300 {
+        assert!(taken(&drop_n(&mut d, carl, bob, n)));
+        assert!(taken(&drop_n(&mut d, dana, bob2, n)));
+    }
+    let people = desk::People {
+        now: some_people(&[carl, dana]),
+        before: Some(some_people(&[carl, bob, bob2, dana])),
+        out: some_people(&[bob, bob2]),
+    };
+    d.community_is(&[Hash([8; 32])], people).unwrap();
+    for b in [bob, bob2] {
+        assert_eq!(d.shelf().used_by(&b), 100, "200 for him");
+        assert_eq!(d.shelf().missed(&b).unwrap().1, 200, "and he hears it");
+    }
+}
+
+/// A full server makes the tree of a removal in pieces. Nothing stops
+/// meanwhile, and what is fetched in between has its proof already.
+#[test]
+fn a_tree_is_made_in_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let [carl, carl2, bob, dana] = [3, 19, 2, 4].map(|n| PublicKey([n; 32]));
+    let mut d = a_desk(dir.path(), &[carl, carl2, bob, dana]);
+    for n in 0..2600u32 {
+        let mut e = vec![7; SIZES[0]];
+        e[..4].copy_from_slice(&n.to_be_bytes());
+        d.shelf().put(dana, hash_blake3(&e), &e).unwrap().unwrap();
+    }
+    assert!(taken(&drop_n(&mut d, carl, carl2, 5000)));
+    d.shelf().sync();
+    let now = [carl, carl2, dana];
+    were(&mut d, &[Hash([8; 32])], &[carl, carl2, bob, dana], &now);
+    assert!(d.is_building() && d.root().is_none());
+    let ids: Vec<Hash> = d.shelf().waits(&dana).copied().collect();
+    let early = d
+        .shelf()
+        .get(&dana, ids.last().unwrap())
+        .unwrap()
+        .unwrap()
+        .1;
+    let gone = *ids.last().unwrap();
+    d.handle(who(dana), MailMsg::Got { ids: vec![gone] })
+        .unwrap();
+    // The server stops in between once: all anew, and still nothing lost.
+    drop(d);
+    let mut d = Desk::open(dir.path()).unwrap();
+    assert_eq!(d.was_at(), Some(&[Hash([9; 32])][..]), "not yet noted");
+    were(&mut d, &[Hash([8; 32])], &[carl, carl2, bob, dana], &now);
+    let mut ticks = 0;
+    while d.is_building() {
+        assert!(d.is_unstated());
+        // One more removal meanwhile.
+        if ticks == 1 {
+            were(&mut d, &[Hash([7; 32])], &now, &[carl, dana]);
+        }
+        d.tick(1).unwrap();
+        ticks += 1;
+    }
+    assert_eq!(ticks, 2);
+    let root = d.root().unwrap();
+    assert_eq!(d.was_at(), Some(&[Hash([7; 32])][..]));
+    for id in &ids[..ids.len() - 1] {
+        let (_, way) = d.shelf().get(&dana, id).unwrap().unwrap();
+        assert_eq!(way.unwrap().root(id), root);
+    }
+    assert!(early.is_some(), "it had one before it was written down");
+}
+
+/// The disk says that it couldn't write. What came isn't confirmed, and
+/// isn't here either: the next "done" of the disk would say nothing of it.
+#[test]
+fn nothing_is_confirmed_after_a_failed_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let [carl, bob] = [3, 2].map(|n| PublicKey([n; 32]));
+    let mut d = a_desk(dir.path(), &[carl, bob]);
+    assert!(taken(&drop_n(&mut d, carl, bob, 1)));
+    let m = |n: u8| MailMsg::Drop {
+        to: bob,
+        envelope: vec![n; SIZES[1]],
+    };
+    d.handle(who(carl), m(9)).unwrap();
+    d.shelf().sync_fails = true;
+    assert_eq!(d.drain().unwrap(), []);
+    assert_eq!(d.shelf().used_by(&bob), 1, "only the first");
+    d.handle(who(carl), m(9)).unwrap();
+    let out = d.drain().unwrap();
+    assert!(matches!(out[..], [(_, MailMsg::Dropped { .. })]));
+    d.shelf().sweep().unwrap();
+    drop(d);
+    let mut d = Desk::open(dir.path()).unwrap();
+    assert_eq!(d.shelf().waits(&bob).count(), 2);
+    assert_eq!(d.damage(), (false, 0));
+}
+
+/// A frame full of made-up IDs costs who sends it, and not the others.
+#[test]
+fn made_up_receipts_cost_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let [carl, bob] = [3, 2].map(|n| PublicKey([n; 32]));
+    let mut d = a_desk(dir.path(), &[carl, bob]);
+    d.limits.points = 100;
+    for n in 0..200u32 {
+        let id = hash_blake3(&n.to_be_bytes());
+        d.handle(who(carl), MailMsg::Got { ids: vec![id] }).unwrap();
+    }
+    assert!(!taken(&drop_n(&mut d, carl, bob, 1)));
+    assert!(taken(&drop_n(&mut d, bob, carl, 1)));
+    assert!(d.take_floods().is_empty(), "his device, not yet himself");
+}
+
+// ---------------------------------------------------------------------
+// The server as a whole
+// ---------------------------------------------------------------------
+
+fn told(c: &mut MemCommunity) -> Vec<HostEvent> {
+    std::iter::from_fn(|| c.host.next_event()).collect()
+}
+
+/// The server stops right after a removal, before it is stated, and nothing
+/// waits. It takes nothing after the start until it is.
+#[test]
+fn after_a_start_nothing_is_taken_before_the_last_word() {
+    let (_d, mut c) = pack(410);
+    assert!(!c.host.mail_is_unstated());
+    c.restart_host().unwrap();
+    assert!(c.host.mail_is_unstated());
+    steps(&mut c, 3);
+    assert!(!c.host.mail_is_unstated());
+}
+
+/// Only the mailbox's file is put back, to before a removal. The server
+/// states the new root although nothing else is new.
+#[test]
+fn a_root_is_stated_in_a_quiet_community() {
+    let (_d, mut c) = pack(411);
+    c.link_device("carl2", "carl").unwrap();
+    c.settle(20_000).unwrap();
+    c.go_offline("bob").unwrap();
+    say(&mut c, "alice", "bob", "psst");
+    steps(&mut c, 60);
+    let path = c.host_dir.join(shelf::FILE);
+    let before = std::fs::read(&path).unwrap();
+    let carl2 = device(&c, "carl2");
+    let core = &mut c.node("carl").unwrap().core;
+    core.remove_device(&carl2, OnPurpose::default()).unwrap();
+    steps(&mut c, 300);
+    c.host.release_lock();
+    std::fs::write(&path, before).unwrap();
+    c.restart_host().unwrap();
+    steps(&mut c, 100);
+    assert!(!c.host.mail_is_unstated());
+}
+
+/// Whoever runs the server hears who floods it, once, and for whom they
+/// were isn't said. Ordinary writing says nothing.
+#[test]
+fn a_flood_is_told_with_a_name() {
+    let (_d, mut c) = pack(412);
+    told(&mut c);
+    for n in 0..30 {
+        say(&mut c, "alice", "bob", &format!("{n}"));
+    }
+    steps(&mut c, 100);
+    assert_eq!(told(&mut c), []);
+    c.host.set_mail_limits(MailLimits {
+        points: 20,
+        ..MailLimits::default()
+    });
+    c.link_device("carl2", "carl").unwrap();
+    let core = &mut c.node("carl").unwrap().core;
+    core.set_profile("Carl", None).unwrap();
+    c.settle(20_000).unwrap();
+    told(&mut c);
+    let dana = device(&c, "dana");
+    for n in 0..60u8 {
+        let by = ["carl", "carl2"][usize::from(n % 2)];
+        hand_over(&c, by, dana, vec![n; SIZES[0]]);
+        steps(&mut c, 1);
+    }
+    let all = told(&mut c);
+    let carl = c.identity("carl").unwrap();
+    let [HostEvent::MailFlood { identity, name }] = &all[..] else {
+        panic!("{all:?}");
+    };
+    assert_eq!((*identity, name.as_deref()), (carl, Some("Carl")));
+}
+
+#[test]
+fn a_filling_server_says_so() {
+    let (_d, mut c) = pack(413);
+    for who in ["bob", "bob2", "dana"] {
+        c.go_offline(who).unwrap();
+    }
+    c.host.set_mail_limits(MailLimits {
+        all_slots: 40,
+        least: 1,
+        each: 100,
+        ..MailLimits::default()
+    });
+    told(&mut c);
+    for n in 0..40u8 {
+        for to in ["bob", "bob2", "dana"] {
+            let to = device(&c, to);
+            hand_over(&c, "carl", to, vec![n; SIZES[0]]);
+        }
+    }
+    steps(&mut c, 2000);
+    let said: Vec<_> = told(&mut c)
+        .into_iter()
+        .filter(|e| matches!(e, HostEvent::MailFilling { .. }))
+        .collect();
+    assert!(
+        said.is_empty(),
+        "two of five are full, that isn't half: {said:?}"
+    );
+    let carl = device(&c, "carl");
+    c.go_offline("carl").unwrap();
+    for n in 0..40u8 {
+        hand_over(&c, "alice", carl, vec![100 + n; SIZES[0]]);
+    }
+    steps(&mut c, 2000);
+    assert!(told(&mut c).contains(&HostEvent::MailFilling { percent: 60 }));
+}
+
+/// A damaged file is no reason not to start, and is told.
+#[test]
+fn a_damaged_mailbox_is_told_and_stops_nothing() {
+    let (_d, mut c) = pack(414);
+    for junk in [true, false] {
+        c.host.release_lock();
+        let path = c.host_dir.join(shelf::FILE);
+        let mut b = std::fs::read(&path).unwrap();
+        if junk {
+            b.truncate(5);
+        } else {
+            b[shelf::BASE + 20 * shelf::SLOT + 9] ^= 1;
+            b[shelf::BASE + 20 * shelf::SLOT] = 1;
+        }
+        std::fs::write(&path, &b).unwrap();
+        c.restart_host().unwrap();
+        let (aside, pieces) = (junk, usize::from(!junk));
+        let e = HostEvent::MailDamaged { aside, pieces };
+        assert!(told(&mut c).contains(&e), "{junk}");
+        say(&mut c, "alice", "bob", "still works");
+        c.run_until(3000, |c| c.nodes["alice"].core.private_all_sent())
+            .unwrap();
+    }
 }
