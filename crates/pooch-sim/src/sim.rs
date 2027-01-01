@@ -550,6 +550,10 @@ impl SimBuilder {
             mls: self.mls,
             group_cfg: pooch_group::Config {
                 delay_ms: self.delay_ms,
+                compare: true,
+                // (A tick is a second. So with an odd seed engines look only
+                // every third time if nothing is new.)
+                rest_ms: if self.seed % 2 == 1 { 3_000 } else { 1_000 },
                 ..pooch_group::Config::default()
             },
             history_policy: self.history,
