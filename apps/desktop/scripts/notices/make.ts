@@ -58,7 +58,7 @@ const allowed = new Set(
 );
 
 function cargo(...args: string[]): string {
-  const r = spawnSync('cargo', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 29 });
+  const r = spawnSync('cargo', ['--color', 'never', ...args], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 29 });
   if (r.status !== 0) throw new Error(`cargo ${args.join(' ')} failed:\n${r.stderr}`);
   return r.stdout;
 }

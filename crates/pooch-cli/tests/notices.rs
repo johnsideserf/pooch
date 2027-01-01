@@ -86,7 +86,9 @@ fn tree(package: &str, target: &str) -> Vec<(String, String, String)> {
     let run = |offline: &[&str]| {
         Command::new(env!("CARGO"))
             .current_dir(root())
-            .args(["tree", "--locked", "-p", package, "--target", target])
+            // (Somebody may have set CARGO_TERM_COLOR, as our CI does.)
+            .args(["tree", "--color", "never"])
+            .args(["--locked", "-p", package, "--target", target])
             .args(["-e", "normal", "--prefix", "none", "--format", "{p}|{l}"])
             .args(offline)
             .output()
