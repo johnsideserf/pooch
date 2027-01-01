@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use pooch_client::{
     ApprovalInfo, ApprovalStatus, ChannelInfo, ChannelKind, Client, ClientError, Community,
-    ConnectionStatus, MessagePage, OutboxEntry, OutboxKind, OutboxStatus, Presence,
+    ConnectionStatus, MessageItem, MessagePage, OutboxEntry, OutboxKind, OutboxStatus, Presence,
+    PrivateDo, PrivateMark, Standing,
 };
 
 use crate::Failure;
@@ -117,7 +118,79 @@ pub async fn say(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Under a private message: where it stands, if that isn't simply "sent".
+fn print_mark(p: &PrivateMark, m: &MessageItem, at: &str) {
+    let id = &m.id[..12];
+    let say = |s: &Standing, what: &str| match s {
+        Standing::Sent => {}
+        Standing::Sending { waiting } if waiting.is_empty() => println!("        ({what}sending…)"),
+        Standing::Sending { waiting } => println!("        ({what}sending… {waiting})"),
+        Standing::NotSent { reason } => {
+            println!("        ({what}not sent: {reason})");
+            println!("        → Try again: pooch message retry {at} {id}");
+        }
+    };
+    if let Some(s) = &p.state {
+        say(s, "");
+    }
+    if let Some(s) = &p.change {
+        say(s, "your change: ");
+    }
+    if let Some(note) = p.note.as_ref().filter(|_| !m.text.is_empty()) {
+        println!("        ({note})");
+    }
+    if let Some(w) = &p.warning {
+        println!("        ⚠ {w}");
+    }
+}
+
+/// What happened to private messages, if anything did. It is said once.
+async fn private_news(o: &Open) -> Result<(), Failure> {
+    let notes = o.c.private_notes().await?;
+    if let Some(t) = &notes.trouble {
+        println!("{}\n  → {}", t.message, t.action);
+        if t.can_start_anew {
+            println!("    To start anew: pooch dm --start-anew");
+        }
+    }
+    for line in &notes.lines {
+        println!("({line})");
+    }
+    if !notes.lines.is_empty() && notes.trouble.is_none() {
+        o.c.private_do(PrivateDo::Read { channel: None }).await?;
+    }
+    Ok(())
+}
+
+/// `pooch dm --start-anew`.
+pub async fn start_anew(client: &Client, which: Option<&str>) -> Result<ExitCode, Failure> {
+    let o = open(client, which).await?;
+    o.c.private_do(PrivateDo::StartAnew).await?;
+    println!(
+        "Done. What could still be read is here, and the damaged files are beside it, in this community's folder."
+    );
+    o.c.close().await;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `pooch message retry`.
+pub async fn retry_message(
+    client: &Client,
+    which: Option<&str>,
+    address: &str,
+    id: &str,
+) -> Result<ExitCode, Failure> {
+    let o = open(client, which).await?;
+    let (channel, message) = (address.to_string(), id.to_string());
+    o.c.private_do(PrivateDo::Retry { channel, message })
+        .await?;
+    println!("Pooch tries again. `pooch read {address}` shows where it stands.");
+    o.c.close().await;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_page(p: &MessagePage, ids: bool) {
+    let page = p;
     if let Some(t) = p.thread.as_ref().and_then(|t| t.task.as_ref()) {
         println!(
             "Task: {}, assigned to {}{}",
@@ -168,7 +241,13 @@ fn print_page(p: &MessagePage, ids: bool) {
             );
             continue;
         }
-        let mut line = format!("[{}] {}: {}", clock(m.ts), m.author.name, m.text);
+        let mark = m.private.as_ref();
+        let note = mark.and_then(|p| p.note.as_ref());
+        let text = match note {
+            Some(note) if m.text.is_empty() => format!("({note})"),
+            _ => m.text.clone(),
+        };
+        let mut line = format!("[{}] {}: {text}", clock(m.ts), m.author.name);
         if ids {
             line = format!("{} {line}", &m.id[..12]);
         }
@@ -186,6 +265,9 @@ fn print_page(p: &MessagePage, ids: bool) {
             line = format!("{line}  ↪ replying to {who}");
         }
         println!("{line}");
+        if let Some(p) = mark {
+            print_mark(p, m, &format!("dm-{}", &page.channel.id[..8]));
+        }
         for f in &m.files {
             println!("        {}", crate::files::line(&m.id, f));
         }
@@ -248,6 +330,16 @@ pub async fn read(
         println!("{}", page.channel.label);
     } else {
         println!("{} — {}", page.channel.label, page.channel.topic);
+    }
+    if let Some(p) = &page.channel.private {
+        private_news(&o).await?;
+        for line in p.missing.iter().chain(&p.notes).chain(&p.cant_write) {
+            println!("({line})");
+        }
+        if p.missing.is_some() {
+            let channel = Some(page.channel.id.clone());
+            o.c.private_do(PrivateDo::Read { channel }).await?;
+        }
     }
     print_page(&page, ids);
     if page.approvals.iter().any(|a| a.you_can_answer) {
@@ -313,6 +405,7 @@ pub async fn channel_list(client: &Client, which: Option<&str>) -> Result<ExitCo
             println!("  {:<width$}    topic: {}", "", ch.topic);
         }
     }
+    private_news(&o).await?;
     o.c.close().await;
     Ok(ExitCode::SUCCESS)
 }
@@ -378,6 +471,9 @@ pub async fn channel_rename(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Under a conversation that an agent is in.
+const AGENT_IN_IT: &str = "Whoever runs the agent can read along, and other members can see that this conversation exists.";
+
 /// `pooch dm`.
 pub async fn dm(
     client: &Client,
@@ -395,6 +491,9 @@ pub async fn dm(
             "Started a DM with {}. Only the people in this conversation can read it.",
             ch.label
         );
+    }
+    if pooch_client::private_messages() && ch.private.is_none() {
+        println!("{AGENT_IN_IT}");
     }
     let addr = ch.label.replace(", ", ",");
     println!("Post with: pooch say {addr} \"hi\"   Read with: pooch read {addr}");

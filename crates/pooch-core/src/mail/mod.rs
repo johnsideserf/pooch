@@ -91,12 +91,16 @@ use pooch_wire::{Hash, WireError};
 
 /// **The switch.** As long as no app shows private messages, none asks for
 /// them, sends any or writes a file for them, and no server takes any.
-/// Tests turn it on. To take it out: delete this, and everything that asks
+/// Tests turn it on, and so does building with `POOCH_PRIVATE_MESSAGES` set,
+/// to try it. To take it out: delete this, and everything that asks
 /// [`switch::is_on`].
 pub mod switch {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    static PRIVATE_MESSAGES: AtomicBool = AtomicBool::new(cfg!(test));
+    static PRIVATE_MESSAGES: AtomicBool = AtomicBool::new(ON);
+
+    /// What it starts with.
+    const ON: bool = cfg!(test) || option_env!("POOCH_PRIVATE_MESSAGES").is_some();
 
     /// Whether private messages go through the mailbox here.
     pub fn is_on() -> bool {

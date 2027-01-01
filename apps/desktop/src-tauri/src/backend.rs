@@ -26,10 +26,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pooch_client::{
     BannedPerson, ChannelInfo, CleanUp, Client, Community, CommunityInfo, ConnectionStatus,
-    DeleteWindow, DeviceInfo, DeviceNews, DoctorFinding, Event, FileCheck, FileLimits, ForYou,
-    HostReach, KeptFiles, LinksOff, MemberInfo, MemberPresence, MessagePage, MessageRef,
-    ModLogEntry, NewCommunity, NewFile, NewMessage, OutboxEntry, PeopleLine, Picture, Review, Role,
-    SearchPage, SearchQuery, StartedThread, TaskUpdate, ThreadInfo,
+    DeleteHere, DeleteWindow, DeviceInfo, DeviceNews, DoctorFinding, Event, FileCheck, FileLimits,
+    ForYou, HostReach, KeptFiles, LinksOff, MemberInfo, MemberPresence, MessagePage, MessageRef,
+    ModLogEntry, NewCommunity, NewFile, NewMessage, OutboxEntry, PeopleLine, Picture, PrivateDo,
+    PrivateNotes, Review, Role, SearchPage, SearchQuery, StartedThread, TaskUpdate, ThreadInfo,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -1029,6 +1029,27 @@ impl Backend {
     /// The DM with these people (opened if needed).
     pub async fn open_dm(&self, id: &str, people: &[String]) -> Result<ChannelInfo, UiError> {
         Ok(self.community(id).await?.open_dm(people).await?)
+    }
+
+    /// What happened to private messages that isn't in any conversation.
+    pub async fn private_notes(&self, id: &str) -> Result<PrivateNotes, UiError> {
+        Ok(self.community(id).await?.private_notes().await?)
+    }
+
+    /// What deleting a private message on this device only would mean.
+    pub async fn private_ask(
+        &self,
+        id: &str,
+        channel: &str,
+        message: &str,
+    ) -> Result<DeleteHere, UiError> {
+        let c = self.community(id).await?;
+        Ok(c.private_ask(channel, message).await?)
+    }
+
+    /// Does what only private conversations have.
+    pub async fn private_do(&self, id: &str, what: PrivateDo) -> Result<(), UiError> {
+        Ok(self.community(id).await?.private_do(what).await?)
     }
 
     /// Sets your display name and avatar in a community.

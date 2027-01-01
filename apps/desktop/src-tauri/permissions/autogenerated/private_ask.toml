@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-private-ask"
+description = "Enables the private_ask command without any pre-configured scope."
+commands.allow = ["private_ask"]
+
+[[permission]]
+identifier = "deny-private-ask"
+description = "Denies the private_ask command without any pre-configured scope."
+commands.deny = ["private_ask"]

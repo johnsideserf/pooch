@@ -101,6 +101,9 @@ fn main() {
         "recover_cancel",
         "my_changes",
         "undo_change",
+        "private_notes",
+        "private_ask",
+        "private_do",
     ];
     let attrs = tauri_build::Attributes::new()
         .app_manifest(tauri_build::AppManifest::new().commands(commands));

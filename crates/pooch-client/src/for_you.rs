@@ -82,7 +82,8 @@ fn messages(
 fn for_you(core: &MemberCore, limit: usize) -> Vec<ForYou> {
     let me = core.identity();
     let mut found = Vec::new();
-    for channel in core.channels() {
+    let all = core.channels().into_iter();
+    for channel in all.filter(|c| !crate::private::is_old_log(core, &c.id)) {
         messages(core, channel.id, None, false, &mut found);
         for t in core.threads(&channel.id) {
             if t.waiting {

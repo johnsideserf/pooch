@@ -308,6 +308,7 @@ mod tests {
             trust: Vec::new(),
             files,
             files_note: None,
+            private: None,
         }
     }
 

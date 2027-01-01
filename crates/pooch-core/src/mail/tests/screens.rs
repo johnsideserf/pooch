@@ -569,6 +569,70 @@ fn a_waiting_change_can_be_dropped() {
     assert_eq!(texts(&c, "bob", "alice"), ["at eight"]);
 }
 
+/// What a change that waits will say, so that a screen can show it at once.
+#[test]
+fn a_waiting_change_says_what_it_is() {
+    let (_d, mut c) = pack(530);
+    say(&mut c, "alice", "bob", "at eight");
+    steps(&mut c, 60);
+    offline(&mut c, "alice");
+    let target = letters(&c, "alice", "bob")[0];
+    let text = "at nine".to_string();
+    let edit = Content::Edit { target, text };
+    change(&mut c, "alice", "bob", edit.clone());
+    let v = view(&c, "alice", "bob");
+    assert!(v.unsent.is_empty());
+    assert_eq!(v.changes.len(), 1);
+    assert_eq!(v.changes[0].content, edit);
+    c.reconnect("alice");
+    steps(&mut c, 200);
+    assert!(view(&c, "alice", "bob").changes.is_empty());
+}
+
+/// A message that hasn't gone out can still be written differently. It keeps
+/// its place, and nobody hears of the first words.
+#[test]
+fn what_isnt_signed_can_be_rewritten() {
+    let (_d, mut c) = pack(531);
+    offline(&mut c, "alice");
+    let bob = c.identity("bob").unwrap();
+    let core = &mut c.node("alice").unwrap().core;
+    let one = core.private_say(&bob, "the red one").unwrap();
+    core.private_say(&bob, "two").unwrap();
+    core.private_rewrite(one, "the blue one").unwrap();
+    assert!(core.private_rewrite(one, "  ").is_err());
+    assert!(!has(&kept(&c, "alice"), b"the red one"));
+    c.restart("alice").unwrap();
+    c.reconnect("alice");
+    steps(&mut c, 300);
+    assert_eq!(texts(&c, "bob", "alice"), ["the blue one", "two"]);
+    let core = &mut c.node("alice").unwrap().core;
+    let late = core.private_rewrite(one, "the green one").unwrap_err();
+    assert!(late.to_string().contains("already gone out"), "{late}");
+}
+
+/// Which message something is about: a screen draws that one again.
+#[test]
+fn a_letter_says_which_message_it_is_about() {
+    let (_d, mut c) = pack(532);
+    say(&mut c, "alice", "bob", "at eight");
+    steps(&mut c, 60);
+    let target = letters(&c, "alice", "bob")[0];
+    events(&mut c, "bob");
+    let text = "at nine".to_string();
+    change(&mut c, "alice", "bob", Content::Edit { target, text });
+    steps(&mut c, 60);
+    let about: Vec<LetterId> = events(&mut c, "bob")
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::Private { id, .. } => c.nodes["bob"].core.private_about(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(about, [target]);
+    assert_eq!(c.nodes["bob"].core.private_about(&target), Some(target));
+}
+
 /// The app hears under which ID a waiting message goes on.
 #[test]
 fn signing_is_told() {

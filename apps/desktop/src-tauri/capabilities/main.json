@@ -102,6 +102,9 @@
     "allow-recover-finish",
     "allow-recover-cancel",
     "allow-my-changes",
-    "allow-undo-change"
+    "allow-undo-change",
+    "allow-private-notes",
+    "allow-private-ask",
+    "allow-private-do"
   ]
 }

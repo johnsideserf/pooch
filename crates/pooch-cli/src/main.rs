@@ -210,8 +210,12 @@ enum Cmd {
     /// Start (or find) a DM with one or more members.
     Dm {
         /// Who: names from `pooch members` (e.g. member-3fa2c1).
-        #[arg(required = true)]
+        #[arg(required_unless_present = "start_anew")]
         people: Vec<String>,
+        /// If the private messages on this computer are damaged: put the
+        /// damaged files aside and go on with what can still be read.
+        #[arg(long, hide = true, conflicts_with = "people")]
+        start_anew: bool,
     },
     /// What's waiting to be sent, and retry or discard what wasn't.
     Outbox {
@@ -408,6 +412,14 @@ enum MessageCmd {
         /// Don't ask.
         #[arg(long, short)]
         yes: bool,
+    },
+    /// Try again to send a message in a private conversation.
+    #[command(hide = true)]
+    Retry {
+        /// Which conversation: `@person`.
+        channel: String,
+        /// Its ID, from `pooch read --ids`.
+        id: String,
     },
 }
 
@@ -964,6 +976,9 @@ async fn run_command(
         Cmd::Message(MessageCmd::Delete { channel, id, yes }) => {
             moderation::delete_message(&client, which, &channel, &id, yes).await?
         }
+        Cmd::Message(MessageCmd::Retry { channel, id }) => {
+            chat::retry_message(&client, which, &channel, &id).await?
+        }
         Cmd::Member(MemberCmd::Remove {
             who,
             links_off,
@@ -1031,7 +1046,11 @@ async fn run_command(
         Cmd::Channel(ChannelCmd::Rename { channel, name }) => {
             chat::channel_rename(&client, which, &channel, &name).await?
         }
-        Cmd::Dm { people } => chat::dm(&client, which, &people).await?,
+        Cmd::Dm {
+            people: _,
+            start_anew: true,
+        } => chat::start_anew(&client, which).await?,
+        Cmd::Dm { people, .. } => chat::dm(&client, which, &people).await?,
         Cmd::Outbox { retry, discard } => chat::outbox(&client, which, retry, discard).await?,
         Cmd::Thread(ThreadCmd::Open {
             channel,

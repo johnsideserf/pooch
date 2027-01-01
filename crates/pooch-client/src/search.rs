@@ -144,6 +144,7 @@ impl Actor {
         page.hits = found
             .hits
             .into_iter()
+            .filter(|h| !crate::private::is_old_log(core, &h.channel))
             .map(|h| hit(core, &labels, h))
             .collect();
         Some(page)

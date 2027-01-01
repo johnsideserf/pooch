@@ -762,6 +762,129 @@ pub struct ChannelInfo {
     /// never in a DM; spike 10).
     #[serde(default)]
     pub can_moderate: bool,
+    /// For a private conversation between people: what there is to say about
+    /// it. A DM without this has an agent in it: its owner can read along,
+    /// and members can see that it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<PrivateInfo>,
+}
+
+/// What there is to say about a private conversation, in plain words.
+/// Nothing, if all is well.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateInfo {
+    /// Why nothing can be written here now.
+    pub cant_write: Option<String>,
+    /// Who gets nothing, or gets it later.
+    pub notes: Vec<String>,
+    /// So many messages never came here. [`PrivateDo::Read`] once it was
+    /// read.
+    pub missing: Option<String>,
+}
+
+/// Where one of your private messages stands, or your change to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Standing {
+    /// On its way.
+    Sending {
+        /// What it waits for. Empty: nothing, it is just going out.
+        waiting: String,
+    },
+    /// The community's server has it for everybody.
+    Sent,
+    /// Gave up.
+    NotSent {
+        /// Why, in plain words.
+        reason: String,
+    },
+}
+
+/// What a private message has that others don't.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateMark {
+    /// The message before this one: it can come after later ones.
+    pub after: Option<String>,
+    /// When it came to this device (ms): what is unread goes by this.
+    pub arrived: u64,
+    /// Where it stands. `None` if this device didn't write it.
+    pub state: Option<Standing>,
+    /// Something this device did to it isn't with everybody yet.
+    pub change: Option<Standing>,
+    /// Instead of the text, or under it: why it isn't all there.
+    pub note: Option<String>,
+    /// Somebody isn't honest: show it.
+    pub warning: Option<String>,
+    /// More, for whoever asks.
+    pub details: Vec<String>,
+}
+
+/// What happened to private messages that isn't in any conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateNotes {
+    /// What was lost, one line each. [`PrivateDo::Read`] once it was read.
+    pub lines: Vec<String>,
+    /// They can't be opened on this device at all.
+    pub trouble: Option<PrivateProblem>,
+}
+
+/// Why the private messages on this device can't be opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateProblem {
+    /// What is wrong.
+    pub message: String,
+    /// What to do about it.
+    pub action: String,
+    /// [`PrivateDo::StartAnew`] is possible.
+    pub can_start_anew: bool,
+}
+
+/// What deleting a private message on this device only would mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteHere {
+    /// Nobody has it, and nobody gets it.
+    NeverSent,
+    /// It, or a change to it, may still reach others.
+    OnItsWay,
+    /// Only your own other devices may still get it.
+    OnItsWayToYours,
+    /// Whoever has it keeps it.
+    OnlyHere,
+}
+
+/// Something that only private conversations have.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum PrivateDo {
+    /// Deletes a message on this device only ([`DeleteHere`]).
+    DeleteHere {
+        /// The conversation.
+        channel: String,
+        /// The message.
+        message: String,
+    },
+    /// Sends a message, or your change to it, again.
+    Retry {
+        /// The conversation.
+        channel: String,
+        /// The message.
+        message: String,
+    },
+    /// Throws away your change to a message that couldn't be sent.
+    DropChange {
+        /// The conversation.
+        channel: String,
+        /// The message.
+        message: String,
+    },
+    /// You have read what was lost: in a conversation, or in general.
+    Read {
+        /// The conversation.
+        channel: Option<String>,
+    },
+    /// Puts the damaged files aside and goes on with what can still be read.
+    StartAnew,
 }
 
 /// A reaction on a message.
@@ -959,6 +1082,9 @@ pub struct MessageItem {
     /// is empty then.
     #[serde(default)]
     pub files_note: Option<String>,
+    /// In a private conversation: what only those have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<PrivateMark>,
 }
 
 /// Where an approval request stands.
@@ -1303,6 +1429,17 @@ pub struct DoctorFinding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    /// What happened to private messages that isn't in any conversation.
+    PrivateNotes {
+        /// All of it.
+        notes: PrivateNotes,
+    },
+    /// Something about private conversations is different: load again what
+    /// is on the screen.
+    PrivateChanged {
+        /// Which ones.
+        channels: Vec<String>,
+    },
     /// A new message (yours, once sent, or someone else's).
     Message {
         /// Where.

@@ -245,6 +245,8 @@ pub struct Unsent {
     pub item: u64,
     /// What it says.
     pub content: Content,
+    /// When it was written (ms).
+    pub queued_ms: u64,
     /// Where it stands.
     pub state: PrivateState,
 }
@@ -266,6 +268,9 @@ pub struct PrivateView {
     pub earlier: bool,
     /// Not signed yet, oldest first.
     pub unsent: Vec<Unsent>,
+    /// What you changed about messages and isn't signed yet, oldest first:
+    /// show it at once. [`PrivateMessage::change`] says where it stands.
+    pub changes: Vec<Unsent>,
     /// At least so many letters exist that never came here, because others
     /// follow them, or that came without what they said. 1000 stands for
     /// "many". Not those that you were told already
@@ -1992,6 +1997,19 @@ impl MemberCore {
             && view.identities().agent_of(view.graph(), who).is_none()
     }
 
+    /// Whether what these people (and you) write to each other goes as
+    /// private messages: none of them is an agent or a server. (Also for
+    /// somebody who isn't in the community any more.)
+    pub fn goes_private(&self, people: &[IdentityId]) -> bool {
+        let view = self.store().membership();
+        let state = self.state();
+        let me = self.identity();
+        people.iter().chain([&me]).all(|who| {
+            let agent = view.identities().agent_of(view.graph(), who);
+            agent.is_none() && !state.servers.contains(who)
+        })
+    }
+
     /// Whether this device may write to these.
     fn check_private(&self, others: &[IdentityId]) -> Result<(), CoreError> {
         if !super::switch::is_on() {
@@ -2361,6 +2379,54 @@ impl MemberCore {
         self.private_or_back(done)
     }
 
+    /// Writes one that isn't signed yet differently. It keeps its place, and
+    /// nobody hears of the first words. Fails if it is signed by now: then
+    /// change it with [`Content::Edit`].
+    pub fn private_rewrite(&mut self, item: u64, text: &str) -> Result<(), CoreError> {
+        self.private_ready()?;
+        self.unsigned(item)?;
+        let Some(mut new) = self.private.items.get(&item).cloned() else {
+            return Ok(());
+        };
+        let Content::Message { text: old, .. } = &mut new.content else {
+            return Err(CoreError::NotAllowed(
+                "Only a message can be written differently.".into(),
+            ));
+        };
+        *old = text.into();
+        self.check_content(&new.talk, &new.content)?;
+        // (It is tried again if it wasn't sent: perhaps it was too long.)
+        (new.failed, new.queued_ms) = (None, (self.clock)());
+        let p = &mut self.private;
+        let op = KvOp::Put(key(b"q/", &item.to_be_bytes()), new.encode());
+        p.items.insert(item, new);
+        let done = p.commit(vec![op], true);
+        self.private_or_back(done)
+    }
+
+    /// Where a letter of this device stands. `None`: it is somebody else's,
+    /// or isn't here.
+    pub fn private_state(&self, id: &LetterId) -> Option<PrivateState> {
+        let k = self.private.letters.get(id)?;
+        self.letter_state(id, k.letter())
+    }
+
+    /// The conversation that a letter belongs to.
+    pub fn private_talk_of(&self, id: &LetterId) -> Option<Hash> {
+        Some(self.private.letters.get(id)?.letter().talk)
+    }
+
+    /// Which message a letter is about: the one it changes, takes back or
+    /// reacts to, or itself.
+    pub fn private_about(&self, id: &LetterId) -> Option<LetterId> {
+        let Some(k) = self.private.letters.get(id) else {
+            return self.private_shown(id).map(|_| *id);
+        };
+        let c = &k.letter().content;
+        let about = c.target().filter(|target| about_it(c, target));
+        Some(about.copied().unwrap_or(*id))
+    }
+
     /// The same as [`MemberCore::private_retry`] for one that is signed, and
     /// for what you changed about it or that you took it back
     /// ([`PrivateMessage::change`]).
@@ -2468,7 +2534,7 @@ impl MemberCore {
                 _ => {}
             }
         }
-        let mut unsent = Vec::new();
+        let (mut unsent, mut waiting) = (Vec::new(), Vec::new());
         for (n, i) in p.items.iter().filter(|(_, i)| i.talk == *talk) {
             let state = match &i.failed {
                 Some(why) => PrivateState::NotSent(why.clone()),
@@ -2476,14 +2542,22 @@ impl MemberCore {
             };
             match i.content.target() {
                 _ if p.belongs_to_nothing(i) => {}
-                Some(target) if about_it(&i.content, target) => {
-                    further(&mut changes, target, state);
+                about => {
+                    let change = about.filter(|target| about_it(&i.content, target));
+                    if let Some(target) = change {
+                        further(&mut changes, target, state.clone());
+                    }
+                    let list = match change {
+                        Some(_) => &mut waiting,
+                        None => &mut unsent,
+                    };
+                    list.push(Unsent {
+                        item: *n,
+                        content: i.content.clone(),
+                        queued_ms: i.queued_ms,
+                        state,
+                    });
                 }
-                _ => unsent.push(Unsent {
-                    item: *n,
-                    content: i.content.clone(),
-                    state,
-                }),
             }
         }
         let shows = |k: &Kept| {
@@ -2550,6 +2624,7 @@ impl MemberCore {
             earlier: first > 0,
             missing: missing.min(MANY),
             unsent,
+            changes: waiting,
         }
     }
 

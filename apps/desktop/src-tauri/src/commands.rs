@@ -7,11 +7,11 @@
 //! named here in snake_case (Tauri's default mapping).
 
 use pooch_client::{
-    BannedPerson, ChannelInfo, CleanUp, CodeInfo, CommunityInfo, ConnectionStatus, DeleteWindow,
-    DeviceInfo, DeviceNews, DoctorFinding, FileCheck, FileLimits, ForYou, KeptFiles, LinksOff,
-    MemberInfo, MemberPresence, MessagePage, MessageRef, ModLogEntry, MyChange, NewMessage,
-    OutboxEntry, PeopleLine, Review, Role, SearchPage, SearchQuery, StartedThread, TaskUpdate,
-    ThreadInfo, Typed,
+    BannedPerson, ChannelInfo, CleanUp, CodeInfo, CommunityInfo, ConnectionStatus, DeleteHere,
+    DeleteWindow, DeviceInfo, DeviceNews, DoctorFinding, FileCheck, FileLimits, ForYou, KeptFiles,
+    LinksOff, MemberInfo, MemberPresence, MessagePage, MessageRef, ModLogEntry, MyChange,
+    NewMessage, OutboxEntry, PeopleLine, PrivateDo, PrivateNotes, Review, Role, SearchPage,
+    SearchQuery, StartedThread, TaskUpdate, ThreadInfo, Typed,
 };
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{Manager, Runtime, State};
@@ -122,6 +122,9 @@ pub const COMMANDS: &[&str] = &[
     "recover_cancel",
     "my_changes",
     "undo_change",
+    "private_notes",
+    "private_ask",
+    "private_do",
 ];
 
 /// What the window learns at start.
@@ -135,6 +138,8 @@ pub struct AppInfo {
     pub data_dir: String,
     /// The app's settings.
     pub prefs: serde_json::Value,
+    /// People's direct messages are private conversations (off for now).
+    pub private_messages: bool,
 }
 
 /// The app's version, data folder and settings.
@@ -145,6 +150,7 @@ pub fn app_info<R: Runtime>(app: tauri::AppHandle<R>, state: State<'_, Backend>)
         version: pooch_client::VERSION.into(),
         data_dir: state.data_dir().display().to_string(),
         prefs: state.prefs(),
+        private_messages: pooch_client::private_messages(),
     }
 }
 
@@ -1121,6 +1127,36 @@ pub async fn undo_change(
     state.undo_change(&community, &change).await
 }
 
+/// What happened to private messages that isn't in any conversation.
+#[tauri::command]
+pub async fn private_notes(
+    state: State<'_, Backend>,
+    community: String,
+) -> Result<PrivateNotes, UiError> {
+    state.private_notes(&community).await
+}
+
+/// What deleting a private message on this device only would mean.
+#[tauri::command]
+pub async fn private_ask(
+    state: State<'_, Backend>,
+    community: String,
+    channel: String,
+    message: String,
+) -> Result<DeleteHere, UiError> {
+    state.private_ask(&community, &channel, &message).await
+}
+
+/// Does what only private conversations have.
+#[tauri::command]
+pub async fn private_do(
+    state: State<'_, Backend>,
+    community: String,
+    what: PrivateDo,
+) -> Result<(), UiError> {
+    state.private_do(&community, what).await
+}
+
 /// The invoke handler with every command in [`COMMANDS`].
 #[macro_export]
 #[doc(hidden)]
@@ -1224,6 +1260,9 @@ macro_rules! pooch_handler {
             $crate::commands::recover_cancel,
             $crate::commands::my_changes,
             $crate::commands::undo_change,
+            $crate::commands::private_notes,
+            $crate::commands::private_ask,
+            $crate::commands::private_do,
         ]
     };
 }

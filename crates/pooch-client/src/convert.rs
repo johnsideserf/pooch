@@ -261,6 +261,9 @@ pub(crate) fn members(core: &MemberCore) -> Vec<MemberInfo> {
 pub(crate) fn channel(core: &MemberCore, log: &LogId) -> Option<ChannelInfo> {
     let keys_ready = core.can_post(log).is_ok();
     if let Some(c) = core.channels().into_iter().find(|c| c.id == *log) {
+        if c.kind == CoreKind::Dm && crate::private::is_old(core, &c.members) {
+            return None;
+        }
         return Some(ChannelInfo {
             id: hex(&c.id),
             kind: match c.kind {
@@ -276,6 +279,7 @@ pub(crate) fn channel(core: &MemberCore, log: &LogId) -> Option<ChannelInfo> {
             keys_ready,
             can_manage: c.kind != CoreKind::Dm && is_admin(core),
             can_moderate: c.kind != CoreKind::Dm && is_mod(core),
+            private: None,
         });
     }
     // A thread in a channel this member can see.
@@ -293,6 +297,7 @@ pub(crate) fn channel(core: &MemberCore, log: &LogId) -> Option<ChannelInfo> {
         // The parent is a channel or a DM.
         can_moderate: parent.can_moderate,
         parent: Some(parent.id),
+        private: None,
     })
 }
 
@@ -492,6 +497,7 @@ pub(crate) fn message(core: &MemberCore, v: &ChannelView, m: &MessageView) -> Me
         files_note: (m.pending && !m.files.is_empty()).then(|| {
             "This message has files. Pooch shows them once it has checked the message.".into()
         }),
+        private: None,
     }
 }
 
@@ -520,6 +526,7 @@ pub(crate) fn gone_message(core: &MemberCore, id: &EntryId) -> Option<MessageIte
         trust: Vec::new(),
         files: Vec::new(),
         files_note: None,
+        private: None,
     })
 }
 

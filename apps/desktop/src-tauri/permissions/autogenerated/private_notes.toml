@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-private-notes"
+description = "Enables the private_notes command without any pre-configured scope."
+commands.allow = ["private_notes"]
+
+[[permission]]
+identifier = "deny-private-notes"
+description = "Denies the private_notes command without any pre-configured scope."
+commands.deny = ["private_notes"]

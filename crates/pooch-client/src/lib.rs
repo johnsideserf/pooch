@@ -53,6 +53,7 @@ mod files;
 mod for_you;
 mod moderation;
 mod people_lines;
+mod private;
 pub mod recovery;
 mod search;
 mod signal;
@@ -88,6 +89,7 @@ pub use crate::code_info::{
 pub use crate::convert::plain_words;
 use crate::convert::*;
 pub use crate::devices::{NEWS_SHOWN, news as device_news_of};
+pub use crate::private::private_messages;
 use crate::signal::Signal;
 pub use crate::types::*;
 pub use pooch_core::VERSION;
@@ -558,6 +560,8 @@ struct Actor {
     route: Option<bool>,
     /// What the app was last told about your recovery code (spike 17).
     code: CodeWatch,
+    /// What it was last told about private conversations.
+    private: private::Told,
 }
 
 /// Which messages [`Community::page`] is about.
@@ -602,6 +606,7 @@ impl Community {
             signal: Signal::new(opened),
             route: None,
             code: CodeWatch::new(),
+            private: private::Told::default(),
         };
         // (From what's saved, like the rest.)
         let _ = actor.look_at_code();
@@ -705,7 +710,12 @@ impl Community {
 
     /// Open channels, restricted channels you're in, then your DMs.
     pub async fn channels(&self) -> Result<Vec<ChannelInfo>, ClientError> {
-        self.call(|a| channels(&a.s.core)).await
+        self.call(|a| {
+            let mut all = channels(&a.s.core);
+            all.extend(a.private_channels());
+            all
+        })
+        .await
     }
 
     /// The connection.
@@ -839,6 +849,9 @@ impl Community {
     async fn page(&self, channel: &str, at: At, limit: usize) -> Result<MessagePage, ClientError> {
         let channel = channel.to_string();
         self.try_call(move |a| {
+            if let Some(talk) = a.private_talk(&channel) {
+                return a.private_page(&talk, &at, limit);
+            }
             let core = &a.s.core;
             let log = a.resolve(&channel)?;
             let info = convert::channel(core, &log).ok_or_else(|| ClientError {
@@ -946,6 +959,16 @@ impl Community {
     ) -> Result<OutboxEntry, ClientError> {
         let channel = channel.to_string();
         self.try_call(move |a| {
+            if let Some(talk) = a.private_talk(&channel) {
+                if !files.is_empty() {
+                    return Err(ClientError::new(
+                        "private.no_files",
+                        "Files can't go into a private conversation yet.",
+                        "Send the text alone, or use a channel for the file.",
+                    ));
+                }
+                return a.private_queue(&talk, draft);
+            }
             let log = a.resolve(&channel)?;
             let posted = if files.is_empty() {
                 a.s.core.queue(log, draft)?
@@ -972,6 +995,9 @@ impl Community {
             MessageRef::Id(prefix) => {
                 let channel = channel.to_string();
                 self.try_call(move |a| {
+                    if let Some(talk) = a.private_talk(&channel) {
+                        return a.private_find(&talk, &prefix).map(Target::Entry);
+                    }
                     let log = a.resolve(&channel)?;
                     a.find_message(&log, &prefix).map(Target::Entry)
                 })
@@ -1092,22 +1118,32 @@ impl Community {
     pub async fn outbox(&self) -> Result<Vec<OutboxEntry>, ClientError> {
         self.call(|a| {
             let core = &a.s.core;
-            core.outbox()
-                .items()
-                .map(|i| outbox_entry(core, i))
-                .collect()
+            let all = core.outbox().items().map(|i| outbox_entry(core, i));
+            all.chain(a.private_outbox()).collect()
         })
         .await
     }
 
     /// Tries a "not sent" item again.
     pub async fn retry(&self, item: u64) -> Result<(), ClientError> {
-        self.try_call(move |a| Ok(a.s.core.retry(item)?)).await
+        self.try_call(move |a| {
+            if a.private_retry(item)? {
+                return Ok(());
+            }
+            Ok(a.s.core.retry(item)?)
+        })
+        .await
     }
 
     /// Discards an item that hasn't gone out.
     pub async fn discard(&self, item: u64) -> Result<(), ClientError> {
-        self.try_call(move |a| Ok(a.s.core.discard(item)?)).await
+        self.try_call(move |a| {
+            if a.private_discard(item)? {
+                return Ok(());
+            }
+            Ok(a.s.core.discard(item)?)
+        })
+        .await
     }
 
     /// Waits until an outbox item is confirmed by the community (or not
@@ -1117,6 +1153,9 @@ impl Community {
         loop {
             let st = self
                 .call(move |a| {
+                    if let Some(status) = a.private_status(item) {
+                        return status;
+                    }
                     let core = &a.s.core;
                     match core.outbox().get(item) {
                         Some(i) => outbox_entry(core, i).status,
@@ -1218,12 +1257,15 @@ impl Community {
     pub async fn open_dm(&self, people: &[String]) -> Result<ChannelInfo, ClientError> {
         let people = people.to_vec();
         self.try_call(move |a| {
-            let core = &mut a.s.core;
+            let core = &a.s.core;
             let mut ids = Vec::new();
             for p in &people {
                 ids.extend(core.parse_people(&format!("@{}", p.trim_start_matches('@')))?);
             }
-            let (dm, _) = core.open_dm(&ids)?;
+            if let Some(info) = a.private_open(&ids)? {
+                return Ok(info);
+            }
+            let (dm, _) = a.s.core.open_dm(&ids)?;
             a.translate();
             convert::channel(&a.s.core, &dm).ok_or_else(|| {
                 ClientError::not_found(
@@ -1543,6 +1585,7 @@ impl Community {
                     a.s.core.synced()
                         && a.s.core.server_has_ours()
                         && a.s.core.code_heard()
+                        && a.s.core.private_all_sent()
                         && !a
                             .s
                             .core
@@ -1793,9 +1836,15 @@ impl Actor {
 
     /// Turns the core's events into app events.
     fn translate(&mut self) {
+        // Said once, at the end: many events can mean the same.
+        let mut private = false;
         while let Some(ev) = self.s.core.next_event() {
             match ev {
-                CoreEvent::Stored(ids) => self.on_stored(&ids),
+                CoreEvent::Stored(ids) => {
+                    let was = self.told_at.clone();
+                    self.on_stored(&ids);
+                    private |= !Arc::ptr_eq(&was, &self.told_at);
+                }
                 CoreEvent::Outbox(item) => {
                     let core = &self.s.core;
                     let entry = match core.outbox().get(item) {
@@ -1841,6 +1890,7 @@ impl Actor {
                     self.emit(Event::Outbox { item: e });
                 }
                 CoreEvent::Connection(auth) => {
+                    private = true; // what waits says for what
                     if auth != AuthState::Ready {
                         self.catching_up = true;
                     }
@@ -1873,16 +1923,23 @@ impl Actor {
                 CoreEvent::CleanUp(p) => self.emit(Event::CleanUp {
                     clean_up: moderation::clean_up(&self.s.core, &p),
                 }),
-                // An experiment that no app shows yet.
-                CoreEvent::Private { .. }
-                | CoreEvent::PrivateSigned { .. }
-                | CoreEvent::PrivateSent(_)
-                | CoreEvent::PrivateMissed(_)
-                | CoreEvent::PrivateChanged => {}
+                CoreEvent::Private { talk, id } => self.private_news(&talk, &id, false),
+                CoreEvent::PrivateSigned { item, talk, id } => {
+                    self.private_signed(item, &talk, &id);
+                }
+                CoreEvent::PrivateSent(id) => {
+                    if let Some(talk) = self.private_home(&id) {
+                        self.private_news(&talk, &id, true);
+                    }
+                }
+                CoreEvent::PrivateMissed(_) | CoreEvent::PrivateChanged => private = true,
                 CoreEvent::DeviceNews => self.emit(Event::DeviceNews {
                     news: devices::news(&self.s.core),
                 }),
             }
+        }
+        if private {
+            self.private_refresh(None);
         }
         self.settle_pending();
         self.watch_code();
