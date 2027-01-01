@@ -536,6 +536,9 @@ pub struct MemberCore {
     /// Presence messages the server hasn't answered yet
     /// ([`MemberCore::code_heard`]).
     unanswered: u32,
+    /// The server said that there is no room for a thread or DM of ours
+    /// ([`Control::Room`]).
+    pub(crate) no_room: bool,
     pub(crate) clock: fn() -> u64,
     pub(crate) groups: Groups,
     group_due: bool,
@@ -680,6 +683,7 @@ impl MemberCore {
             invite: None,
             connect_count: 0,
             unanswered: 0,
+            no_room: false,
             clock: now_ms,
             groups,
             group_due: true,
@@ -1584,6 +1588,8 @@ impl Core for MemberCore {
                                 self.rejoined = Some(Ok(()));
                             }
                             self.connect_count += 1;
+                            // (If there still is none, it says so next.)
+                            self.no_room = false;
                             self.node.peer_up(self.server.peer);
                             self.files.reconnected();
                             // Spike 7: say how we appear (the server keeps
@@ -1616,6 +1622,7 @@ impl Core for MemberCore {
                                 self.invite = Some(Err(CoreError::Refused { code, message }));
                             }
                         }
+                        Ok(Control::Room { left }) => self.no_room = !left,
                         Ok(Control::InvitesRevoked { count }) => self.links_answered(Ok(count)),
                         Ok(Control::InviteCreated { link }) => self.invite = Some(Ok(link)),
                         _ => {}

@@ -66,6 +66,9 @@ pub struct Limits {
     pub given_back: GivenBack,
     /// How many threads and DMs people can start, as a server sees it.
     pub logs: pooch_log::LogLimits,
+    /// The most bytes in what the community's server sends in parts, and in
+    /// one of its lists.
+    pub from_server: usize,
 }
 
 /// How much of each kind of log somebody can give back, in points: one per
@@ -124,6 +127,7 @@ impl Default for Limits {
             max_pending_proofs: 16,
             given_back: GivenBack::default(),
             logs: pooch_log::LogLimits::default(),
+            from_server: crate::parts::FROM_THE_SERVER,
         }
     }
 }

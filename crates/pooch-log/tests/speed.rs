@@ -41,6 +41,47 @@ fn sealed(e: &SignedEntry, by: &SigningKey) -> SignedEntry {
     f.sign(by)
 }
 
+/// What it costs the server to say that there is no room for one more
+/// thread: 24,000 of them, by 200 people.
+#[test]
+#[ignore = "measures; run it in a release build, see above"]
+fn what_a_refused_thread_costs() {
+    use pooch_log::LogLimits;
+    use pooch_wire::body::ThreadOpen;
+    let (mut w, owner, _, bob, _, ch) = common::community();
+    let mut people = Vec::new();
+    let mut on = ch;
+    for n in 0..200u8 {
+        let p = w.identity(40 + n, &[on]);
+        on = w.add(&owner, &p, &[p.id]);
+        people.push(p);
+    }
+    let root = w.say(&bob, ch, "root", &[], &[on]);
+    for n in 0..24_000 {
+        let p = &people[n % 200];
+        let title = format!("{n}");
+        let open = Body::ThreadOpen(ThreadOpen { root, title });
+        let ends = w.store.heads(&ch);
+        let thread = w.post(p, ch, open, &ends, &[on]);
+        w.say(p, thread, "hi", &[], &[on]);
+    }
+    let start = Instant::now();
+    let me = &people[0];
+    for _ in 0..256 {
+        let with = |_: &_, _: &_| true;
+        let may = w
+            .store
+            .may_start_a_log(&me.id, &me.key.public(), LogLimits::default(), with);
+        assert!(!may);
+    }
+    println!("256 refused threads: {:?}", start.elapsed());
+    let who: Vec<_> = people.iter().map(|p| (p.id, p.key.public())).collect();
+    let start = Instant::now();
+    w.store
+        .may_start_logs(&who, LogLimits::default(), |_, _| false);
+    println!("200 people asked at once: {:?}", start.elapsed());
+}
+
 /// How long it takes to judge `entries` messages of somebody who is banned
 /// now, written in so many lines that don't cite each other.
 fn judging_somebody_banned(entries: usize, lines: usize) -> Duration {

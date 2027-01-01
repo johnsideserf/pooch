@@ -21,9 +21,11 @@ const UNFINISHED: usize = 4;
 /// Most bytes in unfinished messages from anybody but the server: the list
 /// of about 60,000 logs.
 pub(crate) const FROM_ANYBODY: usize = 4 << 20;
-/// The same for what the community's server sends: a fork proof holds two
-/// statements, and nobody keeps a longer one.
-pub(crate) const FROM_THE_SERVER: usize = 16 << 20;
+/// The same for what the community's server sends. Its list has to arrive
+/// even if it is too long to be kept: whoever hasn't heard it can't write.
+/// So this is far more than people can make it ([`pooch_log::LogLimits`]),
+/// also while a server takes its lost history back.
+pub(crate) const FROM_THE_SERVER: usize = 64 << 20;
 
 /// `bytes`, an encoded message, as parts that each fit `max_frame`.
 pub(crate) fn split(bytes: &[u8], max_frame: usize) -> Vec<Message> {
@@ -156,6 +158,18 @@ mod tests {
             }
             assert_eq!(p.held(), (0, 0));
         }
+    }
+
+    /// Whoever doesn't get the server's list whole can't write.
+    #[test]
+    fn a_list_longer_than_anybody_keeps_arrives_whole() {
+        let whole: Vec<u8> = (0..20u32 << 20).map(|n| (n % 251) as u8).collect();
+        let (mut p, mut done) = (Parts::default(), None);
+        for (k, b) in cut(&whole, 30 * 1024) {
+            let most = crate::Limits::default().from_server;
+            done = p.add(most, k, b).unwrap().or(done);
+        }
+        assert!(done == Some(whole));
     }
 
     #[test]

@@ -130,8 +130,13 @@ impl MemberCore {
         if !files.is_empty() && !matches!(draft, Draft::Message { .. }) {
             return Err(CoreError::Rejected("only a message can have files".into()));
         }
-        if matches!(draft, Draft::Thread { .. }) || self.store().is_unstarted(&log) {
-            self.check_room()?;
+        if (matches!(draft, Draft::Thread { .. }) || self.store().is_unstarted(&log))
+            && !self.has_room()
+        {
+            return Err(CoreError::Cannot(
+                crate::outbox::NO_ROOM.into(),
+                "Go on in one that's already there. Everything else works as before.",
+            ));
         }
         let now = (self.clock)();
         let resolve = |core: &MemberCore, t: Target| -> Result<(EntryId, Option<u64>), CoreError> {
@@ -311,18 +316,12 @@ impl MemberCore {
         }
     }
 
-    /// Fails if this person has started as many threads and DMs as they may
+    /// Whether this person may start another thread or DM
     /// ([`pooch_log::LogLimits`]). The server would hold back what is
-    /// written in another one.
-    fn check_room(&self) -> Result<(), CoreError> {
+    /// written in it.
+    fn has_room(&self) -> bool {
         let (me, device) = (self.identity(), self.profile.device.public());
-        if self.node.may_start_a_log(&me, &device) {
-            return Ok(());
-        }
-        Err(CoreError::Cannot(
-            "This community has no room for more threads or direct messages from you.".into(),
-            "Go on in one that's already there. Everything else works as before.",
-        ))
+        !self.no_room && self.node.may_start_a_log(&me, &device)
     }
 
     /// The outbox.
@@ -595,6 +594,12 @@ impl MemberCore {
                 self.fail(it, "That channel or DM no longer exists.".into())?;
                 return Ok(Step::Failed);
             }
+        }
+        // It may have been written offline, or a moment ago.
+        if (matches!(body, Body::ThreadOpen(_)) || self.store().is_unstarted(&it.log))
+            && !self.has_room()
+        {
+            return Ok(Step::Wait(Waiting::NoRoom));
         }
         // Reserve the seq durably, and note it on the item, before sealing:
         // after a crash, the store tells whether this attempt got out.

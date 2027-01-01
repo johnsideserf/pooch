@@ -282,14 +282,15 @@ pub const KEY_BURST: u64 = 10_000;
 pub const KEY_EVERY: u64 = 600;
 
 /// Loose ends that a person's devices may have in all logs together, not
-/// counting the first of the person in each log. An app cites what it wrote
-/// last, so what one device writes forms a line and has one end, whatever
-/// the others do meanwhile ([`CommunityStore::cite`]). The rest is for what
-/// honest devices can't help: several were offline at once and wrote in the
-/// same logs (three of them in 60 threads each fit), or a backup of one was
-/// put back. Every end goes with the next entry in that log, whoever writes
-/// it.
-pub const LOOSE_ENDS: usize = 200;
+/// counting the oldest end of each log ([`CommunityStore::may_leave_an_end`]).
+/// An app cites what it wrote last, so what one device writes forms a line
+/// and has one end, whatever the others do meanwhile
+/// ([`CommunityStore::cite`]). The rest is for what honest devices can't help:
+/// they wrote at the same moment as somebody else, were offline for weeks and
+/// wrote in many threads (three devices in 60 each fit), or a backup of one
+/// was put back. Every end goes with the next entry in that log, whoever
+/// writes it.
+pub const LOOSE_ENDS: usize = pooch_log::MOST_ENDS;
 
 /// Who pays for an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -427,9 +428,14 @@ struct Peer {
     later: VecDeque<Later>,
     /// How many more frames it can take now.
     room: usize,
-    /// When it was last sent the lists that a [`Message::Summary`] stands
-    /// for.
+    /// When it was last sent one of the lists that a [`Message::Summary`]
+    /// stands for.
     listed_at: Option<u64>,
+    /// When it was last sent the one of all heads, and the hashes of both
+    /// sides then.
+    heads_at: Option<(u64, [Hash; 2])>,
+    /// Rounds from then until it is sent that again, if it still differs.
+    rest: u64,
     /// Its last [`Message::Summary`], while what it had announced before is
     /// still being fetched ([`SyncNode::on_summary`]).
     summary: Option<[Hash; 2]>,
@@ -450,8 +456,28 @@ const LATER: usize = 4;
 /// Rounds in a row in which a peer isn't sent the lists although something
 /// differs, because what it announced is still being fetched.
 const PUT_OFF: u32 = 3;
+/// The most rounds between two times that a peer is sent the list of all
+/// heads, if those keep on differing and nothing has changed (2.7 minutes)...
+const REST: u64 = 128;
+/// ... and if something has (10 seconds).
+const REST_IF_NEW: u64 = 8;
 
 impl Peer {
+    /// Whether it is time to send it the list of all heads again, now that
+    /// the hashes of both sides are `both`. If so, the next time is later.
+    fn may_list_heads(&mut self, now: u64, round: u64, both: [Hash; 2]) -> bool {
+        if let Some((at, before)) = self.heads_at {
+            let most = if before == both { REST } else { REST_IF_NEW };
+            let rest = self.rest.min(most);
+            if now < at + rest * round - round / 2 {
+                return false;
+            }
+            self.rest = 2 * rest;
+        }
+        self.heads_at = Some((now, both));
+        true
+    }
+
     fn has_too(&mut self, id: EntryId) {
         if let Some(i) = self.common.iter().position(|c| *c == id) {
             self.common.remove(i);
@@ -559,6 +585,15 @@ pub struct SyncNode {
     after_loss: u64,
     /// Entries that weren't taken, so that nobody is asked for them again.
     turned_away: BTreeSet<EntryId>,
+    /// Entries in logs that nothing is in yet and for which there is no room,
+    /// each with its log. They aren't asked for until somebody else has
+    /// written in it, or there may be room again.
+    no_room: BTreeMap<EntryId, LogId>,
+    /// Who was refused for that since the last [`SyncNode::take_no_room`].
+    refused_a_log: BTreeSet<IdentityId>,
+    /// Whether anybody's room may be another one since the last
+    /// [`SyncNode::take_room_changed`].
+    room_changed: bool,
     // Limits on what one person can add.
     /// Whose device each peer is, and which ([`SyncNode::belongs_to`]).
     people: BTreeMap<PeerId, (IdentityId, PublicKey)>,
@@ -707,6 +742,9 @@ impl SyncNode {
             held: BTreeSet::new(),
             recent: VecDeque::new(),
             turned_away: BTreeSet::new(),
+            no_room: BTreeMap::new(),
+            refused_a_log: BTreeSet::new(),
+            room_changed: true,
             people: BTreeMap::new(),
             used: BTreeMap::new(),
             given_back: BTreeMap::new(),
@@ -721,12 +759,14 @@ impl SyncNode {
     /// the same one shares some of the limits.
     pub fn came_in_by(&mut self, links: BTreeMap<IdentityId, usize>) {
         self.links = links;
+        self.room_changed = true;
     }
 
     /// Other limits than the usual ones, for tests.
     #[doc(hidden)]
     pub fn limit_logs(&mut self, limits: pooch_log::LogLimits) {
         self.cfg.limits.logs = limits;
+        self.room_changed = true;
     }
 
     /// The same.
@@ -746,13 +786,37 @@ impl SyncNode {
         (all().map(bytes).sum(), once.values().sum())
     }
 
-    /// Whether `author` may start another log with `device`, by what this
-    /// node knows. A server also knows who came in together.
-    pub fn may_start_a_log(&self, author: &IdentityId, device: &PublicKey) -> bool {
+    fn came_in_together(&self) -> impl Fn(&IdentityId, &IdentityId) -> bool + '_ {
         let link = |who: &IdentityId| self.links.get(who);
-        let with = |a: &IdentityId, b: &IdentityId| link(a).is_some() && link(a) == link(b);
+        move |a, b| link(a).is_some() && link(a) == link(b)
+    }
+
+    /// Which of these devices may start another thread or DM, by what this
+    /// node knows. A server also knows who came in together.
+    pub fn may_start_logs(&self, who: &[(IdentityId, PublicKey)]) -> Vec<bool> {
         let limits = self.cfg.limits.logs;
-        self.store.may_start_a_log(author, device, limits, with)
+        self.store
+            .may_start_logs(who, limits, self.came_in_together())
+    }
+
+    /// The same for one.
+    pub fn may_start_a_log(&self, author: &IdentityId, device: &PublicKey) -> bool {
+        self.may_start_logs(&[(*author, *device)]) == [true]
+    }
+
+    /// Whether another answer than before is possible to
+    /// [`SyncNode::may_start_logs`], since the last call.
+    pub fn take_room_changed(&mut self) -> bool {
+        std::mem::take(&mut self.room_changed)
+    }
+
+    /// Who wanted to start a thread or DM since the last call and had no
+    /// room, and who has used it up: they and everybody who came in with
+    /// them, whoever started the most first.
+    pub fn take_no_room(&mut self) -> Vec<(IdentityId, Vec<(IdentityId, usize)>)> {
+        let who = std::mem::take(&mut self.refused_a_log).into_iter();
+        let used_up = |who| (who, self.store.most_started(&who, self.came_in_together()));
+        who.map(used_up).collect()
     }
 
     /// Says whose device `peer` is, and which, before
@@ -1106,6 +1170,8 @@ impl SyncNode {
                 later: VecDeque::new(),
                 room: usize::MAX,
                 listed_at: None,
+                heads_at: None,
+                rest: 1,
                 summary: None,
                 put_off: 0,
                 stated: false,
@@ -1239,10 +1305,11 @@ impl SyncNode {
         let time = self.time();
         self.paused.retain(|_, until| time < *until);
         self.used.retain(|_, u| u.now(time) > 0);
-        if !self.turned_away.is_empty() && self.lost_something() {
+        if !(self.turned_away.is_empty() && self.no_room.is_empty()) && self.lost_something() {
             // The others know more of this node's past than itself: what
             // was refused before that came out belongs to it.
             self.turned_away.clear();
+            self.no_room.clear();
         }
         self.expire_requests();
         self.compare_again();
@@ -1417,7 +1484,7 @@ impl SyncNode {
     /// Part of a message that didn't fit one frame ([`crate::parts`]).
     fn on_part(&mut self, from: PeerId, part: (pooch_wire::Hash, u32, u32), bytes: Vec<u8>) {
         let most = if self.cfg.server_peer == Some(from) {
-            crate::parts::FROM_THE_SERVER
+            self.cfg.limits.from_server
         } else {
             crate::parts::FROM_ANYBODY
         };
@@ -1545,15 +1612,23 @@ impl SyncNode {
     /// row, though, or whoever keeps writing would keep a lost frame from
     /// being noticed. (The statements don't wait: one that only its signer
     /// has is lost with the signer's store.)
+    ///
+    /// The one of all heads goes out less and less often while something
+    /// keeps on differing: what one side doesn't take, for now or for good,
+    /// differs for hours. That list is long, and it only makes up for lost
+    /// frames.
     fn on_summary(&mut self, from: PeerId, theirs: [Hash; 2]) {
         let mine = self.summary();
         let coming = mine[0] != theirs[0] && self.is_fetching_from(&from);
         // (Half a round, because no two take exactly as long to arrive.)
-        let (now, pause) = (self.now, self.cfg.limits.anti_entropy_every / 2);
+        let (now, round) = (self.now, self.cfg.limits.anti_entropy_every);
         let Some(p) = self.peers.get_mut(&from) else {
             return;
         };
         p.summary = None;
+        if mine[0] == theirs[0] {
+            (p.heads_at, p.rest) = (None, 1);
+        }
         if mine == theirs {
             p.put_off = 0;
             return;
@@ -1563,11 +1638,11 @@ impl SyncNode {
             p.put_off += 1;
             p.summary = Some(theirs);
         }
-        if p.listed_at.is_some_and(|t| now < t + pause) {
+        if p.listed_at.is_some_and(|t| now < t + round / 2) {
             return;
         }
         p.listed_at = Some(now);
-        if mine[0] != theirs[0] && !wait {
+        if mine[0] != theirs[0] && !wait && p.may_list_heads(now, round, [mine[0], theirs[0]]) {
             p.put_off = 0;
             let heads = self.all_heads();
             self.send_heads(from, heads);
@@ -1630,7 +1705,7 @@ impl SyncNode {
     }
 
     fn add_missing(&mut self, id: EntryId, claimed_by: Option<PeerId>, hint: Option<LogId>) {
-        if self.turned_away.contains(&id) {
+        if self.turned_away.contains(&id) || self.no_room.contains_key(&id) {
             return;
         }
         if !self.missing.contains_key(&id) && self.missing.len() >= self.cfg.limits.max_missing {
@@ -2329,13 +2404,13 @@ impl SyncNode {
     ///   refused for good ([`CommunityStore::never_allowed`]). Otherwise
     ///   anybody could fill a log in the name of keys made up for it.
     /// - Whoever pays must have points left ([`allowance`]).
-    /// - A person may have only [`LOOSE_ENDS`] beyond what honest apps
-    ///   leave. All heads are in the server's list, so that stays short.
+    /// - A person may have only [`LOOSE_ENDS`]. All heads are in the server's
+    ///   list, so that stays short.
     /// - And so many logs ([`pooch_log::LogLimits`]), for the same reason.
     ///
     /// What the points and the ends hold back isn't lost: it waits on the
     /// device that has it, and is taken later. So is the start of a log once
-    /// there is room again, after a ban or a restart.
+    /// somebody else has written in it, or there is room again.
     fn closed_for(&mut self, e: &SignedEntry, by: Option<Bringer>) -> Option<NotTaken> {
         let f = e.entry();
         if !f.auth_heads.iter().all(|h| self.store.contains(h)) {
@@ -2356,7 +2431,8 @@ impl SyncNode {
             return Some(NotTaken::NeverCounted);
         }
         let payers = self.payers(e, by);
-        if full(self, &payers) || self.leaves_too_many_ends(e) {
+        let limits = self.cfg.limits.logs;
+        if full(self, &payers) || !self.store.may_leave_an_end(e, limits) {
             if looked_back {
                 self.pay(class, brought, REFUSED_POINTS);
             }
@@ -2364,7 +2440,10 @@ impl SyncNode {
         }
         if self.store.is_unstarted(&f.log) && !self.may_start_a_log(&e.author_identity(), &f.device)
         {
-            self.pay(class, brought, REFUSED_POINTS);
+            // Whoever hands in their own had no way to know, perhaps. The
+            // rest of what they write has to go on.
+            let own = by.is_some_and(|(_, device)| device == f.device);
+            self.pay(class, brought, if own { 1 } else { REFUSED_POINTS });
             return Some(NotTaken::NoRoom);
         }
         let mut points = points(e);
@@ -2376,40 +2455,6 @@ impl SyncNode {
         }
         self.pay(class, payers, points);
         None
-    }
-
-    /// Whether with `e` its author would have more than [`LOOSE_ENDS`]
-    /// beyond their first in each log, however many devices they have. What
-    /// was signed with devices that aren't theirs any more is counted by
-    /// itself: it isn't them who does that.
-    fn leaves_too_many_ends(&self, e: &SignedEntry) -> bool {
-        let (f, author) = (e.entry(), e.author_identity());
-        let ends = |log: &LogId| {
-            let heads = self.store.heads(log).into_iter();
-            // Nothing here builds on a head, so an entry has one in its past
-            // only by citing it.
-            let loose = heads.filter(|h| !f.parents.contains(h));
-            let entries = loose.filter_map(|h| self.store.get(&h));
-            let theirs = entries.filter(|h| h.author_identity() == author);
-            theirs.map(|h| h.entry().device).collect::<Vec<_>>()
-        };
-        if ends(&f.log).is_empty() {
-            return false; // nearly always
-        }
-        let devices = self.store.membership().devices_of(&author);
-        let devices: BTreeSet<PublicKey> = devices.into_iter().map(|(k, _)| k).collect();
-        let now = devices.contains(&f.device);
-        let of = |log: &LogId| {
-            let of = ends(log).into_iter();
-            of.filter(|d| devices.contains(d) == now).count()
-        };
-        if of(&f.log) == 0 {
-            return false;
-        }
-        let community = self.store.community();
-        let logs = self.store.content_logs();
-        let logs = logs.iter().map(|l| log_id(l, community));
-        logs.map(|l| of(&l).saturating_sub(1)).sum::<usize>() >= LOOSE_ENDS
     }
 
     fn is_device_of(&self, device: &PublicKey, who: &IdentityId) -> bool {
@@ -2522,6 +2567,16 @@ impl SyncNode {
         self.let_go(id);
     }
 
+    /// Lets go of an entry in `log`, for which there is no room yet, and of
+    /// what waited for it.
+    fn hold_back(&mut self, id: EntryId, log: LogId) {
+        if self.no_room.len() >= MAX_TURNED_AWAY {
+            self.no_room.clear();
+        }
+        self.no_room.insert(id, log);
+        self.let_go(id);
+    }
+
     /// Forgets that `id` is wanted, and what waited for it, until somebody
     /// says again that they have it.
     fn let_go(&mut self, id: EntryId) {
@@ -2572,8 +2627,9 @@ impl SyncNode {
                 return Inserted::Known;
             }
             Some(NotTaken::NoRoom) => {
-                self.limited.insert(by);
-                self.turn_away(id);
+                self.refused_a_log.insert(e.author_identity());
+                self.room_changed = true; // their app doesn't know yet
+                self.hold_back(id, e.entry().log);
                 return Inserted::Known;
             }
             Some(NotTaken::Waits) => {
@@ -2685,15 +2741,31 @@ impl SyncNode {
         self.missing.remove(&e.id());
         self.lost.remove(&e.id());
         if self.cfg.role == Role::Server && e.entry().log == self.store.community() {
-            if e.entry().kind == Kind::BAN {
-                // There may be room again ([`NotTaken::NoRoom`]).
-                self.turned_away.clear();
+            // These change whom a log counts for.
+            if [
+                Kind::BAN,
+                Kind::UNBAN,
+                Kind::VOID,
+                Kind::DEVICE_REMOVE,
+                Kind::IDENTITY_RECOVER,
+            ]
+            .contains(&e.entry().kind)
+            {
+                self.no_room.clear();
+                self.room_changed = true;
             }
             let now = self.time();
             self.recent.retain(|(at, _)| now < at + GRACE);
             self.recent.push_back((now, e.id()));
         }
-        self.dirty_logs.insert(e.entry().log);
+        let log = e.entry().log;
+        if self.cfg.role == Role::Server && self.store.heads(&log) == [e.id()] {
+            // Perhaps the first in it. What was held back in it no longer
+            // starts it.
+            self.no_room.retain(|_, l| *l != log);
+            self.room_changed |= e.entry().parents.is_empty();
+        }
+        self.dirty_logs.insert(log);
         for on in self.pending_pairs.values_mut() {
             if on.as_ref().is_some_and(|on| on.contains(&e.id())) {
                 *on = None;
@@ -2955,6 +3027,11 @@ impl SyncNode {
             };
             s
         };
+        if s.list_bytes() > self.cfg.limits.from_server {
+            // Each can add to the one before, and two are always kept. No
+            // people can make a list that long.
+            return;
+        }
         if let Some(p) = self.peers.get_mut(&from) {
             // Don't echo it back.
             p.sent_statements.insert(id);

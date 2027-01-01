@@ -7,7 +7,8 @@ use pooch_crypto::SigningKey;
 use pooch_sync::{LOOSE_ENDS, Message as Msg, NodeConfig, Output, SyncNode, WRITE_BURST};
 use pooch_transport::PeerId;
 use pooch_wire::body::{Body, ChannelCreate, CommunityGenesis, CommunityKind, Message};
-use pooch_wire::{Entry, EntryId, LogId, SignedEntry};
+use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
+use pooch_wire::{Entry, EntryId, Hash, LogId, SignedEntry};
 
 const SERVER: PeerId = PeerId([1; 32]);
 const MEMBER: PeerId = PeerId([2; 32]);
@@ -219,6 +220,53 @@ fn a_statement_that_is_too_long_to_keep_still_confirms() {
     t.server.add_local(e.bytes()).unwrap();
     t.run(10);
     assert!(t.up_to_date() && t.member.caught_up_with(&SERVER));
+}
+
+/// A server that isn't honest makes its list longer and longer, each time by
+/// less than fits one message. No app holds more than so much of it.
+#[test]
+fn a_list_that_grows_without_end_isnt_held() {
+    let mut t = Two::new();
+    let key = t.member.config().server_key.unwrap();
+    let mut cfg = NodeConfig::member(SERVER, key);
+    cfg.max_frame = 30 * 1024;
+    cfg.limits.from_server = 100_000;
+    t.member = SyncNode::from_store(cfg, t.member.store().clone());
+    t.connect();
+    t.run(10);
+    let signer = SigningKey::from_seed([3; 32]);
+    assert_eq!(signer.public(), key);
+    let made_up = |n: u32| {
+        let mut b = [9; 32];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        Hash(b)
+    };
+    let mut last = t.server.last_statement().unwrap().clone();
+    for n in 1..6 {
+        let mut logs: Vec<LogHeads> = last.logs.iter().map(|l| (**l).clone()).collect();
+        logs.extend((0..500).map(|k| LogHeads {
+            log: made_up(1000 * n + k),
+            heads: vec![made_up(k)],
+        }));
+        let (seq, prev) = (last.seq + 1, Some(last.id()));
+        let s = HeadsStatement::sign(&signer, t.c, last.signer, seq, prev, logs);
+        let d = StatementDelta::new(&s, Some(&last));
+        assert!(d.encode().len() < 50_000);
+        let whole = Msg::Statement(Box::new(d)).encode();
+        for part in whole.chunks(20_000).enumerate() {
+            let m = Msg::Part {
+                of: pooch_crypto::hash_blake3(&whole),
+                at: part.0 as u32,
+                count: whole.chunks(20_000).count() as u32,
+                bytes: part.1.to_vec(),
+            };
+            t.member.handle_frame(SERVER, &m.encode());
+        }
+        last = s;
+    }
+    let held: Vec<usize> = t.member.statements().map(|s| s.list_bytes()).collect();
+    assert!(held.iter().any(|n| *n > 60_000), "{held:?}");
+    assert!(held.iter().all(|n| *n <= 100_000), "{held:?}");
 }
 
 /// Many are connected and take nothing for a while. What waits for them is

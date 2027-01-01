@@ -461,6 +461,7 @@ proptest! {
             store.add_statement(s);
         }
         let new = all(&store);
+        store.check_tally();
         prop_assert_eq!(&new.0, &old.0);
         prop_assert_eq!(&new.1, &old.1);
         prop_assert_eq!(new.2.len(), old.2.len());

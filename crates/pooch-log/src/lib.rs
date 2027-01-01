@@ -47,7 +47,7 @@ pub use approval::{
 };
 pub use equivocation::EquivocationProof;
 pub use error::{EntryStatus, InsertError, Invalid, LogRef, LogStatus};
-pub use room::LogLimits;
+pub use room::{FEW_ENDS, LogLimits, MOST_ENDS};
 pub use store::{CITED, CommunityStore, Inserted, Receipt};
 pub use views::{ChannelView, Deletion, MessageView, Opened, TaskChange, TaskState, ThreadInfo};
 

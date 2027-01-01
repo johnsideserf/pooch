@@ -244,8 +244,27 @@ logs somebody spreads them over: see "Loose ends in channels" in the
 - **None of these limits stops anybody from writing.** An app sends once it has
   heard from the server that nothing is missing, and the server's statement
   says that also if it isn't kept. Only the order around a ban is undecided
-  then. And the server lets nobody start so many threads and DMs that its list
-  gets that long ([protocol outline](../protocol-outline.md), §5).
+  then. For that the list has to arrive whole: an app takes up to 64 MiB from
+  the server, kept or not, and holds no list that is longer.
+- **How long people can make the list**, whatever they do
+  ([protocol outline](../protocol-outline.md), §5, has the limits). A log takes
+  40 bytes and each of its ends 34:
+
+  | Who | Threads and DMs | Loose ends | Together |
+  |---|---|---|---|
+  | One person, with agents and removed devices | 2,667 | 800 | 0.2 MB |
+  | Everybody by one link, nobody banned | 8,000 | 16,000 and 200 for each account | 1.1 MB and 7 kB for each account |
+  | Everybody, nobody banned | 24,000 | the same | 2.3 MB and 7 kB for each account |
+  | Everybody, with any number of bans | 48,000 | 32,000 and 200 for each account | 4.6 MB and 7 kB for each account |
+
+  So it takes more than 9,000 accounts to get to 64 MiB. Each of them is
+  entries in the membership log too, and long before that every change of it
+  takes seconds. Nobody has tried it. Channels come on top; only admins create
+  them. While a server takes its lost history back, these limits don't hold for
+  what it gets: at most 1.2 million points, which is less than 50 MB.
+- **A list that is too long already** arrives, so everybody can write. It gets
+  shorter as people do: an entry ties up to 100 loose ends of its log. Threads
+  stay in it.
 - **There is one limit in bytes for everything that is kept of a signer**: the
   lists in memory and on disk, open comparisons and what is set aside. It is
   144 MiB for whoever ever was a server and 24 MiB for anybody else, and all of
@@ -286,6 +305,8 @@ program takes without it, with statements made to be as large as possible:
 | 5, 6 or 40 admins together | 97 MB | 52 MB |
 | The same, with 30 devices connected that take nothing | 103 MB | 52 MB |
 | The server | 235 MB | 117 MB |
+| A dishonest server, one list of 59 MB | 165 MB | nothing |
+| The same, five such lists in a row | 273 MB for a moment, 162 MB after that | nothing |
 
 - To see whether a later statement drops what an earlier one listed, each log
   is compared by itself, so what is missing in one hides nothing in another.
