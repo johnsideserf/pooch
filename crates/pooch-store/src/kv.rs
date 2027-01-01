@@ -377,8 +377,10 @@ impl KvStore {
 
     /// Applies `ops` as one transaction. On `Ok` they survive a crash; on
     /// `Err` none of them took effect, in memory or (after a restart) on
-    /// disk. If there is much to write, the file is written anew
-    /// ([`KvStore::commit_and_compact`]).
+    /// disk, with one exception: if the file was being written anew and the
+    /// folder failed twice in a row just after that, a restart before the
+    /// next commit that works may find them after all. If there is much to
+    /// write, the file is written anew ([`KvStore::commit_and_compact`]).
     pub fn commit(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
         if ops.is_empty() {
             return Ok(());
@@ -422,7 +424,14 @@ impl KvStore {
         let mut map = self.map.clone();
         apply(&mut map, ops);
         let before = std::mem::replace(&mut self.map, map);
-        if let Err(e) = self.compact() {
+        let mut done = self.compact();
+        if done.is_err() && self.append_no_more {
+            // The new file may be there already, with `ops` in it. Whoever
+            // hears that it failed does the same again, and a message would
+            // go out twice. So once more, before saying that.
+            done = self.compact();
+        }
+        if let Err(e) = done {
             self.map = before;
             return Err(e);
         }
@@ -786,7 +795,15 @@ mod tests {
             kv.fail_after = 1;
             match way {
                 0 => assert!(kv.compact().is_err()),
-                1 => assert!(kv.commit_and_compact(vec![put("a", "2")]).is_err()),
+                1 => {
+                    kv.fail_after = 2;
+                    assert!(kv.commit_and_compact(vec![put("a", "2")]).is_err());
+                    assert_eq!(kv.get(b"a"), Some(&b"1"[..]));
+                    // The one case in which an error isn't the whole truth:
+                    // a start now would find it.
+                    let (now, _) = KvStore::open(&p).unwrap();
+                    assert_eq!(now.get(b"a"), Some(&b"2"[..]));
+                }
                 // When asked to keep the file short.
                 2 => {
                     for _ in 0..3 {
@@ -815,6 +832,23 @@ mod tests {
             assert!(r.is_none());
             assert_eq!(kv.map(), &live, "{way}");
         }
+    }
+
+    /// Something fails once after the new file is there. Whoever is told that
+    /// a message wasn't saved writes it again, and then it would go out twice
+    /// after a restart. So it is tried again first.
+    #[test]
+    fn what_is_on_the_disk_is_no_failure() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.commit(vec![put("a", "1")]).unwrap();
+        kv.fail_after = 1;
+        kv.commit_and_compact(vec![put("a", "2")]).unwrap();
+        assert_eq!(kv.get(b"a"), Some(&b"2"[..]));
+        kv.commit(vec![put("b", "3")]).unwrap();
+        let live = kv.map().clone();
+        drop(kv);
+        assert_eq!(KvStore::open(&p).unwrap().0.map(), &live);
     }
 
     /// Half a record was written, and cutting it off fails too. What is
