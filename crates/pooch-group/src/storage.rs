@@ -16,7 +16,7 @@
 //!
 //! Keys and values follow the reference in-memory store, so the stored
 //! entities are what openmls's own storage tests expect. Only the lists of
-//! bytes in a value, mostly keys, are kept as bytes ([`crate::pack`]):
+//! bytes in a value, mostly keys, are kept as bytes (see `pack.rs`):
 //!
 //! ```text
 //! key   = label || serde_json(key parts) || u16be(storage version)
