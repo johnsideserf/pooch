@@ -17,8 +17,8 @@
         "title": "Pooch",
         "width": 1240,
         "height": 800,
-        "minWidth": 760,
-        "minHeight": 500,
+        "minWidth": 480,
+        "minHeight": 320,
         "dragDropEnabled": false
       }
     ],

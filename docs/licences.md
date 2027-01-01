@@ -6,7 +6,7 @@ Pooch contains work by hundreds of other people. Nearly all of their licences as
 - with `pooch licences`,
 - as a file in every package, beside `LICENSE` and `LICENSE-ADDITIONAL-TERMS.md`.
 
-Whoever offers the `pooch` command as a download puts the same three files next to it.
+The Linux packages hold the `pooch` command too, with the same three files. Whoever offers the command by itself as a download puts them next to it.
 
 ## When you add or update a dependency
 
@@ -35,7 +35,7 @@ Two tests keep the file up to date: `crates/pooch-cli/tests/notices.rs` for Rust
 
 Neither cargo nor the bundler knows about these. They are in `licences/parts.json`, under `others`.
 
-- **Rust's standard library.** Its version is the one that builds the downloads. When that changes, run `node apps/desktop/scripts/notices/rust.ts` on Linux, put the version in `licences/parts.json` and make the notices again. No test notices this.
+- **Rust's standard library.** Its version is the one that builds the downloads. When that changes, run `node apps/desktop/scripts/notices/rust.ts` on Linux, put the version in `licences/parts.json` and make the notices again. The build of the Linux packages stops if its Rust is another one. Nothing notices this for Windows and macOS yet.
 - **Microsoft's WebView2 loader**, inside the Windows app.
 - **The installers.** Tauri's bundler puts parts of NSIS or WiX into the installers for Windows, and a small plug-in for sound and video into the packages for Linux. When `@tauri-apps/cli` is updated, a test fails until somebody has looked at the new version and written it under `with`.
 
@@ -51,7 +51,7 @@ The fonts on the website are under the OFL and have their text beside them in `s
 
 This page was written by developers, and no lawyer has looked at it. These questions are open:
 
-- **The AppImage isn't ready to be handed out.** It contains about 160 libraries from the computer it was built on, many of them under the LGPL. Their copyright files are mostly in it. The text of the LGPL and an offer of their source code are not.
+- **The AppImage isn't ready to be handed out,** so the build leaves it out. It contains about 160 libraries from the computer it was built on, many of them under the LGPL. Their copyright files are mostly in it. The text of the LGPL and an offer of their source code are not.
 - **Parts of the Windows app come from Microsoft without source code:** the WebView2 loader, and the start-up code of Microsoft's compiler. Does the AGPL's exception for system libraries cover them?
 - **The Windows installers** contain code under the CPL (NSIS) and the MS-RL (WiX). Neither fits the GPL. The installer is a program of its own that unpacks Pooch: is that separate enough?
 - **The Mac app uses descriptions of Apple's own interfaces.** The project that makes them, objc2, says itself that Apple's terms are unclear about this. Two packages also hold something adapted from files of Apple's under the APSL, which doesn't fit the GPL. Neither is built into Pooch: explanations in `security-framework`, and a small structure in `noq-udp` that is only used with its feature `fast-apple-datapath`. Please leave that off.

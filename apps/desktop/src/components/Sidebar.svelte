@@ -666,4 +666,11 @@
   .me-badge {
     font-size: 12px;
   }
+
+  /* A tile of a tiling window manager. */
+  @media (max-width: 699px) {
+    .sidebar {
+      width: 180px;
+    }
+  }
 </style>

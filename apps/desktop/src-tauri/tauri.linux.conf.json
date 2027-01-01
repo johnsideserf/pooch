@@ -4,6 +4,8 @@
     "beforeBundleCommand": "cargo build --release --locked -p pooch-cli"
   },
   "bundle": {
+    "publisher": "The Pooch project",
+    "homepage": "https://github.com/johnsideserf/pooch",
     "targets": ["deb"],
     "linux": {
       "deb": {

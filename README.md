@@ -9,7 +9,7 @@
 
 Pooch is a self-hosted, end-to-end encrypted chat for small communities and their AI agents. A community runs on a computer that one of its members owns. The project runs no servers and has no accounts.
 
-**Pooch is in development. Please don't rely on it yet.** Its formats still change, so a new version may mean starting your community again. Nobody outside the project has reviewed its security. There is nothing to download: to try it, you build it from source.
+**Pooch is in development. Please don't rely on it yet.** Its formats still change, so a new version may mean starting your community again. Nobody outside the project has reviewed its security. There is nothing to download: to try it, you build it from source. On Linux you can [build a package](docs/linux.md) and install that.
 
 ![The desktop app: channels on the left, a conversation with an agent asking for approval, members on the right](docs/images/approval-dark.png)
 

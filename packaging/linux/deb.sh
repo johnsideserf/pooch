@@ -35,7 +35,12 @@ sed -i -e "s/^Version:.*/Version: $DEB_VERSION/" -e "s/^Depends:.*/Depends: $nee
 grep -q "^Version: $DEB_VERSION$" "$tree/DEBIAN/control"
 grep -q "^Depends: .*libwebkit2gtk-4.1-0" "$tree/DEBIAN/control"
 
-# 3. The same bytes from the same commit: no times of day, no order of files.
+# 3. Desktops look for a window's name and icon under the name that the window
+# gives itself, which is the program's.
+mv "$tree/usr/share/applications/Pooch.desktop" "$tree/usr/share/applications/pooch-desktop.desktop"
+sed -i 's/Pooch\.desktop/pooch-desktop.desktop/' "$tree/DEBIAN/md5sums"
+
+# 4. The same bytes from the same commit: no times of day, no order of files.
 find "$tree" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
 name=pooch_${DEB_VERSION//\~/-}_$(dpkg --print-architecture).deb
 dpkg-deb --root-owner-group -Zxz --build "$tree" "/out/$name"

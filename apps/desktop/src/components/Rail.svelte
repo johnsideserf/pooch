@@ -180,4 +180,11 @@
     border-radius: 1px;
     background: var(--border);
   }
+
+  @media (max-width: 559px) {
+    .rail,
+    li {
+      width: 60px;
+    }
+  }
 </style>

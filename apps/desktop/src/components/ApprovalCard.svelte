@@ -171,6 +171,7 @@
 
   .buttons {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     margin-top: 8px;
