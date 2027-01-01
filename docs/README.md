@@ -8,6 +8,7 @@ Pooch is in development. These documents say how it is meant to work, what is bu
 2. [Design decisions](design-decisions.md): what was decided and why. A plan, further along than the code.
 3. [Threat model](threat-model.md): what Pooch protects against, what it doesn't, and what isn't built yet.
 4. [Protocol outline](protocol-outline.md): identities, the signed history, encryption, sync and agents. The schemas and test vectors are in [`crates/pooch-wire`](../crates/pooch-wire).
+5. [Licences of the work by others](licences.md): how the notices are made, what to do when adding a dependency, and what is still open.
 
 ## Build notes
 

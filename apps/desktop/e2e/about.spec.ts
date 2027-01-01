@@ -29,7 +29,8 @@ for (const theme of ['dark', 'light'] as const) {
     ).toBeVisible();
     await expect(about.getByText('Copyright (C) 2026 John Sideserf and contributors', { exact: true })).toBeVisible();
     await expect(about.getByText('github.com/johnsideserf/pooch')).toBeVisible();
-    await expect(about.locator('a, button')).toHaveCount(0);
+    await expect(about.getByText('Pooch comes without any warranty.')).toBeVisible();
+    await expect(about.locator('a, button')).toHaveText(['Licences']);
     await expect(about).not.toContainText('POOCH');
     await about.scrollIntoViewIfNeeded();
     await page.screenshot({ path: `${DIR}about-pooch-${theme}.png` });

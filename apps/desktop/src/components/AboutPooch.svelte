@@ -3,6 +3,9 @@
   // browser, uses the network or looks for updates.
   import { app } from '../lib/state.svelte';
   import PoochMark from './PoochMark.svelte';
+
+  /** `focus`: someone comes back from "Licences", to where they were. */
+  let { focus = false }: { focus?: boolean } = $props();
 </script>
 
 <section aria-labelledby="about-pooch">
@@ -14,6 +17,15 @@
     <p>Copyright (C) 2026 John Sideserf and contributors</p>
     <p>Licence: GNU Affero General Public License, version 3 only, with additional terms (LICENSE-ADDITIONAL-TERMS.md)</p>
     <p>Source code, licence and terms: github.com/johnsideserf/pooch</p>
+    <p>Pooch comes without any warranty.</p>
+    <p>
+      <button
+        type="button"
+        class="btn link"
+        data-autofocus={focus ? '' : undefined}
+        onclick={() => app.show({ kind: 'licences' })}>Licences</button
+      >
+    </p>
     <p class="where">Your data is in {app.dataDir}</p>
   </div>
 </section>

@@ -21,6 +21,7 @@
   import EndedNotice from './components/EndedNotice.svelte';
   import ForYouPanel from './components/ForYouPanel.svelte';
   import InviteDialog from './components/InviteDialog.svelte';
+  import LicencesDialog from './components/LicencesDialog.svelte';
   import LinksOffDialog from './components/LinksOffDialog.svelte';
   import MemberList from './components/MemberList.svelte';
   import MessagePane from './components/MessagePane.svelte';
@@ -283,6 +284,8 @@
     <SettingsDialog {cid} at={app.modal.at} />
   {:else if app.modal.kind === 'community-settings'}
     <SettingsDialog {cid} title="Your profile here" />
+  {:else if app.modal.kind === 'licences'}
+    <LicencesDialog />
   {:else if app.modal.kind === 'shortcuts'}
     <ShortcutsDialog />
   {:else if app.modal.kind === 'add-community'}

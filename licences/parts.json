@@ -1,0 +1,332 @@
+{
+  "missing": [
+    {
+      "packages": [
+        "libcrux-aead",
+        "libcrux-aes",
+        "libcrux-chacha20poly1305",
+        "libcrux-curve25519",
+        "libcrux-ecdh",
+        "libcrux-ecdsa",
+        "libcrux-ed25519",
+        "libcrux-hacl-rs",
+        "libcrux-hkdf",
+        "libcrux-hmac",
+        "libcrux-hmac-drbg",
+        "libcrux-intrinsics",
+        "libcrux-kem",
+        "libcrux-macros",
+        "libcrux-ml-dsa",
+        "libcrux-ml-kem",
+        "libcrux-p256",
+        "libcrux-platform",
+        "libcrux-poly1305",
+        "libcrux-secrets",
+        "libcrux-sha2",
+        "libcrux-sha3",
+        "libcrux-traits"
+      ],
+      "texts": [
+        "libcrux-Apache-2.0.txt"
+      ],
+      "from": "https://github.com/cryspen/libcrux/blob/24330863b3d1d4179e4bcea8cef6bf6fa313057e/LICENSE (the same file in github.com/celabshq/libcrux)"
+    },
+    {
+      "packages": [
+        "hpke-rs",
+        "hpke-rs-crypto",
+        "hpke-rs-libcrux",
+        "selectors"
+      ],
+      "texts": [
+        "MPL-2.0.txt"
+      ],
+      "from": "The packages name the licence and nothing more; the text is the one in cssparser 0.38.0"
+    },
+    {
+      "packages": [
+        "block2",
+        "objc2",
+        "objc2-encode",
+        "objc2-foundation"
+      ],
+      "texts": [
+        "MIT.txt",
+        "objc2-LICENSE.md"
+      ],
+      "from": "https://github.com/madsmtm/objc2/blob/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md, which has links instead of the texts"
+    },
+    {
+      "packages": [
+        "dispatch2",
+        "objc2-app-kit",
+        "objc2-core-foundation",
+        "objc2-core-graphics",
+        "objc2-exception-helper",
+        "objc2-quartz-core",
+        "objc2-system-configuration",
+        "objc2-web-kit"
+      ],
+      "texts": [
+        "MIT.txt",
+        "Zlib.txt",
+        "Apache-2.0.txt",
+        "objc2-LICENSE.md"
+      ],
+      "from": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md, which has links instead of the texts"
+    },
+    {
+      "packages": [
+        "enum-assoc"
+      ],
+      "texts": [
+        "MIT.txt"
+      ],
+      "from": "https://github.com/Eolu/enum-assoc has no licence file; the package says MIT OR Apache-2.0"
+    },
+    {
+      "packages": [
+        "reloadable-core",
+        "reloadable-state",
+        "rustls-cert-file-reader",
+        "rustls-cert-read",
+        "rustls-cert-reloadable-resolver"
+      ],
+      "texts": [
+        "MIT.txt"
+      ],
+      "from": "https://github.com/MOZGIII/rustls-cert-utils has no licence file; the packages say MIT"
+    },
+    {
+      "packages": [
+        "alloc-stdlib"
+      ],
+      "texts": [
+        "alloc-no-stdlib.txt"
+      ],
+      "from": "https://github.com/dropbox/rust-alloc-no-stdlib/tree/0a81fd6928ea3b33c8cd484aa4575d50ffb98012"
+    },
+    {
+      "packages": [
+        "asn1-rs-impl"
+      ],
+      "texts": [
+        "asn1-rs-MIT.txt",
+        "Apache-2.0.txt"
+      ],
+      "from": "https://github.com/rusticata/asn1-rs/tree/a20e5f7319c896737ad0f2557037817b91ad854f"
+    },
+    {
+      "packages": [
+        "dlopen2",
+        "dlopen2_derive"
+      ],
+      "texts": [
+        "dlopen2.txt"
+      ],
+      "from": "https://github.com/OpenByteDev/dlopen2/tree/cc80e4a0a90d499b677fdf7743699b4b3a43a989"
+    },
+    {
+      "packages": [
+        "iroh-base",
+        "iroh-dns"
+      ],
+      "texts": [
+        "iroh-MIT.txt",
+        "iroh-Apache-2.0.txt"
+      ],
+      "from": "https://github.com/n0-computer/iroh/tree/21eba9a79aacee3542db5ca2e820c8414e36f26f"
+    },
+    {
+      "packages": [
+        "iroh-metrics-derive",
+        "n0-error-macros"
+      ],
+      "texts": [
+        "iroh-metrics-MIT.txt",
+        "iroh-metrics-Apache-2.0.txt"
+      ],
+      "from": "https://github.com/n0-computer/iroh-metrics/tree/a9afb7cd49bb3804fffefec61647993851f9b8c8 (the same files in github.com/n0-computer/n0-error)"
+    },
+    {
+      "packages": [
+        "netwatch",
+        "portmapper"
+      ],
+      "texts": [
+        "net-tools-MIT.txt",
+        "net-tools-Apache-2.0.txt"
+      ],
+      "from": "https://github.com/n0-computer/net-tools/tree/900a2e64d244f21bbf0dfd610506d511fae5a45a"
+    },
+    {
+      "packages": [
+        "libappindicator-sys"
+      ],
+      "texts": [
+        "libappindicator-MIT.txt",
+        "Apache-2.0.txt"
+      ],
+      "from": "https://github.com/tauri-apps/libappindicator-rs/tree/d9cfa26a20f9f1f91869d0253acd7d5adeda9999"
+    },
+    {
+      "packages": [
+        "mac-notification-sys"
+      ],
+      "texts": [
+        "mac-notification-sys-MIT.txt",
+        "Apache-2.0.txt"
+      ],
+      "from": "https://github.com/h4llow3En/mac-notification-sys/tree/84e2028314b03e481a7f6890973a992b0c733301"
+    },
+    {
+      "packages": [
+        "openmls",
+        "openmls_libcrux_crypto",
+        "openmls_memory_storage",
+        "openmls_serialization_helpers",
+        "openmls_traits"
+      ],
+      "texts": [
+        "openmls.txt"
+      ],
+      "from": "https://github.com/openmls/openmls/tree/564e52fa06b3af04f1dc726de912c21cace5d26d"
+    },
+    {
+      "packages": [
+        "webview2-com",
+        "webview2-com-macros",
+        "webview2-com-sys"
+      ],
+      "texts": [
+        "webview2-rs.txt"
+      ],
+      "from": "https://github.com/wravery/webview2-rs/tree/edc2caf886175ccaebe86078c9cfe1ae2a187328"
+    }
+  ],
+  "unused": {
+    "libdbus-sys": "vendor/"
+  },
+  "foreign": {
+    "blake3": "Its own C and assembly code, under the same licence.",
+    "libdbus-sys": "The source of libdbus in vendor/, which is only built with the feature \"vendored\". Pooch uses the system's libdbus.",
+    "mac-notification-sys": "Its own Objective-C code.",
+    "objc2-exception-helper": "Its own Objective-C code.",
+    "ring": "C and assembly code from BoringSSL and fiat-crypto. Their licences are in the package and in the notices.",
+    "walkdir": "compare/nftw.c, for measuring speed. It is not built.",
+    "webview2-com-sys": "Microsoft's WebView2 loader, a finished library. It is listed under \"others\".",
+    "windows_x86_64_msvc": "A list of the names in Windows' own libraries, for the linker."
+  },
+  "notes": {
+    "webview2-com-sys": "The WebView2 loader inside is Microsoft's: see WebView2 loader."
+  },
+  "others": [
+    {
+      "name": "Rust standard library",
+      "version": "1.100.1",
+      "licence": "(MIT OR Apache-2.0) AND Apache-2.0 WITH LLVM-exception AND Unicode-3.0",
+      "used": {
+        "app": [
+          "Linux",
+          "Windows",
+          "macOS"
+        ],
+        "command": [
+          "Linux",
+          "Windows",
+          "macOS"
+        ]
+      },
+      "source": "https://github.com/rust-lang/rust/tree/1.100.1/library",
+      "texts": [
+        "rust-library.txt",
+        "rust-compiler-builtins.txt",
+        "rust-libm.txt"
+      ]
+    },
+    {
+      "name": "WebView2 loader",
+      "version": "1.0.3800.47",
+      "licence": "BSD-3-Clause",
+      "used": {
+        "app": [
+          "Windows"
+        ]
+      },
+      "source": "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47",
+      "note": "Microsoft gives this small library out as a finished file, without its source code. WebView2 itself is part of Windows.",
+      "texts": [
+        "Microsoft-WebView2-SDK.txt"
+      ],
+      "with": "webview2-com-sys 0.39.1"
+    },
+    {
+      "name": "NSIS",
+      "version": "3.13",
+      "licence": "Zlib AND bzip2-1.0.6 AND CPL-1.0",
+      "used": {
+        "app": [
+          "Windows"
+        ]
+      },
+      "source": "https://nsis.sourceforge.io",
+      "note": "Only in the installer (.exe).",
+      "outside": "It is in the installer only, a program of its own that unpacks Pooch and isn't joined with it. Whether that is enough is one of the questions in docs/licences.md.",
+      "texts": [
+        "NSIS.txt"
+      ],
+      "with": "@tauri-apps/cli 2.13.1"
+    },
+    {
+      "name": "nsis-tauri-utils",
+      "version": "0.6.1",
+      "licence": "MIT OR Apache-2.0",
+      "used": {
+        "app": [
+          "Windows"
+        ]
+      },
+      "source": "https://github.com/tauri-apps/nsis-tauri-utils/tree/nsis_tauri_utils-v0.6.1",
+      "note": "Only in the installer (.exe).",
+      "texts": [
+        "nsis-tauri-utils-MIT.txt",
+        "nsis-tauri-utils-Apache-2.0.txt"
+      ],
+      "with": "@tauri-apps/cli 2.13.1"
+    },
+    {
+      "name": "WiX Toolset",
+      "version": "3.14.1",
+      "licence": "MS-RL",
+      "used": {
+        "app": [
+          "Windows"
+        ]
+      },
+      "source": "https://github.com/wixtoolset/wix3/tree/wix3141rtm",
+      "note": "Only in the installer (.msi).",
+      "outside": "It is in the installer only, a program of its own that unpacks Pooch and isn't joined with it. Whether that is enough is one of the questions in docs/licences.md.",
+      "texts": [
+        "WiX.txt"
+      ],
+      "with": "@tauri-apps/cli 2.13.1"
+    },
+    {
+      "name": "tauri-gstreamer-plugin",
+      "version": "0.0.2",
+      "licence": "MIT OR Apache-2.0",
+      "used": {
+        "app": [
+          "Linux"
+        ]
+      },
+      "source": "https://github.com/tauri-apps/tauri-gstreamer-plugin/tree/gst-plugin-tauri-v0.0.2",
+      "note": "A file of its own, libgsttauriasset.so, in the packages for Linux.",
+      "with": "@tauri-apps/cli 2.13.1",
+      "texts": [
+        "tauri-gstreamer-plugin.txt",
+        "tauri-gstreamer-plugin-Apache-2.0.txt"
+      ]
+    }
+  ]
+}

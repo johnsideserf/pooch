@@ -32,7 +32,7 @@ The desktop crate needs WebKitGTK on Linux and the built window (`pnpm --dir app
 
 - One change per pull request, with a test that fails without it.
 - Changes to what is signed, encrypted or sent, or to who may do what, need the reason in the description, and the documents changed with them.
-- New dependencies need a reason too. Their licence has to fit the AGPL.
+- New dependencies need a reason too. Their licence has to fit the AGPL. After adding or updating one, run `pnpm --dir apps/desktop notices` and commit the result: [licences of the work by others](docs/licences.md).
 - You may use AI tools. Say so, and only send what you have read and understood yourself.
 - Text that people see is plain English without technical words, and says what to do next.
 

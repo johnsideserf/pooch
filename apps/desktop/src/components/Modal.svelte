@@ -29,7 +29,7 @@
   const titleId = `dlg-${Math.random().toString(36).slice(2, 8)}`;
 
   const FOCUSABLE =
-    'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
   onMount(() => {
     const before = document.activeElement as HTMLElement | null;
