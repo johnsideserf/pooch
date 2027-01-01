@@ -128,6 +128,33 @@ fn a_letter_of_a_later_version_can_be_deleted() {
     }
 }
 
+/// The same if the deletion comes first.
+#[test]
+fn a_letter_of_a_later_version_that_was_taken_back_before_it_came() {
+    let (_d, mut c) = pack(712);
+    say(&mut c, "alice", "bob", "one");
+    steps(&mut c, 60);
+    let both = ["alice", "bob"].map(|p| c.identity(p).unwrap());
+    let bytes = later(&c, ("alice", &key(&c, "alice")), &both, 2);
+    // (Her other device has it, and so its ID is known.)
+    carl_brings(&mut c, "alice2", &bytes);
+    let id = letters(&c, "alice2", "bob")[1];
+    let mut l = letter(&c, "alice", ["alice", "bob"], "");
+    (l.n, l.ts) = (3, crate::entries::now_ms());
+    l.content = Content::Delete { target: id };
+    give(&c, "alice", l, "bob");
+    steps(&mut c, 60);
+    carl_brings(&mut c, "bob", &bytes);
+    for restart in [false, true] {
+        if restart {
+            c.restart("bob").unwrap();
+        }
+        assert_eq!(texts(&c, "bob", "alice"), ["one"], "{restart}");
+        assert_eq!(view(&c, "bob", "alice").missing, 0, "{restart}");
+    }
+    assert!(!has(&kept(&c, "bob"), b"knows"), "its bytes are gone");
+}
+
 /// What was missing when you were told comes after all. Something else that
 /// is lost later is said.
 #[test]
