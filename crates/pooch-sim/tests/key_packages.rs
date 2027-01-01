@@ -734,6 +734,7 @@ fn group_records(sim: &Sim, who: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
     let all = sim.engine(who).unwrap().records();
     all.into_iter()
         .filter(|(k, _)| k.starts_with(b"g/"))
+        .map(|(k, v)| (k, v.to_vec()))
         .collect()
 }
 

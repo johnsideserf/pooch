@@ -34,7 +34,7 @@ pub mod paths;
 use std::fmt;
 use std::path::PathBuf;
 
-pub use kv::{KvOp, KvStore, MAX_TXN, apply_ops};
+pub use kv::{KvOp, KvStore, MAX_TXN, Value, apply_ops};
 pub use lock::ProfileLock;
 pub use log::{EntryLog, FileLog, MAX_RECORD, MemLog, Opened, Repair};
 

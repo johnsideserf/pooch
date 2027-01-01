@@ -73,11 +73,8 @@ pub struct Repair {
     pub reason: &'static str,
 }
 
-fn check(len: u32, bytes: &[u8]) -> [u8; 8] {
-    let mut buf = Vec::with_capacity(4 + bytes.len());
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(bytes);
-    let h = pooch_crypto::hash_blake3(&buf);
+pub(crate) fn check(len: u32, bytes: &[u8]) -> [u8; 8] {
+    let h = pooch_crypto::hash_blake3_parts(&[&len.to_le_bytes(), bytes]);
     let mut out = [0u8; 8];
     out.copy_from_slice(&h.0[..8]);
     out

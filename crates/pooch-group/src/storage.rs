@@ -15,13 +15,18 @@
 //! incremental.
 //!
 //! Keys and values follow the reference in-memory store, so the stored
-//! bytes are what openmls's own storage tests expect:
+//! entities are what openmls's own storage tests expect. Only the lists of
+//! bytes in a value, mostly keys, are kept as bytes ([`crate::pack`]):
 //!
 //! ```text
 //! key   = label || serde_json(key parts) || u16be(storage version)
-//! value = serde_json(entity)
-//! list  = serde_json([serde_json(item), ...])
+//! value = pack(serde_json(entity))
+//! list  = pack(serde_json([serde_json(item), ...]))
 //! ```
+//!
+//! **What is on the disk is in memory once**: this storage, a copy of it,
+//! the transaction that saves it and the `KvStore` share the values
+//! ([`Value`]). A value never changes; a new one takes its place.
 //!
 //! A storage can also be copied whole (`MlsStorage::snapshot`) and
 //! restored (`MlsStorage::restored`): the engine does that to roll back a
@@ -33,11 +38,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use openmls_traits::storage::{CURRENT_VERSION, Entity, StorageProvider, traits};
+use pooch_store::Value;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::pack::{pack, unpack};
+
 /// A storage map's contents.
-pub(crate) type StoreMap = HashMap<Vec<u8>, Vec<u8>>;
+pub(crate) type StoreMap = HashMap<Vec<u8>, Value>;
 
 /// What changed in one storage since the last flush.
 #[derive(Debug, Default)]
@@ -45,7 +53,7 @@ pub(crate) struct Changes {
     /// Replace everything stored for this storage with `puts`.
     pub(crate) reset: bool,
     /// Keys to set.
-    pub(crate) puts: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) puts: Vec<(Vec<u8>, Value)>,
     /// Keys to remove.
     pub(crate) deletes: Vec<Vec<u8>>,
 }
@@ -114,6 +122,13 @@ fn json<T: Serialize + ?Sized>(v: &T) -> R<Vec<u8>> {
     Ok(serde_json::to_vec(v)?)
 }
 
+/// What a stored value says.
+fn read<V: DeserializeOwned>(stored: &[u8]) -> R<V> {
+    Ok(serde_json::from_slice(
+        &unpack(stored).ok_or(MlsStorageError)?,
+    )?)
+}
+
 fn epoch_key_pairs_id(
     group_id: &impl traits::GroupId<CURRENT_VERSION>,
     epoch: &impl traits::EpochKey<CURRENT_VERSION>,
@@ -164,7 +179,7 @@ impl MlsStorage {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A copy of every value.
+    /// Every value as it is now. (Shared, not copied.)
     pub(crate) fn snapshot(&self) -> StoreMap {
         self.lock().values.clone()
     }
@@ -216,6 +231,7 @@ impl MlsStorage {
 
     fn put(&self, label: &[u8], key: &[u8], value: Vec<u8>) -> R<()> {
         let k = storage_key(label, key);
+        let value = pack(&value).into();
         let mut g = self.lock();
         g.values.insert(k.clone(), value);
         g.touched.insert(k);
@@ -224,10 +240,8 @@ impl MlsStorage {
 
     fn get<V: DeserializeOwned>(&self, label: &[u8], key: &[u8]) -> R<Option<V>> {
         let g = self.lock();
-        match g.values.get(&storage_key(label, key)) {
-            Some(v) => Ok(Some(serde_json::from_slice(v)?)),
-            None => Ok(None),
-        }
+        let v = g.values.get(&storage_key(label, key));
+        v.map(|v| read(v)).transpose()
     }
 
     fn del(&self, label: &[u8], key: &[u8]) -> R<()> {
@@ -241,7 +255,7 @@ impl MlsStorage {
     fn get_list<V: DeserializeOwned>(&self, label: &[u8], key: &[u8]) -> R<Vec<V>> {
         let g = self.lock();
         let items: Vec<Vec<u8>> = match g.values.get(&storage_key(label, key)) {
-            Some(b) => serde_json::from_slice(b)?,
+            Some(b) => read(b)?,
             None => Vec::new(),
         };
         items
@@ -254,11 +268,11 @@ impl MlsStorage {
         let k = storage_key(label, key);
         let mut g = self.lock();
         let mut list: Vec<Vec<u8>> = match g.values.get(&k) {
-            Some(b) => serde_json::from_slice(b)?,
+            Some(b) => read(b)?,
             None => Vec::new(),
         };
         f(&mut list);
-        g.values.insert(k.clone(), json(&list)?);
+        g.values.insert(k.clone(), pack(&json(&list)?).into());
         g.touched.insert(k);
         Ok(())
     }
@@ -859,11 +873,11 @@ mod tests {
     #[test]
     fn a_restored_storage_is_saved_whole() {
         let mut m = StoreMap::new();
-        m.insert(b"k".to_vec(), b"v".to_vec());
+        m.insert(b"k".to_vec(), b"v"[..].into());
         let s = MlsStorage::restored(m.clone());
         let c = s.take_changes();
         assert!(c.reset);
-        assert_eq!(c.puts, vec![(b"k".to_vec(), b"v".to_vec())]);
+        assert_eq!(c.puts, vec![(b"k".to_vec(), b"v"[..].into())]);
         assert!(!s.take_changes().reset);
         s.mark_reset();
         assert!(s.take_changes().reset);

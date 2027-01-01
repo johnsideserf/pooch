@@ -198,24 +198,31 @@ fn owners_clock() -> u64 {
 /// just marked as deleted in it.
 #[test]
 fn an_old_copy_for_rolling_back_is_gone_from_the_disk() {
-    let (d, mut c, _general) = community(107);
-    let owner = &mut c.node("owner").unwrap().core;
+    let (_d, mut c, _general) = community(107);
+    let owner = &mut c.node("owner").unwrap();
+    // (The others keep theirs, and the tree is the same for everybody.)
+    let dir = owner.dir.clone();
+    let owner = &mut owner.core;
     owner.set_clock(owners_clock);
     let records = owner.groups().engine().records();
-    let copies: Vec<Vec<u8>> = records
-        .into_iter()
-        .filter(|(k, _)| k.starts_with(b"g/") && k[34..].starts_with(b"/n/"))
-        .map(|(_, v)| v)
-        .collect();
+    let of = |part: &[u8]| {
+        let mut all = records.clone();
+        all.retain(|k, _| k.starts_with(b"g/") && k[34..].starts_with(part));
+        all
+    };
+    // What only the copies have: the keys of the epoch before, and the tree.
+    let live: Vec<_> = of(b"/s/").into_values().collect();
+    let mut copies: Vec<_> = of(b"/c/").into_values().collect();
+    copies.retain(|v| v.len() > 100 && !live.contains(v));
     let on_disk = || {
-        let files = all_files(d.path());
+        let files = all_files(&dir);
         let has = |x: &[u8]| {
             let mut all = files.values();
             all.any(|f| f.windows(x.len()).any(|w| w == x))
         };
         copies.iter().filter(|x| has(x)).count()
     };
-    assert!(!copies.is_empty());
+    assert!(copies.len() > 2, "{}", copies.len());
     assert_eq!(on_disk(), copies.len());
     // (Ten minutes after the clock leapt.)
     for ms in [4 * 24 * 3_600_000, 10 * 60_000] {
@@ -340,14 +347,9 @@ fn a_prepared_commit_that_was_set_aside_is_gone_from_the_disk() {
         later(&mut c, 60_000);
     }
     let aside = |c: &mut MemCommunity| {
-        let records = c.node("bob").unwrap().core.groups().engine().records();
-        let mut there: Vec<Vec<u8>> = Vec::new();
-        there.extend(
-            records
-                .into_iter()
-                .filter_map(|(k, v)| k.starts_with(b"a/").then_some(v)),
-        );
-        there
+        let mut all = c.node("bob").unwrap().core.groups().engine().records();
+        all.retain(|k, _| k.starts_with(b"a/") || k.starts_with(b"b/"));
+        all
     };
     assert!(aside(&mut c).is_empty());
     // Bob hears of what the owner did, and that counts for more.
@@ -359,26 +361,22 @@ fn a_prepared_commit_that_was_set_aside_is_gone_from_the_disk() {
     }
     later(&mut c, 1000);
     let kept = aside(&mut c);
-    assert_eq!(kept.len(), 1);
+    assert_eq!(kept.keys().filter(|k| k.starts_with(b"a/")).count(), 1);
     let dir = c.node("bob").unwrap().dir.clone();
-    // Not the record as a whole, but what it had prepared for the second
-    // Commit, the secrets of the next epoch with it: that was in the file
-    // before, in a copy under another name. (The secrets of the epoch
-    // before it stay: they are what was prepared for the first Commit, and
-    // that belongs to the one copy that is kept while Bob is alone.)
-    let mut d = pooch_wire::codec::Dec::new(&kept[0]);
-    d.array_of(3).unwrap();
-    let state = d.list(|d| {
-        d.array_of(2)?;
-        Ok((d.bytes()?.to_vec(), d.bytes()?.to_vec()))
-    });
-    let mut state = state.unwrap().into_iter();
-    let (_, prepared) = state.find(|(k, _)| k.starts_with(b"GroupState")).unwrap();
+    // What it had prepared for the second Commit, the secrets of the next
+    // epoch with it: that was in the file before, in a copy under another
+    // name. (The secrets of the epoch before it stay: they are what was
+    // prepared for the first Commit, and that belongs to the one copy that
+    // is kept while Bob is alone.)
+    let mut state = kept.iter().filter(|(k, _)| k.starts_with(b"b/"));
+    let (_, prepared) = state
+        .find(|(k, _)| k[2 + 32 + 32..].starts_with(b"GroupState"))
+        .unwrap();
     assert!(prepared.len() > 1000);
     let on_disk = || {
         let files = all_files(&dir);
         let mut all = files.values();
-        all.any(|f| f.windows(prepared.len()).any(|w| w == prepared))
+        all.any(|f| f.windows(prepared.len()).any(|w| *w == **prepared))
     };
     assert!(on_disk());
     let all = |c: &mut MemCommunity| c.node("bob").unwrap().core.groups().engine().records();

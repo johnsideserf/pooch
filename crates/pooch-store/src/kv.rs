@@ -31,34 +31,44 @@
 //! if something loosened it. Windows relies on the per-user data folder's
 //! ACLs, as for key files.
 //!
-//! The whole map is kept in memory: device state for one community is
-//! small (kilobytes to a few megabytes).
+//! The whole map is kept in memory, each value once: who reads or writes
+//! one shares it ([`Value`]). Besides that, reading and writing take no more
+//! than one record of the file at a time.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::StoreError;
 use crate::files::{Privacy, PrivacyCheck, check_private, make_private, replace, sync_dir};
-use crate::log::{RECORD_HEADER, Repair, frame_max, parse_max};
+use crate::log::{RECORD_HEADER, Repair, check};
 
 const MAGIC: &[u8; 8] = b"POOCHKV1";
 const TXN_VERSION: u8 = 1;
 /// The largest transaction accepted (a big group's ratchet tree fits many
 /// times over; anything larger is corruption).
 pub const MAX_TXN: usize = 64 << 20;
+/// A larger transaction isn't appended: the file is written anew then, in
+/// pieces. To append it, all of it has to be in memory a second time, in
+/// one piece.
+const MOST_AT_ONCE: usize = 16 << 20;
 /// Compaction packs this much into one record.
 const CHUNK: usize = 4 << 20;
 /// No compaction below this file size.
 const COMPACT_MIN: u64 = 1 << 20;
 
+/// A value. Whoever hands one over can go on using it: it is shared, and in
+/// memory only once.
+pub type Value = Arc<[u8]>;
+
 /// One change in a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KvOp {
     /// Sets `key` to `value`.
-    Put(Vec<u8>, Vec<u8>),
+    Put(Vec<u8>, Value),
     /// Removes `key` (a no-op if absent).
     Delete(Vec<u8>),
     /// Removes every key starting with the prefix.
@@ -70,12 +80,14 @@ pub enum KvOp {
 pub struct KvStore {
     path: PathBuf,
     file: File,
-    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    map: BTreeMap<Vec<u8>, Value>,
     file_len: u64,
     live: u64,
     /// The file was replaced and the new one couldn't be opened: nothing may
     /// be appended to `file`.
     replaced: bool,
+    /// The longest record put together so far, to write or to read it.
+    most: usize,
     /// The next compaction fails once it has replaced the file.
     #[cfg(test)]
     fail_once: bool,
@@ -88,8 +100,25 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn encode_txn(ops: &[KvOp]) -> Result<Vec<u8>, &'static str> {
-    let mut out = vec![TXN_VERSION];
+/// How long `op` is in a transaction.
+fn op_len(op: &KvOp) -> usize {
+    match op {
+        KvOp::Put(k, v) => k.len() + v.len() + 9,
+        KvOp::Delete(k) | KvOp::DeletePrefix(k) => k.len() + 5,
+    }
+}
+
+/// `ops` as one record of the file, in one piece of just the right size.
+fn encode_record(ops: &[KvOp]) -> Result<Vec<u8>, &'static str> {
+    let len = 1 + ops.iter().map(op_len).sum::<usize>();
+    if len > MAX_TXN {
+        return Err("record too large");
+    }
+    let len32 = u32::try_from(len).map_err(|_| "record too large")?;
+    let mut out = Vec::with_capacity(RECORD_HEADER + len);
+    out.extend_from_slice(&len32.to_le_bytes());
+    out.resize(RECORD_HEADER, 0);
+    out.push(TXN_VERSION);
     for op in ops {
         match op {
             KvOp::Put(k, v) => {
@@ -107,6 +136,8 @@ fn encode_txn(ops: &[KvOp]) -> Result<Vec<u8>, &'static str> {
             }
         }
     }
+    let sum = check(len32, &out[RECORD_HEADER..]);
+    out[4..RECORD_HEADER].copy_from_slice(&sum);
     Ok(out)
 }
 
@@ -119,11 +150,10 @@ fn take<'a>(data: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     Some(a)
 }
 
-fn take_bytes(data: &mut &[u8]) -> Option<Vec<u8>> {
+fn take_bytes<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     let mut len = [0u8; 4];
     len.copy_from_slice(take(data, 4)?);
-    let n = usize::try_from(u32::from_le_bytes(len)).ok()?;
-    take(data, n).map(<[u8]>::to_vec)
+    take(data, usize::try_from(u32::from_le_bytes(len)).ok()?)
 }
 
 fn decode_txn(mut data: &[u8]) -> Option<Vec<KvOp>> {
@@ -134,15 +164,45 @@ fn decode_txn(mut data: &[u8]) -> Option<Vec<KvOp>> {
     let mut ops = Vec::new();
     while !d.is_empty() {
         let tag = take(d, 1)?[0];
-        let k = take_bytes(d)?;
+        let k = take_bytes(d)?.to_vec();
         ops.push(match tag {
-            0 => KvOp::Put(k, take_bytes(d)?),
+            0 => KvOp::Put(k, take_bytes(d)?.into()),
             1 => KvOp::Delete(k),
             2 => KvOp::DeletePrefix(k),
             _ => return None,
         });
     }
     Some(ops)
+}
+
+/// The next record of a file of which `rest` bytes are left: its
+/// transaction. `Ok(Err(..))` says why there is no good one.
+fn next_record(
+    file: &mut impl Read,
+    rest: u64,
+) -> std::io::Result<Result<(Vec<KvOp>, usize), &'static str>> {
+    if rest < RECORD_HEADER as u64 {
+        return Ok(Err("incomplete record header"));
+    }
+    let mut head = [0u8; RECORD_HEADER];
+    file.read_exact(&mut head)?;
+    let mut len = [0u8; 4];
+    len.copy_from_slice(&head[..4]);
+    let len32 = u32::from_le_bytes(len);
+    let len = usize::try_from(len32).unwrap_or(usize::MAX);
+    if len > MAX_TXN {
+        return Ok(Err("impossible record length"));
+    }
+    if rest - (RECORD_HEADER as u64) < len as u64 {
+        return Ok(Err("incomplete record"));
+    }
+    let mut body = vec![0; len];
+    file.read_exact(&mut body)?;
+    if head[4..] != check(len32, &body) {
+        return Ok(Err("checksum mismatch"));
+    }
+    let ops = decode_txn(&body).ok_or("unreadable transaction");
+    Ok(ops.map(|ops| (ops, len)))
 }
 
 fn size(k: &[u8], v: &[u8]) -> u64 {
@@ -169,18 +229,26 @@ impl KvStore {
         if existed && let Ok(PrivacyCheck::Exposed(_)) = check_private(path) {
             make_private(path)?;
         }
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)
+        let len = file
+            .metadata()
+            .map_err(|e| StoreError::io(path, "read", e))?
+            .len();
+        let mut magic = Vec::new();
+        Read::by_ref(&mut file)
+            .take(MAGIC.len() as u64)
+            .read_to_end(&mut magic)
             .map_err(|e| StoreError::io(path, "read", e))?;
         let mut repair = None;
         let mut map = BTreeMap::new();
-        if data.len() < MAGIC.len() {
-            if !data.is_empty() && !MAGIC.starts_with(&data) {
+        let mut kept = MAGIC.len() as u64;
+        let mut most = 0;
+        if magic.len() < MAGIC.len() {
+            if !magic.is_empty() && !MAGIC.starts_with(&magic) {
                 return Err(StoreError::NotAPoochLog(path.to_path_buf()));
             }
-            if !data.is_empty() {
+            if !magic.is_empty() {
                 repair = Some(Repair {
-                    dropped_bytes: data.len() as u64,
+                    dropped_bytes: magic.len() as u64,
                     kept_records: 0,
                     reason: "incomplete file header",
                 });
@@ -196,36 +264,41 @@ impl KvStore {
             if !existed && let Some(dir) = path.parent() {
                 sync_dir(dir)?;
             }
-            data = MAGIC.to_vec();
         } else {
-            if &data[..MAGIC.len()] != MAGIC {
+            if magic != MAGIC {
                 return Err(StoreError::NotAPoochLog(path.to_path_buf()));
             }
-            let (records, good, why) = parse_max(&data[MAGIC.len()..], MAX_TXN);
-            let mut kept = MAGIC.len();
-            let mut stop = why;
-            let mut applied = 0;
-            for r in &records {
-                let Some(ops) = decode_txn(r) else {
-                    stop = Some("unreadable transaction");
-                    break;
-                };
-                apply(&mut map, ops);
-                kept += RECORD_HEADER + r.len();
-                applied += 1;
+            // One record after the other: the file can be several times as
+            // long as what is live.
+            let mut records = 0;
+            let mut stop = None;
+            let mut from = BufReader::new(&mut file);
+            while kept < len {
+                let next = next_record(&mut from, len - kept)
+                    .map_err(|e| StoreError::io(path, "read", e))?;
+                match next {
+                    Ok((ops, size)) => {
+                        apply(&mut map, ops);
+                        kept += (RECORD_HEADER + size) as u64;
+                        most = most.max(RECORD_HEADER + size);
+                        records += 1;
+                    }
+                    Err(why) => {
+                        stop = Some(why);
+                        break;
+                    }
+                }
             }
-            debug_assert!(kept <= MAGIC.len() + good);
             if let Some(reason) = stop {
-                file.set_len(kept as u64)
+                file.set_len(kept)
                     .map_err(|e| StoreError::io(path, "repair", e))?;
                 file.sync_all()
                     .map_err(|e| StoreError::io(path, "flush", e))?;
                 repair = Some(Repair {
-                    dropped_bytes: (data.len() - kept) as u64,
-                    kept_records: applied,
+                    dropped_bytes: len - kept,
+                    kept_records: records,
                     reason,
                 });
-                data.truncate(kept);
             }
         }
         file.seek(SeekFrom::End(0))
@@ -236,9 +309,10 @@ impl KvStore {
                 path: path.to_path_buf(),
                 file,
                 map,
-                file_len: data.len() as u64,
+                file_len: kept,
                 live,
                 replaced: false,
+                most,
                 #[cfg(test)]
                 fail_once: false,
             },
@@ -253,11 +327,11 @@ impl KvStore {
 
     /// The value at `key`.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.map.get(key).map(Vec::as_slice)
+        self.map.get(key).map(|v| &v[..])
     }
 
     /// Every key and value, sorted by key.
-    pub fn map(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
+    pub fn map(&self) -> &BTreeMap<Vec<u8>, Value> {
         &self.map
     }
 
@@ -266,7 +340,7 @@ impl KvStore {
         self.map
             .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
             .take_while(move |(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .map(|(k, v)| (k.as_slice(), &v[..]))
     }
 
     /// True if the store holds nothing.
@@ -276,19 +350,18 @@ impl KvStore {
 
     /// Applies `ops` as one transaction. On `Ok` they survive a crash; on
     /// `Err` none of them took effect, in memory or (after a restart) on
-    /// disk. If they are too large for one record, the file is written anew
+    /// disk. If there is much to write, the file is written anew
     /// ([`KvStore::commit_and_compact`]).
     pub fn commit(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
         if ops.is_empty() {
             return Ok(());
         }
-        let txn = encode_txn(&ops).map_err(|what| self.corrupt(what))?;
-        if self.replaced || txn.len() > MAX_TXN {
-            drop(txn);
+        let len: usize = ops.iter().map(op_len).sum();
+        if self.replaced || len > MOST_AT_ONCE {
             return self.commit_and_compact(ops);
         }
-        let mut buf = Vec::with_capacity(txn.len() + RECORD_HEADER);
-        frame_max(&txn, MAX_TXN, &mut buf).map_err(|what| self.corrupt(what))?;
+        let buf = encode_record(&ops).map_err(|what| self.corrupt(what))?;
+        self.most = self.most.max(buf.len());
         let written = self
             .file
             .write_all(&buf)
@@ -310,8 +383,7 @@ impl KvStore {
     }
 
     /// Writes the file anew if it is more than `times` as long as what is
-    /// live. That happens by itself at four times. A file that is large is
-    /// read as a whole when it is opened, so a smaller number saves memory.
+    /// live. That happens by itself at four times.
     /// If it fails, nothing is lost: everything committed is on the disk.
     pub fn compact_over(&mut self, times: u64) -> Result<(), StoreError> {
         if self.file_len > COMPACT_MIN && self.file_len > times * self.live {
@@ -336,29 +408,38 @@ impl KvStore {
         Ok(())
     }
 
-    /// Rewrites the file with only the live data (atomically).
+    /// Rewrites the file with only the live data (atomically), a few
+    /// megabytes at a time.
     pub fn compact(&mut self) -> Result<(), StoreError> {
-        let mut out = MAGIC.to_vec();
-        let mut chunk: Vec<KvOp> = Vec::new();
-        let mut chunk_len = 0usize;
-        let flush = |chunk: &mut Vec<KvOp>, out: &mut Vec<u8>| -> Result<(), &'static str> {
-            if !chunk.is_empty() {
-                let txn = encode_txn(chunk)?;
-                frame_max(&txn, MAX_TXN, out)?;
-                chunk.clear();
+        let mut written = MAGIC.len();
+        let mut most = self.most;
+        let map = &self.map;
+        replace(&self.path, Privacy::OwnerOnly, |file| {
+            file.write_all(MAGIC)?;
+            let mut flush = |chunk: &mut Vec<KvOp>| {
+                if !chunk.is_empty() {
+                    let record = encode_record(chunk).map_err(std::io::Error::other)?;
+                    file.write_all(&record)?;
+                    written += record.len();
+                    most = most.max(record.len());
+                    chunk.clear();
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let mut chunk: Vec<KvOp> = Vec::new();
+            let mut chunk_len = 0usize;
+            for (k, v) in map {
+                let op = KvOp::Put(k.clone(), v.clone());
+                if chunk_len + op_len(&op) > CHUNK {
+                    flush(&mut chunk)?;
+                    chunk_len = 0;
+                }
+                chunk_len += op_len(&op);
+                chunk.push(op);
             }
-            Ok(())
-        };
-        for (k, v) in &self.map {
-            if chunk_len + k.len() + v.len() > CHUNK {
-                flush(&mut chunk, &mut out).map_err(|w| self.corrupt(w))?;
-                chunk_len = 0;
-            }
-            chunk_len += k.len() + v.len() + 9;
-            chunk.push(KvOp::Put(k.clone(), v.clone()));
-        }
-        flush(&mut chunk, &mut out).map_err(|w| self.corrupt(w))?;
-        replace(&self.path, &out, Privacy::OwnerOnly)?;
+            flush(&mut chunk)
+        })?;
+        self.most = most;
         // From here on `self.file` is the old one, which has no name.
         self.replaced = true;
         #[cfg(test)]
@@ -372,8 +453,15 @@ impl KvStore {
             .map_err(|e| StoreError::io(&self.path, "seek in", e))?;
         self.file = file;
         self.replaced = false;
-        self.file_len = out.len() as u64;
+        self.file_len = written as u64;
         Ok(())
+    }
+
+    /// The longest record put together so far, to write or to read it
+    /// (tests).
+    #[doc(hidden)]
+    pub fn most_at_once(&self) -> usize {
+        self.most
     }
 
     /// Bytes in the file now (for tests and doctor).
@@ -389,7 +477,7 @@ impl KvStore {
     }
 }
 
-fn apply(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
+fn apply(map: &mut BTreeMap<Vec<u8>, Value>, ops: Vec<KvOp>) {
     for op in ops {
         match op {
             KvOp::Put(k, v) => {
@@ -414,7 +502,7 @@ fn apply(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
 
 /// Applies `ops` to a plain map, as [`KvStore::commit`] would (for
 /// callers that keep a copy).
-pub fn apply_ops(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
+pub fn apply_ops(map: &mut BTreeMap<Vec<u8>, Value>, ops: Vec<KvOp>) {
     apply(map, ops);
 }
 
@@ -427,7 +515,7 @@ mod tests {
     fn a_file_is_written_anew_when_asked() {
         let (_d, p) = scratch();
         let (mut kv, _) = KvStore::open(&p).unwrap();
-        let value = |n: u8| vec![n; 1 << 20];
+        let value = |n: u8| Value::from(vec![n; 1 << 20]);
         for n in 0..3 {
             kv.commit(vec![KvOp::Put(b"a".to_vec(), value(n))]).unwrap();
         }
@@ -440,8 +528,73 @@ mod tests {
         assert_eq!(kv.map()[&b"a"[..]], value(2));
     }
 
+    /// However much there is, no more than a few megabytes of it are put
+    /// together at once to write or to read it: what is in memory is there
+    /// already, once.
+    #[test]
+    fn saving_and_opening_take_little_besides_the_values() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        let values = |round: u8| {
+            let put = |i: u8| KvOp::Put(vec![i], vec![round; 1 << 20].into());
+            (0..40).map(put).collect::<Vec<_>>()
+        };
+        kv.commit(values(1)).unwrap();
+        kv.commit(vec![KvOp::Put(vec![7], vec![2; 1 << 20].into())])
+            .unwrap();
+        kv.commit_and_compact(values(3)).unwrap();
+        kv.compact().unwrap();
+        assert!(kv.most_at_once() <= MOST_AT_ONCE + 100, "writing");
+        drop(kv);
+        let (kv, _) = KvStore::open(&p).unwrap();
+        assert!(kv.most_at_once() <= MOST_AT_ONCE + 100, "reading");
+        assert_eq!(kv.map().len(), 40);
+        assert!(kv.map().values().all(|v| v[..] == [3; 1 << 20]));
+    }
+
+    /// One wrong byte, wherever it is in the last record: what was saved
+    /// before it is there, and nothing of that record.
+    #[test]
+    fn a_damaged_record_is_never_believed() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.commit(vec![put("a", "1")]).unwrap();
+        let good = std::fs::metadata(&p).unwrap().len() as usize;
+        kv.commit(vec![put("b", "secret")]).unwrap();
+        drop(kv);
+        let whole = std::fs::read(&p).unwrap();
+        for i in good..whole.len() {
+            let mut bad = whole.clone();
+            bad[i] ^= 1;
+            std::fs::write(&p, bad).unwrap();
+            let (kv, repair) = KvStore::open(&p).unwrap();
+            assert_eq!(kv.map().len(), 1, "byte {i}");
+            assert_eq!(kv.get(b"a"), Some(&b"1"[..]));
+            let repair = repair.unwrap();
+            assert_eq!(repair.kept_records, 1);
+            assert_eq!(repair.dropped_bytes, (whole.len() - good) as u64);
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), good as u64);
+        }
+    }
+
+    /// What somebody hands over is shared with them, not copied.
+    #[test]
+    fn a_value_is_held_once() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        let v: Value = vec![1; 1000].into();
+        kv.commit(vec![KvOp::Put(b"a".to_vec(), v.clone())])
+            .unwrap();
+        kv.compact().unwrap();
+        kv.commit_and_compact(vec![put("b", "1")]).unwrap();
+        assert!(Arc::ptr_eq(&v, &kv.map()[&b"a"[..]]));
+        // And is gone when nobody needs it any more.
+        kv.commit(vec![KvOp::Delete(b"a".to_vec())]).unwrap();
+        assert_eq!(Arc::strong_count(&v), 1);
+    }
+
     fn put(k: &str, v: &str) -> KvOp {
-        KvOp::Put(k.as_bytes().to_vec(), v.as_bytes().to_vec())
+        KvOp::Put(k.as_bytes().to_vec(), v.as_bytes().into())
     }
 
     fn scratch() -> (tempfile::TempDir, PathBuf) {
@@ -557,7 +710,7 @@ mod tests {
         let (_d, p) = scratch();
         let (mut kv, _) = KvStore::open(&p).unwrap();
         kv.commit(vec![put("old", "1"), put("stays", "2")]).unwrap();
-        let big = vec![7; 4 << 20];
+        let big = Value::from(vec![7; 4 << 20]);
         let name = |i: usize| format!("big/{i:02}").into_bytes();
         let n = MAX_TXN / big.len() + 1;
         let mut ops = vec![KvOp::Delete(b"old".to_vec())];
@@ -614,7 +767,7 @@ mod tests {
                 // When asked to keep the file short.
                 2 => {
                     for _ in 0..3 {
-                        let big = vec![7; COMPACT_MIN as usize / 2];
+                        let big = vec![7; COMPACT_MIN as usize / 2].into();
                         kv.commit(vec![KvOp::Put(b"big".to_vec(), big)]).unwrap();
                     }
                     assert!(kv.compact_over(2).is_err());
@@ -624,7 +777,7 @@ mod tests {
                 // that isn't a failure.
                 _ => {
                     for _ in 0..5 {
-                        let big = vec![7; COMPACT_MIN as usize / 4];
+                        let big = vec![7; COMPACT_MIN as usize / 4].into();
                         kv.commit(vec![KvOp::Put(b"big".to_vec(), big)]).unwrap();
                     }
                     kv.commit(vec![KvOp::Delete(b"big".to_vec())]).unwrap();
@@ -677,7 +830,7 @@ mod tests {
         }
         // A well-framed record whose transaction is not readable.
         let mut data = std::fs::read(&p).unwrap();
-        frame_max(&[9, 9, 9], MAX_TXN, &mut data).unwrap();
+        crate::log::frame_max(&[9, 9, 9], MAX_TXN, &mut data).unwrap();
         std::fs::write(&p, &data).unwrap();
         let (kv, r) = KvStore::open(&p).unwrap();
         assert_eq!(kv.get(b"a"), Some(&b"1"[..]));

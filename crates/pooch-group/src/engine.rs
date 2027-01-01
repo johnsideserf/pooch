@@ -2971,6 +2971,27 @@ impl Engine {
         self.kept.held() + names.sum::<usize>()
     }
 
+    /// Where in memory the saved values of this engine's groups are, and how
+    /// long each is (tests: to count those that are held once only once).
+    #[doc(hidden)]
+    pub fn addresses(&self) -> BTreeMap<usize, usize> {
+        let copies = self.groups.values().flat_map(|l| l.snapshots.values());
+        let copies = copies.chain(self.aside.values()).map(|s| s.map.clone());
+        let live = self.groups.values().map(|l| l.storage.snapshot());
+        // (All at the same time, so that no address comes twice by chance.)
+        let all: Vec<StoreMap> = copies.chain(live).collect();
+        let all = all.iter().flat_map(StoreMap::values);
+        all.map(|v| (v.as_ptr() as usize, v.len())).collect()
+    }
+
+    /// The slots for which this device has a copy of the group (tests).
+    #[doc(hidden)]
+    pub fn copies(&self, kind: GroupKind) -> Vec<usize> {
+        let l = self.groups.get(&kind.group_ref(&self.community));
+        l.map(|l| l.snapshots.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// How often this engine has worked out an old state of the community
     /// (tests).
     #[doc(hidden)]
