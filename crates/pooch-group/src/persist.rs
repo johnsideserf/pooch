@@ -22,7 +22,11 @@
 //! i/<entry:32>              a Commit found invalid (empty)
 //! l/<entry:32>              a Commit that this device can't check: 1 if it looks right, or 0
 //! d/<entry:32>              a history grant already opened (empty)
+//! t                         how much time has passed (see the `clock` module):
+//!                           [count, last, [[last, count]...], leap / null],
+//!                           leap = [since, the same from before it]
 //!
+//! taken_at, created_at and orphaned_at are in the time of `t`.
 //! pending = [epoch, prev / null, commit, welcome / null]
 //! kind    = [1, channel] / [2, dm]
 //! ```
@@ -41,6 +45,7 @@ use pooch_wire::codec::{Dec, Enc};
 use pooch_wire::{EntryId, Hash, WireError};
 
 use crate::GroupError;
+use crate::clock::Clock;
 use crate::engine::{Config, Engine, Local, MyKp, Pending, SecretRec, Snap};
 use crate::ids::GroupKind;
 use crate::storage::{Changes, MlsStorage, StoreMap};
@@ -239,6 +244,11 @@ impl Engine {
                 .u64(k.out);
         }
         r.insert(b"p".to_vec(), e.into_bytes());
+        if self.clock_saved != Clock::default() {
+            let mut e = Enc::new();
+            self.clock_saved.encode(&mut e);
+            r.insert(b"t".to_vec(), e.into_bytes());
+        }
         for (g, l) in &self.groups {
             let mut e = Enc::new();
             e.array(4);
@@ -439,6 +449,12 @@ impl Engine {
             d.finish().map_err(bad)?;
         }
         e.kp_store = MlsStorage::loaded(under(records, b"k/"));
+        if let Some(b) = records.get(&b"t"[..]) {
+            let mut d = Dec::new(b);
+            e.clock_saved = Clock::decode(&mut d).map_err(bad)?;
+            d.finish().map_err(bad)?;
+            e.clock = e.clock_saved.clone();
+        }
 
         for (k, v) in records.range(b"g/".to_vec()..) {
             if !k.starts_with(b"g/") {
@@ -534,8 +550,14 @@ impl Engine {
         for k in under(records, b"i/").keys() {
             e.invalid.insert(hash_of(k).map_err(bad)?);
         }
+        // (One that can't be read is asked again, and the next save deletes
+        // it.)
+        let mut bad_looks = Records::new();
         for (k, v) in under(records, b"l/") {
-            e.looks.insert(hash_of(&k).map_err(bad)?, v == [1]);
+            match (hash_of(&k), v.as_slice()) {
+                (Ok(id), [right @ (0 | 1)]) => drop(e.looks.insert(id, *right == 1)),
+                _ => drop(bad_looks.insert(prefixed(b"l/", &k), v)),
+            }
         }
         for k in under(records, b"d/").keys() {
             e.done_grants.insert(hash_of(k).map_err(bad)?);
@@ -544,8 +566,10 @@ impl Engine {
         // it reached anyone, `step` publishes the same one again. Without
         // it nobody could ever add this device (spike 10).
         e.dirty = false;
+        let mut small = e.small_records();
+        small.extend(bad_looks);
         e.disk = DiskState {
-            small: e.small_records(),
+            small,
             groups: e.groups.keys().copied().collect(),
             snaps: e.snap_ids(),
             aside,
@@ -595,6 +619,30 @@ mod tests {
         assert_eq!(group_key(&g, b"m").len(), 2 + 32 + 2);
         assert!(snap_key(&g, 3).starts_with(&group_prefix(&g)));
         assert_eq!(&snap_key(&g, 3)[35..37], b"n/");
+    }
+
+    /// What a device remembers of a Commit is asked again if the record can't
+    /// be read. Then the bad one goes.
+    #[test]
+    fn a_bad_record_of_an_answer_is_asked_again() {
+        let id = |n: u8| Hash([n; 32]);
+        let key = pooch_crypto::SigningKey::from_seed([1; 32]);
+        let e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
+        let mut records = e.records();
+        records.insert(prefixed(b"l/", &id(3).0), vec![1]);
+        records.insert(prefixed(b"l/", &id(4).0), vec![0]);
+        let bad = [
+            (prefixed(b"l/", &[5; 7]), vec![1]),
+            (prefixed(b"l/", &id(6).0), vec![7]),
+            (prefixed(b"l/", &id(7).0), vec![]),
+        ];
+        records.extend(bad.clone());
+        let mut e = Engine::from_records(&records, Config::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.looks, BTreeMap::from([(id(3), true), (id(4), false)]));
+        let gone = bad.map(|(k, _)| KvOp::Delete(k));
+        assert_eq!(e.take_changes(), gone);
     }
 
     /// What is set aside is only for a rare case. If it can't be read, the

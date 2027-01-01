@@ -296,7 +296,8 @@ fn however_long_ago_it_was_made() {
     read_once(&b.sim, &ALL, &BEFORE);
 }
 
-/// What is set aside is there for 72 hours and then gone. It holds no
+/// What is set aside is there for 72 hours and then gone: at once if the app
+/// runs, and ten minutes later if the clock has just leapt. It holds no
 /// private key of a key package.
 #[test]
 fn what_is_set_aside_is_gone_in_time() {
@@ -321,7 +322,7 @@ fn what_is_set_aside_is_gone_in_time() {
         assert!(has_key(&records[&b"p"[..]], private), "a bad search");
         assert!(!has_key(&there[0].1, private));
     }
-    b.sim.skip_clock(FORK_WINDOW_MS - 60_000);
+    b.sim.pass_time(FORK_WINDOW_MS - 60_000);
     b.sim.run(30);
     assert!(bobs_aside(&b) == there);
     b.sim.skip_clock(60_000);
@@ -628,13 +629,247 @@ fn a_clock_that_was_ahead_keeps_nothing_longer() {
     assert_eq!(aside(&e).len(), 1);
     assert_eq!(e.secret_count().1, 1, "of the branch that Bob left");
     e.step(store, key, now);
-    e.step(store, key, now + FORK_WINDOW_MS - 1000);
+    e.step(store, key, now + FORK_WINDOW_MS - 2 * BELIEVED);
+    e.step(store, key, now + FORK_WINDOW_MS - BELIEVED);
     assert_eq!(aside(&e).len(), 1, "not too early either");
-    e.step(store, key, now + FORK_WINDOW_MS);
+    e.step(store, key, now + FORK_WINDOW_MS - 1000);
+    e.step(store, key, now + FORK_WINDOW_MS - 1000 + BELIEVED);
     assert!(aside(&e).is_empty());
     // (He wrote something there, so these stay for four weeks.)
     e.step(store, key, now + 28 * 24 * 3_600_000);
+    e.step(store, key, now + 28 * 24 * 3_600_000 + BELIEVED);
     assert_eq!(e.secret_count().1, 0);
+}
+
+/// How long an app waits before it believes a clock that leapt ahead.
+const BELIEVED: u64 = 10 * 60_000;
+
+/// Bob's app has just gone back: what it set aside, the secret of the branch
+/// that it left and its copies are there. Then its clock shows each of
+/// `clock` (ms from now), with a start of the app after each if `restarts`.
+/// All must still be there. It goes when 72 hours have passed.
+fn nothing_goes_too_early(seed: u64, clock: &[i64], restarts: bool) {
+    let mut b = before(seed, false);
+    let load = |r: &Records| {
+        let e = Engine::from_records(r, Config::default());
+        e.unwrap().unwrap()
+    };
+    let mut e = load(&b.sim.engine("bob").unwrap().records());
+    hand_over(&mut b.sim, "owner", "bob");
+    let key = b.sim.author("bob").unwrap().key();
+    let store = b.sim.store("bob").unwrap();
+    let now = T0 + b.sim.now() * 1000;
+    e.step(store, key, now);
+    let there = |e: &Engine| (aside(e).len(), e.secret_count().1, copies(e));
+    let first = there(&e);
+    assert!(first.0 == 1 && first.1 == 1 && first.2 > 0, "{first:?}");
+    for ms in clock {
+        if restarts {
+            e = load(&e.records());
+        }
+        e.step(store, key, now.saturating_add_signed(*ms));
+        assert_eq!(there(&e), first, "{clock:?}, at {ms}");
+    }
+    if restarts {
+        e = load(&e.records());
+    }
+    e.step(store, key, now + FORK_WINDOW_MS - 1000);
+    assert_eq!(there(&e), first, "{clock:?}, before the 72 hours are over");
+    e.step(store, key, now + FORK_WINDOW_MS);
+    e.step(store, key, now + FORK_WINDOW_MS + BELIEVED);
+    assert!(aside(&e).is_empty(), "{clock:?}, afterwards");
+    // (He wrote something there, so these stay for four weeks.)
+    e.step(store, key, now + 28 * 24 * 3_600_000);
+    e.step(store, key, now + 28 * 24 * 3_600_000 + BELIEVED);
+    assert_eq!(e.secret_count().1, 0, "{clock:?}, afterwards");
+}
+
+/// The computer starts with a clock that is years behind, and is put right a
+/// moment later, or after some days.
+#[test]
+fn a_clock_that_was_behind_deletes_nothing() {
+    let long = -10 * YEAR as i64;
+    let day = 24 * 3_600_000;
+    for (seed, restarts) in [(9330, false), (9331, true)] {
+        nothing_goes_too_early(seed, &[long, 1000], restarts);
+        let days: Vec<i64> = (0..=40).map(|h| long + h * day / 20).collect();
+        let days = [&days[..], &[2 * day, 2 * day + BELIEVED as i64]].concat();
+        nothing_goes_too_early(seed, &days, restarts);
+    }
+}
+
+/// It is a year ahead for a moment.
+#[test]
+fn a_clock_that_is_ahead_for_a_moment_deletes_nothing() {
+    let long = YEAR as i64;
+    for (seed, restarts) in [(9332, false), (9333, true)] {
+        nothing_goes_too_early(seed, &[long, 1000], restarts);
+        nothing_goes_too_early(seed, &[long, long + 60_000, 61_000], restarts);
+    }
+}
+
+/// It jumps to and fro.
+#[test]
+fn a_clock_that_jumps_to_and_fro_deletes_nothing() {
+    let (long, min) = (YEAR as i64, 60_000);
+    let mut clock = Vec::new();
+    for i in 0..30 {
+        clock.extend([i * min, -long * (1 + i % 3), i * min + 9000, long, -long]);
+        clock.extend([-long + 20 * min, -2 * long, i * min + 20_000]);
+    }
+    for (seed, restarts) in [(9334, false), (9335, true)] {
+        nothing_goes_too_early(seed, &clock, restarts);
+    }
+}
+
+/// It was ahead for long when the app went back, then right, then behind for
+/// a moment. What was kept since then doesn't go because of that either, and
+/// is gone when 72 hours have passed since the clock was right.
+#[test]
+fn a_clock_that_was_ahead_and_then_behind_deletes_nothing() {
+    for restarts in [false, true] {
+        let mut b = before(9336, false);
+        let load = |r: &Records| {
+            let e = Engine::from_records(r, Config::default());
+            e.unwrap().unwrap()
+        };
+        let mut e = load(&b.sim.engine("bob").unwrap().records());
+        hand_over(&mut b.sim, "owner", "bob");
+        let key = b.sim.author("bob").unwrap().key();
+        let store = b.sim.store("bob").unwrap();
+        let now = T0 + b.sim.now() * 1000;
+        let min = 60_000;
+        for at in [
+            now + YEAR,
+            now + YEAR + BELIEVED,
+            now,
+            now + BELIEVED,
+            now - 10 * YEAR,
+            now - 10 * YEAR + BELIEVED,
+            now + 30 * min,
+            now + 45 * min,
+        ] {
+            e.step(store, key, at);
+            assert_eq!(aside(&e).len(), 1, "restarts: {restarts}");
+            if restarts {
+                e = load(&e.records());
+            }
+        }
+        e.step(store, key, now + FORK_WINDOW_MS + BELIEVED);
+        e.step(store, key, now + FORK_WINDOW_MS + 2 * BELIEVED);
+        assert!(aside(&e).is_empty(), "restarts: {restarts}");
+    }
+}
+
+/// Bob's app goes back most of an hour after its last save, and is closed.
+/// When it is opened the clock is behind for a moment. The app still knows
+/// when it went back.
+#[test]
+fn when_it_was_is_saved_with_what_is_kept() {
+    let mut b = before(9342, false);
+    let load = |r: &Records| {
+        let e = Engine::from_records(r, Config::default());
+        e.unwrap().unwrap()
+    };
+    let mut e = load(&b.sim.engine("bob").unwrap().records());
+    let now = T0 + b.sim.now() * 1000;
+    let step = |b: &Before, e: &mut Engine, at: u64| {
+        let key = b.sim.author("bob").unwrap().key();
+        e.step(b.sim.store("bob").unwrap(), key, at);
+    };
+    for i in 0..5 {
+        step(&b, &mut e, now + i * BELIEVED);
+    }
+    hand_over(&mut b.sim, "owner", "bob");
+    let back = now + 5 * BELIEVED;
+    step(&b, &mut e, back);
+    assert_eq!(aside(&e).len(), 1);
+    e = load(&e.records());
+    for at in [
+        now - YEAR,
+        back + 1000,
+        back + FORK_WINDOW_MS - BELIEVED - 60_000,
+        back + FORK_WINDOW_MS - 60_000,
+    ] {
+        step(&b, &mut e, at);
+        assert_eq!(aside(&e).len(), 1);
+    }
+}
+
+/// Bob opens his app for a moment once a day only. So its clock leaps each
+/// time, and what is kept for 72 hours goes all the same.
+#[test]
+fn an_app_that_is_open_for_a_moment_a_day_deletes_too() {
+    let mut b = before(9337, false);
+    go_back(&mut b);
+    let mut records = b.sim.engine("bob").unwrap().records();
+    let key = b.sim.author("bob").unwrap().key();
+    let store = b.sim.store("bob").unwrap();
+    let now = T0 + b.sim.now() * 1000;
+    for day in 1..=4 {
+        let e = Engine::from_records(&records, Config::default());
+        let mut e = e.unwrap().unwrap();
+        e.step(store, key, now + day * 25 * 3_600_000);
+        e.step(store, key, now + day * 25 * 3_600_000 + 60_000);
+        records = e.records();
+    }
+    let e = Engine::from_records(&records, Config::default());
+    assert!(aside(&e.unwrap().unwrap()).is_empty());
+}
+
+/// Copies from before each Commit: neither a clock that is behind for a
+/// moment nor one that is ahead makes them go.
+#[test]
+fn old_copies_do_not_go_too_early_either() {
+    for (seed, wrong) in [(9338, -10 * YEAR as i64), (9339, YEAR as i64)] {
+        let mut b = before(seed, true);
+        b.sim.heal();
+        settle(&mut b.sim);
+        let kept = |b: &Before| copies(b.sim.engine("carl").unwrap());
+        let first = kept(&b);
+        assert!(first > 0);
+        for ms in [wrong, 0, wrong, 0] {
+            b.sim.set_clock_ahead("carl", ms).unwrap();
+            b.sim.run(5);
+            assert_eq!(kept(&b), first, "{wrong}");
+        }
+        b.sim.pass_time(FORK_WINDOW_MS);
+        b.sim.run(5);
+        assert_eq!(kept(&b), 0, "{wrong}");
+    }
+}
+
+/// Bob is alone, and his clock is a year ahead for a moment: when his app
+/// begins to wait for whoever comes before him, or when it makes a Commit.
+/// Once the clock is right, he waits some seconds and not a year, and the
+/// keys are renewed a week later.
+#[test]
+fn a_clock_that_was_ahead_holds_up_nothing() {
+    for (seed, whole) in [(9341, true), (9340, false)] {
+        let mut sim = SimBuilder::new(seed)
+            .mls()
+            .member("alice", Role::Member)
+            .member("bob", Role::Admin)
+            .member("eve", Role::Member)
+            .build();
+        settle(&mut sim);
+        sim.partition(&[&["owner", "server", "alice", "eve"], &["bob"]])
+            .unwrap();
+        let start = chain(&sim, "bob").len();
+        sim.set_clock_ahead("bob", YEAR as i64).unwrap();
+        sim.ban("bob", "eve").unwrap();
+        sim.run(2);
+        assert_eq!(chain(&sim, "bob").len(), start);
+        while whole && chain(&sim, "bob").len() == start {
+            sim.step();
+        }
+        sim.set_clock_ahead("bob", 0).unwrap();
+        sim.run(60);
+        assert_eq!(chain(&sim, "bob").len(), start + 1, "whole: {whole}");
+        sim.pass_time(8 * 24 * 3_600_000);
+        sim.run(60);
+        assert_eq!(chain(&sim, "bob").len(), start + 2, "whole: {whole}");
+    }
 }
 
 /// The same for the copies from before each Commit, which every app has.
@@ -649,7 +884,7 @@ fn old_copies_go_in_time_although_the_clock_was_ahead() {
     b.sim.set_clock_ahead("carl", 0).unwrap();
     b.sim.run(5);
     assert!(kept(&b) > 0, "not at once");
-    b.sim.skip_clock(FORK_WINDOW_MS);
+    b.sim.pass_time(FORK_WINDOW_MS);
     b.sim.run(5);
     assert_eq!(kept(&b), 0);
 }
@@ -667,26 +902,26 @@ fn going_back_writes_the_file_anew() {
     assert!(app.engine.take_forgot_key());
 }
 
-/// Bob's computer was off for a month. What is set aside goes when his app
-/// is opened, in its first step.
+/// Bob's computer was off for a month. What is set aside goes ten minutes
+/// after his app is opened: its clock may be wrong and be put right.
 #[test]
-fn what_is_set_aside_goes_when_a_closed_app_starts() {
+fn what_is_set_aside_goes_soon_after_a_closed_app_starts() {
     let mut b = before(9326, false);
     go_back(&mut b);
     assert_eq!(bobs_aside(&b).len(), 1);
-    b.sim.skip_clock(30 * 24 * 3_600_000);
     let records = b.sim.engine("bob").unwrap().records();
     let mut e = Engine::from_records(&records, Config::default())
         .unwrap()
         .unwrap();
     assert_eq!(aside(&e).len(), 1);
     let key = b.sim.author("bob").unwrap().key();
-    let month = 30 * 24 * 3_600_000;
-    e.step(
-        b.sim.store("bob").unwrap(),
-        key,
-        T0 + b.sim.now() * 1000 + month,
-    );
+    let store = b.sim.store("bob").unwrap();
+    let start = T0 + b.sim.now() * 1000 + 30 * 24 * 3_600_000;
+    e.step(store, key, start);
+    e.take_forgot_key();
+    e.step(store, key, start + 9 * 60_000);
+    assert_eq!(aside(&e).len(), 1);
+    e.step(store, key, start + 10 * 60_000);
     assert!(aside(&e).is_empty());
     assert!(e.take_forgot_key());
 }
@@ -702,6 +937,7 @@ fn the_file_is_written_anew_when_it_goes() {
     let store = sim.store("owner").unwrap();
     // (It was given up in that time. All else is older.)
     let now = T0 + sim.now() * 1000 + FORK_WINDOW_MS;
+    e.step(store, key, now - (GIVEN_UP_S + 1) * 1000 - BELIEVED);
     e.step(store, key, now - (GIVEN_UP_S + 1) * 1000);
     e.take_forgot_key();
     assert_eq!(aside(&e).len(), 1);

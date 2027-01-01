@@ -59,6 +59,7 @@ use pooch_wire::file::FileRefs;
 use pooch_wire::{CommunityId, Entry, EntryId, Hash, IdentityId, LogId, SignedEntry};
 
 use crate::chain::{CommitRec, KeyLog, KpRec, Slot};
+use crate::clock::Clock;
 use crate::history::{HistoryPolicy, decode_keys, encode_keys, grant_aad, grant_info};
 use crate::ids::{GroupKind, group_of};
 use crate::mls::Package;
@@ -328,8 +329,17 @@ pub struct Engine {
     pub(crate) looks: BTreeMap<EntryId, bool>,
     /// How many old states were worked out in this step ([`NEW_LOOKS`]).
     new_looks: usize,
+    /// The group with which the next step starts: the first that came after
+    /// there were enough new ones ([`NEW_LOOKS`]).
+    turn: Option<GroupRef>,
     /// Private keys were deleted since [`Engine::take_forgot_key`].
     pub(crate) forgot_key: bool,
+    /// How much time has passed, whatever the computer's clock says: what is
+    /// kept for a while is dated by this.
+    pub(crate) clock: Clock,
+    /// The same as it is saved: not at every step, only with something that
+    /// is dated by it, and once an hour.
+    pub(crate) clock_saved: Clock,
     /// What is on disk, for incremental saves (see `persist`).
     pub(crate) disk: crate::persist::DiskState,
 }
@@ -486,7 +496,10 @@ impl Engine {
             worked_out: 0,
             looks: BTreeMap::new(),
             new_looks: 0,
+            turn: None,
             forgot_key: false,
+            clock: Clock::default(),
+            clock_saved: Clock::default(),
             disk: crate::persist::DiskState::default(),
         })
     }
@@ -715,7 +728,8 @@ impl Engine {
 
         self.renew_key_package(store, &state.servers, &log, key, now);
         self.forget_what_is_gone(&log);
-        self.believe_no_later_than(now);
+        self.tell_clock(now);
+        let at = self.clock.count();
         self.new_looks = 0;
         let published = log.kps.get(&self.device).is_some_and(|v| {
             let newest = self.kps.last().map(|k| &k.bytes);
@@ -743,19 +757,33 @@ impl Engine {
         let my_place = servers.iter().position(|s| *s == self.me);
         let whole = self
             .whole_since
-            .is_some_and(|since| my_place.is_some() || now >= since.saturating_add(WHOLE_AFTER_MS));
+            .is_some_and(|since| my_place.is_some() || at >= since.saturating_add(WHOLE_AFTER_MS));
         let mut kinds: BTreeSet<GroupKind> = specs.keys().copied().collect();
         kinds.extend(self.groups.values().map(|l| l.kind));
-        for kind in kinds {
-            let g = kind.group_ref(&self.community);
+        // Junk in one group must not hold up the others: whoever came too
+        // late for a new look goes first in the next step, one after the
+        // other.
+        let mut kinds: Vec<(GroupKind, GroupRef)> = kinds
+            .into_iter()
+            .map(|k| (k, k.group_ref(&self.community)))
+            .collect();
+        let turn = self.turn.take();
+        let first = kinds.iter().position(|(_, g)| Some(*g) == turn);
+        kinds.rotate_left(first.unwrap_or(0));
+        for (i, (kind, g)) in kinds.into_iter().enumerate() {
             let spec = specs.get(&kind).cloned().unwrap_or_default();
-            if !self.follow(view, &log, &by_server, whole, &seqs, kind, g, now) {
+            let through = self.follow(view, &log, &by_server, whole, &seqs, kind, g, at);
+            // (The first has had its turn.)
+            if self.new_looks >= NEW_LOOKS && i > 0 {
+                self.turn.get_or_insert(g);
+            }
+            if !through {
                 continue;
             }
             if let Some(place) = my_place {
                 out.extend(self.confirm(view, &log, &by_server, place, kind, g));
             }
-            if let Some(b) = self.sequence(view, &log, &seqs, kind, g, now) {
+            if let Some(b) = self.sequence(view, &log, &seqs, kind, g, at) {
                 out.push(b);
             }
             if let Some(b) = self.maybe_commit(view, &state, &log, whole, &spec, kind, g, key, now)
@@ -764,7 +792,10 @@ impl Engine {
             }
             out.extend(self.grants(store, view, &state, &log, &spec, kind, g, now));
         }
-        self.expire(store, &state, &by_server, now);
+        self.expire(store, &state, &by_server, self.clock.sure());
+        if self.dirty {
+            self.clock_saved = self.clock.clone();
+        }
         out
     }
 
@@ -779,8 +810,9 @@ impl Engine {
     /// - A server: it has all that it ever stated itself. Nothing leaves it
     ///   before it is saved.
     pub fn nothing_missing(&mut self, yes: bool, now: u64) {
+        self.tell_clock(now);
         if yes {
-            self.whole_since.get_or_insert(now);
+            self.whole_since.get_or_insert(self.clock.count());
         } else {
             self.whole_since = None;
         }
@@ -866,18 +898,29 @@ impl Engine {
                 // never order the real one, and whoever has just made the
                 // first would throw it away. The same anywhere for a Commit
                 // whose author doesn't count today: it may never have been
-                // allowed. (A server has looked before it orders.)
+                // allowed. (A server has looked before it orders.) Who has
+                // made a group and hasn't applied anything there is
+                // outside too: another first Commit may have won.
                 if let Some(rec) = log.commits.get(&c)
                     && (matches!(kind, GroupKind::Dm(_)) || !rec.counts)
                     && !by_server.contains_key(&c)
-                    && self.groups.get(&g).is_none_or(|l| {
-                        let made = e == 0 && l.applied.is_empty();
-                        made || !l.group.is_active()
-                    })
+                    && self
+                        .groups
+                        .get(&g)
+                        .is_none_or(|l| l.applied.is_empty() || !l.group.is_active())
                 {
+                    let new = !self.looks.contains_key(&c);
                     match self.looks_right(view, log, rec, kind) {
                         Some(true) => {}
-                        Some(false) => continue,
+                        Some(false) => {
+                            // (Only new ones: those that are known don't
+                            // hold it up.)
+                            wrong += usize::from(new);
+                            if wrong >= AT_ONCE {
+                                return false;
+                            }
+                            continue;
+                        }
                         None => return false,
                     }
                 }
@@ -1457,10 +1500,14 @@ impl Engine {
             Pos::Absent => false,
             // Applied, but its order counts no longer (by an admin who
             // isn't one any more): order it again, or everybody who follows
-            // it is stuck here.
+            // it is stuck here. (An order for one that is known to be wrong
+            // is none.)
             Pos::Ahead(next)
                 if cands.contains(&next)
-                    && log.ranked(&slot, seqs).is_empty()
+                    && log
+                        .ranked(&slot, seqs)
+                        .iter()
+                        .all(|(_, c)| self.invalid.contains(c))
                     && !self.ordered.iter().any(|(c, _)| cands.contains(c)) =>
             {
                 self.ordered.insert((next, None));
@@ -1645,6 +1692,8 @@ impl Engine {
         key: &SigningKey,
         now: u64,
     ) -> Option<Vec<Body>> {
+        // (`now` is for key packages: others judge them by their clocks.)
+        let at = self.clock.count();
         let me = Leaf {
             identity: self.me,
             device: self.device,
@@ -1692,10 +1741,10 @@ impl Engine {
             // Made for a slot the chain has left, or for another state of
             // the membership log: it can't be ordered now. (Unless somebody
             // other than the server has it, and what it was made for.)
-            let given_up = l.copy(now);
+            let given_up = l.copy(at);
             let _ = l.group.clear_pending_commit(&l.storage);
             l.pending = None;
-            self.set_aside(&g, vec![given_up], now);
+            self.set_aside(&g, vec![given_up], at);
             self.dirty = true;
         }
         // Published before, given up since, and now it may be ordered after
@@ -1703,7 +1752,7 @@ impl Engine {
         if self.groups.get(&g).is_some_and(|l| l.pending.is_none()) {
             for c in log.candidates(&slot) {
                 if let Some(rec) = log.commits.get(c)
-                    && self.take_up(view, log, rec, kind, now) != Some(false)
+                    && self.take_up(view, log, rec, kind, at) != Some(false)
                 {
                     return None;
                 }
@@ -1736,7 +1785,7 @@ impl Engine {
                 .secrets
                 .iter()
                 .filter(|s| s.group == g && Some(s.branch) == chain.last().copied())
-                .all(|s| now.saturating_sub(s.created_at) >= WEEK_MS);
+                .all(|s| at.saturating_sub(s.created_at) >= WEEK_MS);
         if adds.is_empty() && removes.is_empty() && !stale {
             self.need_since.remove(&g);
             return None;
@@ -1759,8 +1808,8 @@ impl Engine {
         }
         let order = committers(view, state, spec);
         let j = order.iter().position(|id| *id == self.me)?;
-        let since = *self.need_since.entry(g).or_insert(now);
-        if now < since.saturating_add(self.cfg.delay_ms.saturating_mul(j as u64)) {
+        let since = *self.need_since.entry(g).or_insert(at);
+        if at < since.saturating_add(self.cfg.delay_ms.saturating_mul(j as u64)) {
             return None;
         }
         if creating && !self.groups.contains_key(&g) {
@@ -2152,24 +2201,36 @@ impl Engine {
         }
     }
 
-    /// Moves what this device keeps for a while to `now`, if it has a later
-    /// time: the clock was ahead then, and has been put right. Otherwise it
-    /// would stay that much longer, and what is set aside from now on would
-    /// be the oldest, and the first to go.
-    fn believe_no_later_than(&mut self, now: u64) {
+    /// The computer's clock says `now`. If it had leapt ahead for a moment,
+    /// what was dated meanwhile gets the time from before: otherwise it
+    /// would stay that much longer, what is set aside from now on would be
+    /// the oldest, and the first to go, and what waits a few seconds would
+    /// wait that long.
+    fn tell_clock(&mut self, now: u64) {
+        self.clock.tell(now);
+        if self.clock.outdates(&self.clock_saved) {
+            self.clock_saved = self.clock.clone();
+        }
+        let at = self.clock.count();
         let copies = self.groups.values_mut().flat_map(|l| &mut l.snapshots);
         let copies = copies.map(|(_, s)| s).chain(self.aside.values_mut());
-        for s in copies.filter(|s| s.taken_at > now) {
+        for s in copies.filter(|s| s.taken_at > at) {
             // (Just before, so that what this step sets aside is newer.)
-            s.taken_at = now.saturating_sub(1);
+            s.taken_at = at.saturating_sub(1);
             s.saved = false;
             self.dirty = true;
         }
         for s in &mut self.secrets {
-            if s.orphaned_at.is_some_and(|t| t > now) {
-                s.orphaned_at = Some(now);
+            if s.created_at > at || s.orphaned_at.is_some_and(|t| t > at) {
+                s.created_at = s.created_at.min(at);
+                s.orphaned_at = s.orphaned_at.map(|t| t.min(at));
                 self.dirty = true;
             }
+        }
+        let waiting = self.first_seen.values_mut();
+        let waiting = waiting.chain(self.need_since.values_mut());
+        for since in waiting.chain(&mut self.whole_since) {
+            *since = at.min(*since);
         }
     }
 
@@ -2843,7 +2904,6 @@ mod tests {
     fn what_was_set_aside_by_a_wrong_clock_takes_no_place() {
         let id = |n: u8| pooch_wire::Hash([n; 32]);
         let key = SigningKey::from_seed([1; 32]);
-        let mut e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
         let state = |n: u8| Snap {
             map: StoreMap::new(),
             taken_at: 0,
@@ -2856,13 +2916,22 @@ mod tests {
             saved: true,
         };
         let now = 1_800_000_000_000;
-        e.set_aside(&id(3), (1..=4).map(state).collect(), now + 52 * WEEK_MS);
-        e.believe_no_later_than(now);
-        e.set_aside(&id(3), vec![state(5)], now);
-        let there: Vec<_> = e.aside.values().flat_map(|s| &s.pending).collect();
-        let mut there: Vec<u64> = there.iter().map(|p| p.epoch).collect();
-        there.sort();
-        assert_eq!(there, [1, 2, 3, 5]);
-        assert!(e.aside.values().all(|s| s.taken_at <= now && !s.saved));
+        // At once, after a while, and with a clock that had said something
+        // before.
+        for says in [&[52][..], &[52, 53], &[0, 52]] {
+            let mut e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
+            for weeks in says {
+                e.tell_clock(now + weeks * WEEK_MS);
+            }
+            e.set_aside(&id(3), (1..=4).map(state).collect(), e.clock.count());
+            e.tell_clock(now);
+            let at = e.clock.count();
+            e.set_aside(&id(3), vec![state(5)], at);
+            let there: Vec<_> = e.aside.values().flat_map(|s| &s.pending).collect();
+            let mut there: Vec<u64> = there.iter().map(|p| p.epoch).collect();
+            there.sort();
+            assert_eq!(there, [1, 2, 3, 5]);
+            assert!(e.aside.values().all(|s| s.taken_at <= at && !s.saved));
+        }
     }
 }

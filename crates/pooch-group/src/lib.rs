@@ -35,6 +35,7 @@
 
 pub mod blob;
 pub mod chain;
+mod clock;
 mod engine;
 pub mod history;
 pub mod ids;

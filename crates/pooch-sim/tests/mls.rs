@@ -348,7 +348,7 @@ fn split_brain_converges_on_the_winner() {
     };
     check(&sim, "before the cutoff");
 
-    sim.skip_clock(FORK_WINDOW_MS + 3_600_000);
+    sim.pass_time(FORK_WINDOW_MS + 3_600_000);
     sim.run(5);
     let (_, orphaned) = sim.engine("bob").unwrap().secret_count();
     assert_eq!(orphaned, 0);

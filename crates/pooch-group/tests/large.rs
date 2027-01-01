@@ -205,7 +205,7 @@ fn goes_back(devices: usize, channels: usize, weeks: u64) {
         let mut n = BTreeMap::new();
         for op in &ops {
             if let KvOp::Put(k, _) = op {
-                *n.entry(k[..2].to_vec()).or_insert(0) += 1;
+                *n.entry(k[..k.len().min(2)].to_vec()).or_insert(0) += 1;
             }
         }
         n.get(kind).copied().unwrap_or(0)

@@ -217,11 +217,14 @@ fn an_old_copy_for_rolling_back_is_gone_from_the_disk() {
     };
     assert!(!copies.is_empty());
     assert_eq!(on_disk(), copies.len());
-    OWNERS.store(4 * 24 * 3_600_000, Ordering::Relaxed);
-    for _ in 0..40 {
-        c.step().unwrap();
+    // (Ten minutes after the clock leapt.)
+    for ms in [4 * 24 * 3_600_000, 10 * 60_000] {
+        OWNERS.fetch_add(ms, Ordering::Relaxed);
+        for _ in 0..40 {
+            c.step().unwrap();
+        }
+        c.settle(2000).unwrap();
     }
-    c.settle(2000).unwrap();
     assert_eq!(on_disk(), 0);
 }
 
@@ -386,6 +389,7 @@ fn a_prepared_commit_that_was_set_aside_is_gone_from_the_disk() {
     later(&mut c, 70 * 3_600_000);
     assert!(aside(&mut c) == kept);
     later(&mut c, 3 * 3_600_000);
+    later(&mut c, 11 * 60_000);
     assert!(aside(&mut c).is_empty());
     assert!(!on_disk());
 }
