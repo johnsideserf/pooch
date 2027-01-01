@@ -353,6 +353,10 @@ pub(crate) struct Written {
     was_in: BitSet,
     /// What a server signed to let somebody in ([`Facts::let_in`]).
     let_in: BitSet,
+    /// Everything that let somebody in, whoever signed it.
+    enters: BitSet,
+    /// What lifted a ban.
+    lifts: BitSet,
     /// What stops an agent.
     on: BitSet,
 }
@@ -373,12 +377,18 @@ impl Written {
     /// Notes that the entry at `n` takes effect.
     pub(crate) fn push(&mut self, n: usize, facts: &Facts, contested: bool) {
         if let Some(v) = value_of(facts, contested) {
+            let lifts = v == MemberValue::NotMember && facts.removal_of.is_none();
             if facts.let_in {
                 self.let_in.insert(n);
+            } else if lifts {
+                self.lifts.insert(n);
             } else {
                 self.values[v.restrictiveness() as usize].insert(n);
             }
-            if !facts.was_out {
+            if facts.enters {
+                self.enters.insert(n);
+            }
+            if !facts.was_out && !lifts {
                 self.was_in.insert(n);
             }
         }
@@ -548,10 +558,14 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
 
     /// Somebody's status, by the latest writes about them: the most
     /// restrictive one wins. (Two that say the same are the same.)
-    fn status(&self, top: &Top) -> Option<MemberStatus> {
+    fn status(&self, who: &IdentityId, top: &Top) -> Option<MemberStatus> {
         let written = self.src.written();
         let is = |v: &MemberValue| top.any(&written.values[v.restrictiveness() as usize]);
-        let Some(value) = VALUES.into_iter().find(is) else {
+        let value = VALUES.into_iter().find(is);
+        if value != Some(MemberValue::Banned) && self.only_forgiven(who, top) {
+            return None;
+        }
+        let Some(value) = value else {
             // A server let them in, and nothing else says anything.
             let in_ = top.any(&written.let_in);
             return in_.then_some(MemberStatus::Member(Role::Member));
@@ -569,13 +583,37 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
         }
     }
 
+    /// Whether somebody's ban was lifted, and they haven't come back since.
+    /// If they have, and nobody who lifted one knew that (two people may
+    /// lift the same ban), it takes nothing from them, nor from who gave them
+    /// a role since: lifting a ban puts nobody out. And it lets nobody in:
+    /// a role from the same time as the ban isn't enough.
+    fn only_forgiven(&self, who: &IdentityId, top: &Top) -> bool {
+        let written = self.src.written();
+        if !top.any(&written.lifts) {
+            return false;
+        }
+        let writes = self.registers.members.get(who).map(NodeList::nodes);
+        let counts = self.src.counts();
+        let back =
+            |a: &&usize| written.enters.contains(**a) && counts.contains(**a) && self.past.has(**a);
+        let mut back = writes.into_iter().flatten().filter(back).peekable();
+        if back.peek().is_none() {
+            return true;
+        }
+        let mut lifted = top.nodes();
+        lifted.retain(|n| written.lifts.contains(*n));
+        let known = self.graph.closure(&lifted);
+        back.all(|a| known.contains(*a))
+    }
+
     /// Whose register it is, as what they stand there.
     fn member(&self, id: &IdentityId) -> Option<MemberStatus> {
         // The owner role always exists (§5.4 rule 6).
         if *id == self.owner {
             return Some(MemberStatus::Member(Role::Owner));
         }
-        self.status(&self.top(Of::Member, id))
+        self.status(id, &self.top(Of::Member, id))
     }
 
     /// Pause and mute: one that is on wins among the causally latest writes,
@@ -636,7 +674,7 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
         let regs = self.registers;
         for target in regs.members.keys() {
             let top = self.top(Of::Member, target);
-            if let Some(status) = self.status(&top) {
+            if let Some(status) = self.status(target, &top) {
                 state.members.insert(*target, status);
             }
             if self.any_held(&top) {

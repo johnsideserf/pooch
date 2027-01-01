@@ -7,7 +7,7 @@ use pooch_wire::body::{Body, Role};
 use pooch_wire::label::Label;
 use pooch_wire::{EntryId, IdentityId, Kind, SignedEntry};
 
-use crate::rules::{Reason, TargetKey, structural_removal, structural_target};
+use crate::rules::{Reason, TargetKey, about_a_server, structural_removal, structural_target};
 use crate::state::Effective;
 use crate::view::MembershipView;
 
@@ -124,11 +124,12 @@ impl MembershipView {
     /// that, as if signed after the ban, and with it everybody whom the
     /// server let in since. Empty for anything else.
     ///
-    /// Only the owner's gets this far ([`Self::only_the_owner_may`]). This is
-    /// for a stolen device of the owner's: it can sign a ban as if it were
-    /// months old, and nobody has a higher rank to undo that. One that has
-    /// seen everything puts out the server and nobody else, and the owner
-    /// can let it back in.
+    /// This is for a stolen device of the owner's: it can sign a ban as if it
+    /// were months old, and nobody has a higher rank to undo that. One that
+    /// has seen everything puts out the server and nobody else, and the owner
+    /// can let it back in. (Anybody else's is refused before
+    /// ([`Self::only_the_owner_may`]) or counts for nothing, unless the owner
+    /// has taken the server off the list.)
     pub fn voided_by_ban_of_server(
         &self,
         e: &SignedEntry,
@@ -145,6 +146,38 @@ impl MembershipView {
         all.filter(|(n, x)| mine(x) && !past.contains(*n))
             .map(|(_, x)| x.id())
             .collect()
+    }
+
+    /// What the owner's list of servers `e` would make void that counts here,
+    /// or can count again, and that `e` hasn't seen: what was said about
+    /// somebody on it, as if they had been a server then. A thief with a
+    /// device of the owner's can date a list back to before somebody was
+    /// made an admin, and no later list gives them back what they did. Empty
+    /// for anything but a `server_list`.
+    pub fn voided_by_list(&self, e: &SignedEntry) -> Vec<EntryId> {
+        let f = e.entry();
+        let listed = match Body::decode(f.kind, &f.body) {
+            Ok(Body::ServerList(b)) => b.servers,
+            _ => return Vec::new(),
+        };
+        let past = self.closure(&f.parents);
+        let falls = |(n, x): &(usize, &SignedEntry)| {
+            let by_owner = x.author_identity() == self.owner();
+            let about = self
+                .checked_body(*n)
+                .and_then(|b| about_a_server(b, by_owner));
+            about.is_some_and(|(who, _)| {
+                listed.contains(&who)
+                    && !past.contains(*n)
+                    && self.can_count(*n)
+                    && !self
+                        .resolution()
+                        .conflicts
+                        .is_server_to(self.graph(), &who, *n)
+            })
+        };
+        let all = self.entries().iter().enumerate();
+        all.filter(falls).map(|(_, x)| x.id()).collect()
     }
 
     /// What a recovery of `identity` has to cite: the last of everything of

@@ -13,6 +13,10 @@
 //! what others say about one is void from the start, and what one signs to
 //! let somebody in weighs as much as an admin's word, but takes no role from
 //! anybody.
+//!
+//! **And letting somebody in, or back in, voids nothing since** (rule 13):
+//! a `member_add` attacks nobody, an `unban` only bans and removals, and an
+//! `unban` puts nobody out who came back without its signer's knowing.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
@@ -119,11 +123,20 @@ fn void_from_the_start(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
             _ => continue,
         };
         let by_owner = |n: usize| input.entries[n].author_identity() == input.owner;
+        // ("The protection ends with a list without them": one that came
+        // after the other, and that this entry has seen.)
+        let lists = |l: usize| {
+            let theirs = by_owner(l) && check_device(input, l).is_ok();
+            match body(l) {
+                Some(Body::ServerList(b)) if theirs => Some(b.servers.contains(&to)),
+                _ => None,
+            }
+        };
         let listed = (0..g.len()).any(|l| {
-            matches!(body(l), Some(Body::ServerList(b)) if b.servers.contains(&to))
-                && by_owner(l)
-                && check_device(input, l).is_ok()
+            lists(l) == Some(true)
                 && !g.before(n, l)
+                && !(0..g.len())
+                    .any(|m| lists(m) == Some(false) && g.before(l, m) && g.before(m, n))
         });
         if out.is_some() || !listed {
             continue;

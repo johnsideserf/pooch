@@ -352,17 +352,191 @@ fn an_old_dated_add_by_the_server_takes_nobodys_role() {
     }
 }
 
-/// Two moderators lift the same ban, and the person comes back in between.
+/// Somebody lifts a ban a second time without having heard of the first,
+/// and the person came back in between, perhaps with a role since. Whoever
+/// it is: lifting a ban puts nobody out.
 #[test]
 fn a_second_unban_puts_nobody_out_who_came_back() {
+    for by in 0..3 {
+        for role in [None, Some(Role::Mod), Some(Role::Admin)] {
+            let mut f = founded();
+            let on = f.log.role(&f.owner, &f.carol, Role::Mod, &[f.head]);
+            let dave = f.log.identity(40, &[on]);
+            let ban = f.log.ban(&f.carol, &dave, &[dave.id]);
+            let lifted = f.log.unban(&f.alice, &dave, &[ban]);
+            let back = f.log.add(&f.server, &dave, &[lifted]);
+            if let Some(role) = role {
+                f.log.role(&f.alice, &dave, role, &[back]);
+            }
+            let by = [&f.carol, &f.bob, &f.owner][by];
+            f.log.unban(by, &dave, &[ban]);
+            let st = agreed(&f.log);
+            assert_eq!(st.role(&dave.id), role.or(Some(Role::Member)));
+            // (Of a role by an admin and a moderator's second unban only the
+            // role counts. There is nothing left to lift.)
+            for e in [lifted, back] {
+                assert_eq!(f.log.view().verdict(&e), Some(Verdict::Valid));
+            }
+        }
+    }
+}
+
+/// Lifting a ban lets nobody in, and still beats another ban by somebody
+/// below (spike 10).
+#[test]
+fn an_unban_lets_nobody_in() {
+    let mut f = founded();
+    let ban = f.log.ban(&f.alice, &f.carol, &[f.head]);
+    let other = f.log.ban(&f.bob, &f.carol, &[f.head]);
+    f.log.unban(&f.owner, &f.carol, &[ban]);
+    let st = agreed(&f.log);
+    assert!(!f.log.view().is_effective(&other));
+    assert!(!st.is_banned(&f.carol.id) && !st.is_member(&f.carol.id));
+
+    // Nor if somebody gave them a role at the same time as the ban, or if
+    // another ban of theirs waits for the owner.
+    let mut f = founded();
+    let ban = f.log.ban(&f.alice, &f.carol, &[f.head]);
+    f.log.role(&f.bob, &f.carol, Role::Mod, &[f.head]);
+    assert!(agreed(&f.log).is_banned(&f.carol.id));
+    f.log.unban(&f.alice, &f.carol, &[ban]);
+    let st = agreed(&f.log);
+    assert!(!st.is_banned(&f.carol.id) && !st.is_member(&f.carol.id));
+
+    // Whoever came back, and was put out and forgiven again, is out.
+    let mut f = founded();
+    let ban = f.log.ban(&f.alice, &f.carol, &[f.head]);
+    let on = f.log.unban(&f.alice, &f.carol, &[ban]);
+    let on = f.log.add(&f.server, &f.carol, &[on]);
+    let on = f.log.ban(&f.alice, &f.carol, &[on]);
+    f.log.unban(&f.alice, &f.carol, &[on]);
+    f.log.unban(&f.bob, &f.carol, &[ban]);
+    assert!(!agreed(&f.log).is_member(&f.carol.id));
+}
+
+/// A server signs that it lets somebody in, as if from before they were in
+/// for the first time. They had been banned since, and that was lifted.
+#[test]
+fn an_old_dated_add_by_the_server_bans_nobody_again() {
     let mut f = founded();
     let on = f.log.role(&f.owner, &f.carol, Role::Mod, &[f.head]);
     let dave = f.log.identity(40, &[on]);
-    let ban = f.log.ban(&f.carol, &dave, &[dave.id]);
-    let lifted = f.log.unban(&f.alice, &dave, &[ban]);
-    f.log.add(&f.server, &dave, &[lifted]);
-    f.log.unban(&f.carol, &dave, &[ban]);
-    assert!(agreed(&f.log).is_member(&dave.id));
+    let on = f.log.add(&f.server, &dave, &[dave.id]);
+    let on = f.log.ban(&f.carol, &dave, &[on]);
+    let lifted = f.log.unban(&f.carol, &dave, &[on]);
+    let on = f.log.add(&f.server, &dave, &[lifted]);
+    f.log.role(&f.owner, &dave, Role::Admin, &[on]);
+    f.log.add(&f.server, &dave, &[dave.id]);
+    assert!(f.log.view().is_effective(&lifted));
+    assert_eq!(agreed(&f.log).role(&dave.id), Some(Role::Admin));
+}
+
+/// Dave and Eve, moderators, want to be rid of a moderator's ban. They tie
+/// it into a circle with somebody's word that a moderator's ban might have
+/// to wait for: a server lets Dave in again, or an admin puts him out as
+/// well.
+#[test]
+fn nobody_helps_two_moderators_out_of_a_ban() {
+    for helper in 0..4 {
+        let mut f = founded();
+        let dave = f.log.identity(40, &[f.head]);
+        let eve = f.log.identity(41, &[dave.id]);
+        let mut on = f.log.role(&f.owner, &f.carol, Role::Mod, &[eve.id]);
+        for who in [&dave, &eve] {
+            on = f.log.add(&f.server, who, &[on]);
+            on = f.log.role(&f.owner, who, Role::Mod, &[on]);
+        }
+        let ban = f.log.ban(&f.carol, &dave, &[on]);
+        let one = f.log.ban(&dave, &eve, &[on]);
+        let two = f.log.ban(&eve, &dave, &[one]);
+        assert!(agreed(&f.log).is_banned(&dave.id), "without help");
+        match helper {
+            0 => f.log.add(&f.server, &dave, &[two]),
+            1 => f.log.add(&f.bob, &dave, &[two]),
+            2 => f.log.remove(&f.bob, &dave, &[two]),
+            _ => f.log.ban(&f.bob, &dave, &[two]),
+        };
+        let st = agreed(&f.log);
+        assert!(f.log.view().is_effective(&ban), "{helper}");
+        assert!(st.is_banned(&dave.id), "{helper}");
+    }
+}
+
+/// Whoever is taken off the list is a person like any other again.
+#[test]
+fn whoever_is_taken_off_the_list_is_a_person_again() {
+    let mut f = founded();
+    let both = listing(&[&f.server, &f.carol]);
+    let on = f.log.write(&f.owner, both.clone(), &[f.head]);
+    let off = f.log.write(&f.owner, listing(&[&f.server]), &[on]);
+    let role = f.log.role(&f.owner, &f.carol, Role::Mod, &[off]);
+    assert_eq!(agreed(&f.log).role(&f.carol.id), Some(Role::Mod));
+    let ban = Body::Ban(Ban {
+        target: f.carol.id,
+        reason: None,
+    });
+    let may = |f: &Founded| {
+        let (who, view) = (&f.alice, f.log.view());
+        view.check_new(&who.id, &who.key.public(), &ban)
+    };
+    assert_eq!(may(&f), Ok(()));
+    let out = f.log.write(&f.alice, ban.clone(), &[role]);
+    assert!(agreed(&f.log).is_banned(&f.carol.id));
+    f.log.entries.pop();
+    // Not if they haven't seen that she is off, and not once she is on again.
+    let blind = f.log.write(&f.alice, ban.clone(), &[on]);
+    assert_eq!(invalid(f.log.view().verdict(&blind)), Reason::OnlyTheOwner);
+    f.log
+        .write(&f.owner, role_to(&f.carol, Role::Member), &[role]);
+    let heads = f.log.view().heads();
+    let again = f.log.write(&f.owner, both, &heads);
+    assert_eq!(may(&f), Err(Reason::OnlyTheOwner));
+    let late = f.log.write(&f.alice, ban, &[again]);
+    assert_eq!(invalid(f.log.view().verdict(&late)), Reason::OnlyTheOwner);
+    assert!(agreed(&f.log).is_member(&f.carol.id));
+    assert_ne!(out, late);
+}
+
+fn role_to(who: &Who, role: Role) -> Body {
+    Body::RoleSet(RoleSet {
+        target: who.id,
+        role,
+    })
+}
+
+/// Only a list that came after the one with them ends it: not one from the
+/// same time, by the owner's other device say, and not one by a device that
+/// had been removed.
+#[test]
+fn a_list_from_the_same_time_ends_no_protection() {
+    let mut f = founded();
+    let phone = key(60);
+    let add = Body::DeviceAdd(DeviceChange {
+        device: phone.public(),
+    });
+    let at = f.log.write(&f.owner, add, &[f.head]);
+    let with = f
+        .log
+        .write(&f.owner, listing(&[&f.server, &f.carol]), &[at]);
+    let bare = listing(&[&f.server]);
+    let beside = f.log.write_ts(&phone, f.owner.id, bare.clone(), &[at], 0);
+    let mut on = vec![with, beside];
+    on.sort();
+    let ban = f.log.ban(&f.alice, &f.carol, &on);
+    assert_eq!(invalid(f.log.view().verdict(&ban)), Reason::OnlyTheOwner);
+    agreed(&f.log);
+    f.log.entries.pop();
+
+    // After it, but the device is removed by somebody who hadn't seen that.
+    let after = f.log.write_ts(&phone, f.owner.id, bare, &on, 0);
+    let ban = f.log.ban(&f.alice, &f.carol, &[after]);
+    assert!(agreed(&f.log).is_banned(&f.carol.id));
+    let gone = Body::DeviceRemove(DeviceChange {
+        device: phone.public(),
+    });
+    f.log.write(&f.owner, gone, &[with]);
+    assert!(agreed(&f.log).is_member(&f.carol.id));
+    assert_eq!(invalid(f.log.view().verdict(&ban)), Reason::OnlyTheOwner);
 }
 
 /// Not by an admin, not by the owner by accident, and not by putting an
@@ -392,8 +566,8 @@ fn nobody_gives_a_server_a_rank() {
     assert_eq!(agreed(&f.log).servers, [f.server.id]);
 }
 
-/// Whoever isn't on the list any more lets nobody in. About one who was on
-/// it only the owner decides, then too.
+/// Whoever isn't on the list any more lets nobody in, and is a member like
+/// any other: an admin who knows that can put them out.
 #[test]
 fn a_server_lets_people_in_while_it_is_on_the_list() {
     let mut f = founded();
@@ -404,10 +578,57 @@ fn a_server_lets_people_in_while_it_is_on_the_list() {
     let new = f.log.add(&f.carol, &eve, &[old]);
     let st = agreed(&f.log);
     assert!(!st.is_member(&dave.id) && st.is_member(&eve.id));
-    let ban = f.log.ban(&f.alice, &f.server, &[new]);
-    assert!(agreed(&f.log).is_member(&f.server.id));
-    f.log.ban(&f.owner, &f.server, &[ban]);
-    assert!(agreed(&f.log).is_banned(&f.server.id));
+    f.log.ban(&f.alice, &f.server, &[f.head]);
+    assert!(agreed(&f.log).is_member(&f.server.id), "she didn't know");
+    f.log.ban(&f.alice, &f.server, &[new]);
+    let st = agreed(&f.log);
+    assert!(st.is_banned(&f.server.id) && st.is_member(&f.bob.id));
+}
+
+/// A list that makes a ban fall is the owner cancelling it, and is shown as
+/// that, in both places. What never counted, because its signer knew about
+/// the list, has no line.
+#[test]
+fn a_ban_that_a_list_cancels_has_a_line() {
+    let mut f = founded();
+    let dave = f.log.identity(40, &[f.head]);
+    let on = f.log.add(&f.server, &dave, &[dave.id]);
+    let ban = f.log.ban(&f.alice, &f.carol, &[on]);
+    let other = f.log.ban(&f.bob, &dave, &[on]);
+    let list = f
+        .log
+        .write(&f.owner, listing(&[&f.server, &f.carol]), &[on]);
+    let late = f.log.ban(&f.alice, &f.carol, &[list]);
+    let second = f.log.write(&f.owner, listing(&[&f.carol]), &[on]);
+    agreed(&f.log);
+    let view = f.log.view();
+    assert!(view.state().is_member(&f.carol.id) && view.is_effective(&other));
+    let by = f.alice.id;
+    let word = ModAction::DeclaredVoid {
+        entry: ban,
+        by,
+        was: Undone::Ban,
+    };
+    let about = |e: &&ModEvent| e.target == f.carol.id;
+    let log: Vec<_> = view.moderation_events();
+    let log: Vec<_> = log.iter().filter(about).collect();
+    let said: Vec<_> = log.iter().map(|e| (e.id, e.action, e.void)).collect();
+    let one = list.min(second);
+    assert!(said.contains(&(ban, ModAction::Banned, true)), "{said:?}");
+    assert!(said.contains(&(one, word, false)), "{said:?}");
+    assert_eq!(
+        said.len(),
+        2,
+        "once each, and nothing about {late}: {said:?}"
+    );
+
+    let lines = view.people_events();
+    let about = lines.iter().filter(|e| e.who == f.carol.id);
+    let banned = about.clone().find(|e| e.id == ban).expect("the ban");
+    assert!(banned.void && banned.what == Happening::Banned);
+    let word = about.clone().find(|e| e.id == one).expect("the list");
+    assert!(matches!(word.what, Happening::DeclaredVoid { entry, .. } if entry == ban));
+    assert!(!about.clone().any(|e| e.id == late));
 }
 
 /// Taking a seized server off the list isn't enough: it can still let people
@@ -497,6 +718,66 @@ fn a_ban_that_is_void_twice_has_one_reason() {
     assert_eq!(why, Reason::OnlyTheOwner);
 }
 
+/// Whatever a server signs to let people in, about anybody and on top of
+/// anything, changes nothing for anybody else until somebody builds on it:
+/// each verdict stays as it was, and whoever is a member or banned stays
+/// what they are.
+#[test]
+fn what_a_server_adds_changes_no_word_of_anybody_elses() {
+    let (mut counted, mut was_something) = (0, 0);
+    for seed in first_case()..first_case() + cases() {
+        let (mut log, server) = history_with_server(seed, seed % 2 == 0);
+        let before = log.view();
+        let was = before.state();
+        let mut d = Dice::new(seed + 3);
+        let own = key(42);
+        let at: Vec<EntryId> = log.entries.iter().map(|e| e.id()).collect();
+        let genesis = |e: &&SignedEntry| e.entry().kind == Kind::IDENTITY_GENESIS;
+        let people: Vec<IdentityId> = log.entries.iter().filter(genesis).map(|e| e.id()).collect();
+        let mut signed = Vec::new();
+        for _ in 0..4 {
+            // Where they weren't in, if they ever weren't: there it counts.
+            let (mut identity, mut on) = (people[0], at[0]);
+            for _ in 0..12 {
+                identity = people[d.roll(people.len())];
+                on = match d.roll(3) {
+                    0 => identity,
+                    _ => at[d.roll(at.len())],
+                };
+                let then = before.state_at(&[on]);
+                if then.servers.contains(&server) && !then.members.contains_key(&identity) {
+                    break;
+                }
+            }
+            let mut on = vec![on];
+            on.extend(signed.last().filter(|_| d.roll(3) == 0));
+            on.sort();
+            on.dedup();
+            let body = Body::MemberAdd(MemberAdd { identity });
+            signed.push(log.write_ts(&own, server, body, &on, 0));
+            was_something += usize::from(was.members.contains_key(&identity));
+        }
+        let after = log.view();
+        counted += signed.iter().filter(|e| after.is_effective(e)).count();
+        for id in &at {
+            let kind = log.entries[before.graph().idx(id).expect("there")]
+                .entry()
+                .kind;
+            let what = format!("history {seed}: {kind:?}");
+            assert_eq!(before.verdict(id), after.verdict(id), "{what}");
+        }
+        let now = after.state();
+        for (who, status) in &was.members {
+            assert_eq!(now.members.get(who), Some(status), "history {seed}");
+        }
+        assert_eq!((was.channels, was.servers), (now.channels, now.servers));
+    }
+    assert!(
+        counted > 500 && was_something > 500,
+        "{counted}, {was_something}"
+    );
+}
+
 /// What the rules promise, in random histories in which everybody signs
 /// anything, the server's key included.
 #[test]
@@ -507,9 +788,42 @@ fn a_dishonest_server_gets_nothing_else_in_random_histories() {
         let view = log.view();
         let owner = view.owner();
         let now = view.state();
-        // A server never has a rank, and nobody put it out but the owner.
-        for s in view.ever_servers() {
-            assert_eq!(now.role(&s).unwrap_or(Role::Member), Role::Member);
+        // Every list that a device of the owner's signed, counting or not.
+        let lists: Vec<(usize, Vec<IdentityId>)> = log
+            .entries
+            .iter()
+            .filter(|e| e.author_identity() == owner)
+            .filter(|e| {
+                let why = view.verdict(&e.id());
+                !matches!(
+                    why,
+                    Some(Verdict::Invalid(
+                        Reason::DeviceNotValid
+                            | Reason::DeviceRevokedConcurrently
+                            | Reason::Overruled
+                    ))
+                )
+            })
+            .filter_map(|e| match Body::decode(e.entry().kind, &e.entry().body) {
+                Ok(Body::ServerList(b)) => Some((view.graph().idx(&e.id())?, b.servers)),
+                _ => None,
+            })
+            .collect();
+        // Whether `who` is a server to the entry at `n`, or to one that
+        // comes now.
+        let before = |a: usize, b: usize| view.graph().before(a, b);
+        let server_to = |who: &IdentityId, n: Option<usize>| {
+            lists.iter().any(|(l, with)| {
+                with.contains(who)
+                    && n.is_none_or(|n| !before(n, *l))
+                    && !lists.iter().any(|(m, without)| {
+                        !without.contains(who) && before(*l, *m) && n.is_none_or(|n| before(*m, n))
+                    })
+            })
+        };
+        // A server never has a rank, as long as it is one.
+        for s in view.ever_servers().iter().filter(|s| server_to(s, None)) {
+            assert_eq!(now.role(s).unwrap_or(Role::Member), Role::Member);
         }
         for e in &log.entries {
             let (id, kind) = (e.id(), e.entry().kind);
@@ -562,15 +876,7 @@ fn a_dishonest_server_gets_nothing_else_in_random_histories() {
                     "history {seed}: {body:?}"
                 );
             }
-            // Every list with them on it that isn't later.
-            let listed = log.entries.iter().any(|l| {
-                let m = view.graph().idx(&l.id()).expect("there");
-                view.is_effective(&l.id())
-                    && matches!(Body::decode(l.entry().kind, &l.entry().body),
-                        Ok(Body::ServerList(b)) if b.servers.contains(&target))
-                    && !view.graph().before(n, m)
-            });
-            if listed && by != owner {
+            if server_to(&target, Some(n)) && by != owner {
                 about += 1;
                 assert!(!counts, "history {seed}: {body:?}");
             }

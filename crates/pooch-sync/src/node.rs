@@ -181,7 +181,8 @@ pub enum NotTaken {
     /// The removal of a device that hasn't seen what that device did: it
     /// would all fall. Whoever means it signs it again once they have. Or a
     /// ban, removal or demotion of this server by the owner that hasn't seen
-    /// what the server did.
+    /// what the server did. Or a list of servers that hasn't seen what was
+    /// said about somebody on it.
     HasntSeen,
     /// The removal of a device that isn't the person's any more.
     OutAlready,
@@ -2534,16 +2535,22 @@ impl SyncNode {
         let time = self.time();
         let since = self.recent.iter().filter(|(at, _)| time < at + GRACE);
         let new: BTreeSet<EntryId> = since.map(|(_, id)| *id).collect();
+        let unseen = |voided: Vec<EntryId>| {
+            (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen)
+        };
+        if f.kind == Kind::SERVER_LIST {
+            return unseen(view.voided_by_list(e));
+        }
         if f.kind != Kind::DEVICE_REMOVE {
             // This server lets everybody in. Whether it is in, and as what,
-            // is the owner's to say: anybody else's word was refused above,
-            // because it never counts. And with a stolen device of the
+            // is the owner's to say. What anybody else says about it was
+            // refused above if they knew it as a server, and counts for
+            // nothing if they didn't. And with a stolen device of the
             // owner's nobody can say it as if long ago: that would put out
             // everybody who came since. (Without a key of its own it lets
             // nobody in, and this doesn't apply.)
             let me = self.cfg.signer.as_ref()?;
-            let voided = view.voided_by_ban_of_server(e, &me.identity, &me.key.public());
-            return (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen);
+            return unseen(view.voided_by_ban_of_server(e, &me.identity, &me.key.public()));
         }
         let heads = view.heads();
         let out = |device| !view.device_valid_at(&f.author, device, &heads);
@@ -2554,8 +2561,7 @@ impl SyncNode {
         if matches!(Body::decode(f.kind, &f.body), Ok(Body::DeviceRemove(b)) if out(&b.device)) {
             return Some(NotTaken::OutAlready);
         }
-        let voided = view.voided_by_removal(e);
-        (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen)
+        unseen(view.voided_by_removal(e))
     }
 
     /// Whether a statement of this node's own lists something that it

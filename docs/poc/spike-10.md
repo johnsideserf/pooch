@@ -70,14 +70,20 @@ play no part.
 | Ban or remove, and a role change by the same or a lower rank | Banned, or out |
 | Two different roles, same rank | The lower role |
 | Unban by a higher rank, and another ban | The unban |
+| Unban, and being let back in or getting a role after that | They stay in, whatever the ranks |
 | Two bans of the same person | Banned |
 | Someone is put out, and acts as a moderator meanwhile | What they did doesn't count, unless they had the higher rank |
 | Two people of the same rank put each other out | Both stay as ordinary members until the owner decides |
 
 The first three rows are exceptions to "the higher rank wins". What the
-server signs to let somebody back in weighs as much as an admin's word. If
-rank decided, anyone with a working link could undo a moderator's ban by using
-it at the right moment.
+server signs to let somebody back in takes as much to void as an admin's word.
+If rank decided, anyone with a working link could undo a moderator's ban by
+using it at the right moment. So letting somebody in voids nothing at all, and
+lifting a ban voids only bans and removals
+([protocol outline](../protocol-outline.md), §5.4, rule 13).
+
+Two people may lift the same ban. Whoever came back after the first stays in,
+with the role they got since, also if the second is the owner's word.
 
 One consequence of the fourth row: someone removed, let back in **and**
 promoted by the owner stays, even if a moderator who hadn't heard of it
@@ -195,7 +201,8 @@ sign `member_add`, and nothing else that needs a rank.
 
 **Whether it is in, and as what, is the owner's to say, by the rules:** a ban,
 removal, unban, return or role of a server from anybody else counts for
-nothing, on every device, whatever date it has
+nothing, on every device, whatever date it has, unless the list had seen it
+already
 ([protocol outline](../protocol-outline.md), §5.4, rules 11 and 12). The
 server lets everybody in. So whoever could make something about it count, or
 fall again later, could put out everybody who joined since. An honest server
@@ -208,7 +215,8 @@ back in wouldn't bring back who joined since. ("A ban of the server" in the
 protocol outline, §4.3.) Only the server's door asks for this. The rules
 don't, because a server that was taken over must stay removable.
 
-That is the owner's to do, and an admin can't do it for them. No app has a
+That is the owner's to do, and an admin can't do it for them while the server
+is on the list. No app has a
 command for it yet. Such a server doesn't have to keep to what an honest one
 does at its door, and can hold back the owner's entry too, because apps get
 everything through it.

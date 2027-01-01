@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use pooch_auth::{CommunityState, MembershipView};
+use pooch_auth::{CommunityState, MembershipView, Reason};
 use pooch_crypto::{Mac, PublicKey, SigAlg, Signature};
 use pooch_invite::record::{InviteBook, Refusal};
 use pooch_invite::{Invite, InviteId, InviteSecret, JoinTranscript, TransportDial};
@@ -1196,6 +1196,9 @@ impl HostCore {
                 "The person who runs this agent isn't in this community, so it can't join.",
             );
         }
+        if let Some((code, words)) = self.cant_let_in(identity) {
+            return self.refuse_session(from, code, &words);
+        }
         if let Err(e) = self.node.take_in(identity_genesis) {
             return self.refuse_session(
                 from,
@@ -1226,6 +1229,33 @@ impl HostCore {
             .filter(|w| w.len() <= INLINE_WELCOME_MAX)
             .unwrap_or_default();
         self.welcome(from, identity, f.device, mls_welcome);
+    }
+
+    /// Why this server can't let `identity` in now, as a code and in plain
+    /// words. Asked before anything about them is stored: what is in the
+    /// membership log stays for good. (Somebody new isn't in the log yet.)
+    fn cant_let_in(&self, identity: IdentityId) -> Option<(&'static str, String)> {
+        let view = self.node.store().membership();
+        let body = Body::MemberAdd(MemberAdd { identity });
+        let device = self.profile.device.public();
+        let (code, words) = match view.check_new(&self.identity, &device, &body) {
+            Ok(()) | Err(Reason::UnknownIdentity) => return None,
+            Err(Reason::OnlyTheOwner) => (
+                "join.was_server",
+                "You are on the list of this community's servers. Only the owner can let you in.".into(),
+            ),
+            Err(
+                Reason::InsufficientRank | Reason::AuthorNotMember | Reason::DeviceNotValid,
+            ) => (
+                "join.server_off",
+                "This community's server isn't allowed to let people in at the moment. Only the owner can change that.".into(),
+            ),
+            Err(why) => (
+                "join.failed",
+                format!("The community couldn't add you. Try again later. ({why:?})"),
+            ),
+        };
+        Some((code, words))
     }
 
     /// Signs and stores the `member_add` for a joiner.
@@ -1348,6 +1378,9 @@ impl HostCore {
             if view.removed_since(&identity, &made_at) {
                 let r = Refusal::BeforeRemoval;
                 return self.refuse_session(from, r.code(), &r.to_string());
+            }
+            if let Some((code, words)) = self.cant_let_in(identity) {
+                return self.refuse_session(from, code, &words);
             }
             if let Err((code, words)) = self
                 .add_member(identity)
@@ -1478,10 +1511,13 @@ impl HostCore {
         let Some(made_at) = invite.and_then(|i| self.book.made_at(i)) else {
             return of(Ended::Removed);
         };
-        view.removed_since(identity, made_at).then(|| {
+        if view.removed_since(identity, made_at) {
             let r = Refusal::BeforeRemoval;
-            (Ended::Removed, r.code(), r.to_string())
-        })
+            return Some((Ended::Removed, r.code(), r.to_string()));
+        }
+        // (Their code would be used up for nothing.)
+        self.cant_let_in(*identity)
+            .map(|(code, words)| (Ended::Removed, code, words))
     }
 
     /// What a recovery of `identity` cites. If that is more than fits into

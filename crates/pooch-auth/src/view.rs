@@ -797,7 +797,8 @@ impl MembershipView {
         }
         let server = crate::rules::about_a_server(body, *author == self.owner());
         let conflicts = &self.resolution.conflicts;
-        if let Some((_, why)) = server.filter(|(who, _)| conflicts.ever_listed(who)) {
+        let listed = |who: &IdentityId| conflicts.is_listed(&self.graph, who, &self.all);
+        if let Some((_, why)) = server.filter(|(who, _)| listed(who)) {
             return Err(why);
         }
         let all = &self.all;

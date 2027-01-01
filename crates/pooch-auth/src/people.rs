@@ -169,7 +169,7 @@ impl MembershipView {
                 (Body::RoleSet(b), Some(ModAction::Role { from, to })) => {
                     say(b.target, Happening::Role { from, to });
                 }
-                (Body::Void(_), _) => {
+                (Body::Void(_) | Body::ServerList(_), _) => {
                     for e in &done {
                         if let ModAction::DeclaredVoid { entry, by, was } = e.action {
                             say(e.target, Happening::DeclaredVoid { entry, by, was });

@@ -33,7 +33,7 @@ Pooch (pooch.chat) is a chat platform for small private communities, roughly 2â€
 ## 3. Architecture overview
 
 - **Member devices:** each runs the client (desktop, TUI, later mobile). All devices use **one shared Rust core library** for protocol, crypto and sync, and every app is a thin UI on top. (Decided)
-- **Community server ("host"):** an always-on peer for one community. It provides reliability, backfill of missed messages, file storage and optional search. It's meant as a peer, with members who can also sync with each other directly. (Decided. That second half isn't built: today an app connects only to the server. The server is also an admin, because it lets people in.)
+- **Community server ("host"):** an always-on peer for one community. It provides reliability, backfill of missed messages, file storage and optional search. It's meant as a peer, with members who can also sync with each other directly. (Decided. That second half isn't built: today an app connects only to the server. The server lets people in because the owner put it on the server list. It has no rank.)
 - **Agents:** members with their own keys, run by their owners. (Decided)
 - **No project-run infrastructure:** no servers, accounts, public directory, central reporting or hosted web client. (Decided)
 - **No third-party storage.** Missed messages come from other members and the community's own server. (Decided)

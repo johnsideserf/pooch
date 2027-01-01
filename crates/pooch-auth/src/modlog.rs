@@ -7,10 +7,12 @@
 //! every member, so this is a **view for** moderators, not a secret only
 //! moderators can read.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use pooch_wire::body::{Body, Role};
 use pooch_wire::{EntryId, IdentityId};
 
-use crate::rules::{Effect, MemberValue, Reason};
+use crate::rules::{Effect, MemberValue, Reason, structural_removal};
 use crate::state::{Effective, Standing};
 use crate::view::{MembershipView, Verdict};
 
@@ -92,6 +94,8 @@ impl MembershipView {
     /// vanish. (That it had ever counted isn't asked: the owner knew it.)
     pub fn moderation_events(&self) -> Vec<ModEvent> {
         let graph = self.graph();
+        let by_lists = self.cancelled_by_lists();
+        let fell: BTreeSet<usize> = by_lists.values().flatten().copied().collect();
         let mut out = Vec::new();
         for n in graph.canonical_order() {
             if self.identities().starts_anew(n) && self.is_effective(&graph.id(n)) {
@@ -108,7 +112,7 @@ impl MembershipView {
                 continue;
             }
             let effective = self.resolution().effective(n);
-            let void = self.declared_void_by(n).is_some();
+            let void = fell.contains(&n) || self.declared_void_by(n).is_some();
             if effective.is_none() && !void {
                 continue;
             }
@@ -155,10 +159,13 @@ impl MembershipView {
                         ModAction::Unmuted
                     },
                 ),
-                (Body::Void(_), _) => {
+                (Body::Void(_) | Body::ServerList(_), _) => {
                     // Its line stands no earlier than what it cancelled,
                     // whatever date it was signed with.
-                    let undone = self.undone_by(&graph.id(n));
+                    let undone = match by_lists.get(&n) {
+                        Some(fell) => fell.iter().filter_map(|i| self.as_undone(*i)).collect(),
+                        None => self.undone_by(&graph.id(n)),
+                    };
                     let was = |(_, a): &(IdentityId, ModAction)| match a {
                         ModAction::DeclaredVoid { entry, .. } => graph.idx(entry),
                         _ => None,
@@ -209,14 +216,57 @@ impl MembershipView {
         if self.declared_void_by(i) != Some(self.graph().id(n)) {
             return None;
         }
+        self.as_undone(i)
+    }
+
+    /// What the owner undid with the entry at `i`, and whom it was about.
+    fn as_undone(&self, i: usize) -> Option<(IdentityId, ModAction)> {
         let (target, was) = match self.checked_body(i)? {
             Body::Ban(b) => (b.target, Undone::Ban),
             Body::MemberRemove(b) => (b.target, Undone::Removal),
+            // (A list takes higher roles too. That one is only crossed out.)
+            Body::RoleSet(_) if self.declared_void_by(i).is_none() => return None,
             Body::RoleSet(b) => (b.target, Undone::Role(b.role)),
             _ => return None,
         };
         let by = self.entries()[i].author_identity();
-        let entry = *id;
+        let entry = self.graph().id(i);
         Some((target, ModAction::DeclaredVoid { entry, by, was }))
+    }
+
+    /// The bans, removals and roles that are void because the owner put whom
+    /// they are about on the list of servers, and whoever signed them didn't
+    /// know: by the list that did it. Of several it is the first that
+    /// counts. Only what somebody signed who had a rank, or anybody could
+    /// write lines here.
+    fn cancelled_by_lists(&self) -> BTreeMap<usize, Vec<usize>> {
+        let graph = self.graph();
+        let conflicts = &self.resolution().conflicts;
+        let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for n in 0..graph.len() {
+            let why = self.verdict_at(n);
+            if !matches!(
+                why,
+                Verdict::Invalid(Reason::OnlyTheOwner | Reason::ServerRank)
+            ) {
+                continue;
+            }
+            let Some(who) = self.checked_body(n).and_then(structural_removal) else {
+                continue;
+            };
+            let past = graph.past(n);
+            let by = self.entries()[n].author_identity();
+            if conflicts.is_listed(graph, &who, &past)
+                || self.seen(&past).role(&by) < Some(Role::Mod)
+            {
+                continue;
+            }
+            let beside = conflicts.lists_beside(graph, &who, n);
+            let first = beside.min_by_key(|l| (!self.verdict_at(*l).is_effective(), graph.id(*l)));
+            if let Some(list) = first {
+                out.entry(list).or_default().push(n);
+            }
+        }
+        out
     }
 }

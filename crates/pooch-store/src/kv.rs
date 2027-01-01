@@ -377,9 +377,11 @@ impl KvStore {
 
     /// Applies `ops` as one transaction. On `Ok` they survive a crash; on
     /// `Err` none of them took effect, in memory or (after a restart) on
-    /// disk, with one exception: if the file was being written anew and the
-    /// folder failed twice in a row just after that, a restart before the
-    /// next commit that works may find them after all. If there is much to
+    /// disk, with two exceptions, where a restart before the next commit
+    /// that works may find them after all: if the file was being written
+    /// anew and the folder failed twice in a row just after that, and if the
+    /// whole record was written, but neither making it last nor cutting it
+    /// off again worked. If there is much to
     /// write, the file is written anew ([`KvStore::commit_and_compact`]).
     pub fn commit(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
         if ops.is_empty() {

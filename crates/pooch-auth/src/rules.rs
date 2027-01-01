@@ -226,6 +226,9 @@ pub struct Facts {
     /// before somebody was let in puts out nobody above them. And if another
     /// entry from the same time gives the person a role, they have that.
     pub let_in: bool,
+    /// Any `member_add`: somebody comes in. Lifting a ban doesn't put them
+    /// out again if whoever lifted it hadn't seen that.
+    pub enters: bool,
     /// The effect.
     pub effect: Effect,
 }
@@ -346,6 +349,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         removal_of,
         was_out: false,
         let_in: false,
+        enters: false,
         effect,
     };
     let need = |min: Role| {
@@ -398,6 +402,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
             Ok(Facts {
                 rank: if server { Role::Admin } else { rank },
                 let_in: server,
+                enters: true,
                 ..add
             })
         }
@@ -477,8 +482,12 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
             } else if st.has_pending(&t) {
                 review_gate(&t)?;
                 // Dismissing a pending ban (or, spike 10, a pending
-                // removal) keeps the member, as a member.
-                MemberValue::Member(Role::Member)
+                // removal) keeps the member, as a member. If they were out
+                // when it was signed, they stay out.
+                match st.role(&t) {
+                    Some(_) => MemberValue::Member(Role::Member),
+                    None => MemberValue::NotMember,
+                }
             } else {
                 return Err(Reason::NotBanned);
             };

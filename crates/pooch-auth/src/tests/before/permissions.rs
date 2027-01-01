@@ -525,18 +525,25 @@ impl<'a> Policy<'a> {
         }
     }
 
-    fn rank_yields(&self, attacker: usize, fa: &Facts, fe: &Facts) -> bool {
-        let puts_out = |f: &Facts| {
-            f.removal_of.is_some()
-                && matches!(
-                    f.effect,
-                    Effect::Member {
-                        value: MemberValue::Banned | MemberValue::NotMember,
-                        ..
-                    }
-                )
-        };
-        puts_out(fe) && (puts_out(fa) || matches!(self.body(attacker), Some(Body::MemberAdd(_))))
+    /// Whether rank decides between the one at `attacker` and an entry with
+    /// the facts `fe` that is about the same person: not if the one lets
+    /// them in, nor between two that put them out, and the word that lifts a
+    /// ban is only against bans and removals.
+    fn rank_decides(&self, attacker: usize, fe: &Facts) -> bool {
+        let puts_out = fe.removal_of.is_some()
+            && matches!(
+                fe.effect,
+                Effect::Member {
+                    value: MemberValue::Banned | MemberValue::NotMember,
+                    ..
+                }
+            );
+        match self.body(attacker) {
+            Some(Body::MemberAdd(_)) => false,
+            Some(Body::Unban(_)) => puts_out,
+            Some(Body::Ban(_) | Body::MemberRemove(_)) => !puts_out,
+            _ => true,
+        }
     }
 }
 
@@ -610,7 +617,7 @@ impl LabelPolicy for Policy<'_> {
             && fa.target == fe.target
             && fa.rank > fe.rank
             && fa.effect != fe.effect
-            && !self.rank_yields(attacker, fa, fe)
+            && self.rank_decides(attacker, fe)
         {
             return Some(Reason::Outranked(id));
         }
@@ -624,7 +631,8 @@ impl LabelPolicy for Policy<'_> {
         let rank = self.max_rank[attacker];
         let removes = self.may_put_out[attacker] == Some(fe.author);
         let same = fe.target.is_some() && rules::structural_target(body) == fe.target;
-        (fe.authority && removes && rank >= fe.rank) || (same && rank > fe.rank)
+        (fe.authority && removes && rank >= fe.rank)
+            || (same && rank > fe.rank && self.rank_decides(attacker, fe))
     }
 
     fn seniority(&self, node: usize, facts: Option<&Facts>) -> u8 {
@@ -819,7 +827,22 @@ pub(crate) fn fold(
     };
 
     for (target, writes) in &member_w {
-        let top = latest(graph, writes);
+        let all_top = latest(graph, writes);
+        // Lifting a ban puts nobody out: if they were let in, and nobody
+        // who lifted one has seen that, then those words say nothing.
+        let lifts = |n: &usize| {
+            src.effective(*n).is_some_and(|(f, _)| {
+                f.removal_of.is_none()
+                    && matches!(&f.effect, Effect::Member { value, .. }
+                        if *value == MemberValue::NotMember)
+            })
+        };
+        let lifted: Vec<usize> = all_top.iter().copied().filter(lifts).collect();
+        let back = writes.iter().any(|&a| {
+            src.effective(a).is_some_and(|(f, _)| f.enters)
+                && !lifted.iter().any(|&u| graph.before(a, u))
+        });
+        let top: Vec<usize> = all_top.into_iter().filter(|n| !back || !lifts(n)).collect();
         let winner = top
             .iter()
             .copied()
