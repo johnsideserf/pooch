@@ -120,7 +120,8 @@ pub struct CommunityStore {
     book: Book,
     /// What [`CommunityStore::look_back`] found out.
     old_answers: OldAnswers,
-    pub(crate) tally: crate::room::Tally,
+    /// What people have started and left (boxed: a store is moved about).
+    pub(crate) tally: Box<crate::room::Tally>,
 }
 
 /// Whose entry (author, device and what it cites, hashed), in which log, and
