@@ -862,6 +862,9 @@ impl HostCore {
     /// A mailbox frame from a signed-in session. It is never told to
     /// anybody, nor counted anywhere but in the mailbox's own memory.
     fn on_mail(&mut self, from: PeerId, bytes: &[u8]) {
+        if self.mail.is_none() {
+            return;
+        }
         let Some(Session::Authed { identity, device }) = self.sessions.get(&from) else {
             return;
         };

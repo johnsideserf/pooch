@@ -1791,6 +1791,12 @@ impl MemberCore {
         Ok(talk)
     }
 
+    /// How many frames from the server wait to be read (tests).
+    #[doc(hidden)]
+    pub fn private_unread(&self) -> usize {
+        self.private.heard.len()
+    }
+
     /// Every conversation in which there is something to see, and every group
     /// that you started.
     pub fn private_talks(&self) -> Vec<PrivateTalk> {

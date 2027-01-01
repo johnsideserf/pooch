@@ -1555,7 +1555,9 @@ impl Core for MemberCore {
                             self.files_error = Some(e);
                         }
                     }
-                    Some(&CH_MAIL) if self.auth == AuthState::Ready => {
+                    Some(&CH_MAIL)
+                        if self.auth == AuthState::Ready && crate::mail::switch::is_on() =>
+                    {
                         if let Ok(m) = MailMsg::decode(&b[1..]) {
                             self.private.hear(m);
                         }

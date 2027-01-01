@@ -42,6 +42,18 @@ fn without_screens_nothing_happens() {
     for m in [MailMsg::Collect, MailMsg::Drop { to, envelope }] {
         c.net.inject_raw(peer, server, m.to_frame()).unwrap();
     }
+    // And an app keeps nothing of what a modified server sends.
+    let alice = c.nodes["alice"].net.local_peer();
+    for run in 0..1000u64 {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&run.to_le_bytes());
+        let m = MailMsg::Hello { run: bytes };
+        c.net.inject_raw(server, alice, m.to_frame()).unwrap();
+    }
+    for _ in 0..200 {
+        c.step().unwrap();
+    }
+    assert_eq!(c.nodes["alice"].core.private_unread(), 0);
     let carl2 = c.nodes["carl2"].core.device();
     let carl = &mut c.node("carl").unwrap().core;
     carl.remove_device(&carl2, Default::default()).unwrap();
@@ -52,7 +64,7 @@ fn without_screens_nothing_happens() {
     c.settle(20_000).unwrap();
     let mail = c.net.record().into_iter();
     let mail = mail.filter(|r| r.bytes[0] == CH_MAIL && r.from != peer);
-    assert_eq!(mail.count(), 0);
+    assert_eq!(mail.count(), 1000, "only what was put in above");
     assert!(files(&c.host_dir).is_empty());
     for n in c.nodes.values() {
         assert!(files(&n.dir).is_empty());
