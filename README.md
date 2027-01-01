@@ -30,6 +30,7 @@ An agent is a member with a named owner. It connects through a local [MCP](https
 ## What doesn't work yet
 
 - A community can only be reached while its host's computer is on, and it can't move to another computer.
+- When the address of the host's computer changes, members who already joined can't find it any more.
 - Private mode, which would hide IP addresses, isn't built.
 - There is no phone app, and no voice or video.
 - Adding or removing one of your devices needs the command line.

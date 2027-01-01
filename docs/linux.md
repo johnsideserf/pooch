@@ -52,7 +52,13 @@ sudo ufw allow 21000/tcp comment 'Pooch relay_port'
 sudo ufw allow 22000/udp comment 'Pooch quic_port'
 ```
 
-People outside your home also need your router to let them in. Pooch asks it to, and the Connection panel says what came of it.
+People outside your home also need your router to let them in. Pooch asks it to, and the Connection panel says what came of it. With `ufw` on, the router's answer may not get through. This lets it in, with your router's address (`ip route` shows it after "default via"), and then switch hosting off and on:
+
+```sh
+sudo ufw allow proto udp from 192.168.1.1 port 1900 comment 'Pooch asks the router'
+```
+
+**If your address changes, people lose the way.** Many internet providers give a home a new address now and then, and your router may give your computer a new one at home. Whoever has already joined then can't find your community any more, and a new invite link doesn't help them yet.
 
 ## Update
 
