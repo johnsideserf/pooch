@@ -161,6 +161,16 @@ fn a_letter_can_count_again() {
     assert_eq!(standing(&w, &key(200)), Standing::Never);
 }
 
+/// This device lost a part of the membership log, and is getting it back. It
+/// doesn't know any more what it had when a letter came, so it waits, and
+/// doesn't take a letter of a removed device for an old one.
+#[test]
+fn what_was_here_once_and_is_gone_leaves_a_letter_waiting() {
+    let t = theft();
+    assert_eq!(t.phones(t.removed, None), Standing::Refused);
+    assert_eq!(t.phones(other(77), None), Standing::Waits);
+}
+
 #[test]
 fn what_waited_before_the_removal_counts_and_nothing_else() {
     let mut t = theft();

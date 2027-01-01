@@ -45,12 +45,12 @@
 //! ## What other members can find out
 //!
 //! No frame says how much private mail there is. The server's receipts can
-//! only be read by itself. Two things are left, both by handing over junk:
-//! that a mailbox is full (and so when its device emptied it), and that all
-//! mailboxes together are. The limits are partly random, so that says little
-//! about how much was in them before. A third one is a guess by the clock:
-//! when somebody is put out, the server is busy for longer if hundreds of
-//! envelopes wait.
+//! only be read by itself. No limit that somebody can reach depends on what
+//! others do (`desk.rs`), with one exception: whoever hands over junk can
+//! find out that a mailbox is full, and so when its device emptied it. The
+//! limits are partly random, so that says little about how much was in it
+//! before. What is left is a guess by the clock: when somebody is put out,
+//! the server takes longer to sign that if thousands of envelopes wait.
 //!
 //! ## What makes it reliable
 //!

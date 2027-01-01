@@ -1307,6 +1307,23 @@ impl Private {
         assert!(self.kv.commit(vec![v], false).is_ok());
     }
 
+    /// Keeps all of these at once (measurements).
+    #[cfg(test)]
+    pub(crate) fn take_all(&mut self, all: Vec<Signed>) {
+        let mut ops = Vec::new();
+        for s in all {
+            let at = s.letter().ts;
+            self.keep(s, at, &mut ops);
+        }
+        while !ops.is_empty() {
+            let rest = ops.split_off(ops.len().min(5000));
+            assert!(
+                self.commit(std::mem::replace(&mut ops, rest), false)
+                    .is_ok()
+            );
+        }
+    }
+
     /// A letter as it was signed (tests).
     #[cfg(test)]
     pub(crate) fn letter(&self, id: &LetterId) -> &Letter {

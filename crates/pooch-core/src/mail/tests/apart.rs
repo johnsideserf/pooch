@@ -90,6 +90,9 @@ fn no_root_stands_in_two_statements() {
     c.settle(20_000).unwrap();
     c.go_offline("bob").unwrap();
     say(&mut c, "alice", "bob", "psst");
+    // From the devices that are removed later: they count all the same.
+    say(&mut c, "carl2", "bob", "from the first");
+    say(&mut c, "carl3", "bob", "from the second");
     steps(&mut c, 40);
     let collect = MailMsg::Collect.to_frame();
     c.frames_after_the_tick(Some((peer(&c, "carl"), collect)));
@@ -122,4 +125,8 @@ fn no_root_stands_in_two_statements() {
     c.come_back("bob").unwrap();
     c.run_until(3000, |c| texts(c, "bob", "alice").len() == 3)
         .unwrap();
+    steps(&mut c, 60);
+    let mut carls = texts(&c, "bob", "carl");
+    carls.sort();
+    assert_eq!(carls, ["from the first", "from the second"]);
 }

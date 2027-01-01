@@ -565,3 +565,50 @@ fn a_damaged_mailbox_is_told_and_stops_nothing() {
             .unwrap();
     }
 }
+
+/// A removal while all mailboxes are full. Nobody can chat while the server
+/// is busy, so the longest step is what counts.
+#[test]
+#[ignore = "a measurement"]
+fn a_removal_with_full_mailboxes() {
+    use std::time::Instant;
+    let memory = |what: &str| {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = |k: &str| s.lines().find(|l| l.starts_with(k)).map(str::to_string);
+        println!("{what}: {:?} {:?}", line("VmRSS"), line("VmHWM"));
+    };
+    for many in [1000u32, 20_000, 100_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let people: Vec<PublicKey> = (0..100).map(|n| PublicKey([n; 32])).collect();
+        let mut s = shelf::Shelf::open(dir.path()).unwrap();
+        for n in 0..many {
+            let mut e = vec![7; SIZES[0]];
+            e[..4].copy_from_slice(&n.to_be_bytes());
+            let to = people[n as usize % 100];
+            s.put(to, hash_blake3(&e), &e).unwrap().unwrap();
+        }
+        assert!(s.sync());
+        memory(&format!("{many} wait"));
+        let (start, mut longest) = (Instant::now(), std::time::Duration::ZERO);
+        let t = Instant::now();
+        let mut done = s.now_at(&[Hash([1; 32])], true, &[]).unwrap().is_some();
+        let first = t.elapsed();
+        let mut steps = 1;
+        while !done {
+            let t = Instant::now();
+            done = s.go_on().unwrap().is_some();
+            s.sync();
+            longest = longest.max(t.elapsed());
+            steps += 1;
+        }
+        println!(
+            "first {first:?}, longest after {longest:?}, {steps} steps, {:?}",
+            start.elapsed()
+        );
+        memory("after");
+        let t = Instant::now();
+        drop(s);
+        shelf::Shelf::open(dir.path()).unwrap();
+        println!("opened in {:?}", t.elapsed());
+    }
+}

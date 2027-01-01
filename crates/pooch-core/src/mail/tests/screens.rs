@@ -713,3 +713,66 @@ fn what_cant_be_told_isnt_called_sent() {
         [PrivateState::NotSent(_)]
     ));
 }
+
+// ---------------------------------------------------------------------
+// Measurements
+// ---------------------------------------------------------------------
+
+/// What years of messages cost: `cargo test --release -p pooch-core --lib
+/// fifty_thousand -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn fifty_thousand_messages() {
+    use std::time::Instant;
+    const MANY: u64 = 50_000;
+    let (_d, mut c) = pack(540);
+    let bob = c.identity("bob").unwrap();
+    let base = letter(&c, "bob", ["alice", "bob"], "");
+    let (by, mut before) = (key(&c, "bob"), Vec::new());
+    let mut all = Vec::new();
+    for n in 1..=MANY {
+        let mut l = base.clone();
+        (l.n, l.ts) = (n, 1_700_000_000_000 + n);
+        l.content = message(&format!("{n}: {}", "about a hundred characters ".repeat(4)));
+        l.parents = std::mem::take(&mut before);
+        let s = l.sign(&by, &SALT);
+        before = vec![s.id()];
+        all.push(s);
+    }
+    let core = &mut c.node("alice").unwrap().core;
+    core.private.take_all(all);
+    say(&mut c, "alice", "bob", "the newest");
+    steps(&mut c, 60);
+    let path = c.nodes["alice"].dir.join(bag::FILE);
+    let len = || std::fs::metadata(&path).unwrap().len();
+    println!("file {} MB", len() >> 20);
+    let t = Instant::now();
+    c.restart("alice").unwrap();
+    println!("start {:?}", t.elapsed());
+    steps(&mut c, 200);
+    let core = &c.nodes["alice"].core;
+    let t = Instant::now();
+    let v = core.private_view(&bob, Page::newest(50));
+    println!("newest 50: {:?}", t.elapsed());
+    let t = Instant::now();
+    assert_eq!(core.private_talks().len(), 1);
+    println!("list: {:?}", t.elapsed());
+    let target = v.messages.last().unwrap().id;
+    let other = v.messages[10].id;
+    let core = &mut c.node("alice").unwrap().core;
+    let (was, t) = (len(), Instant::now());
+    core.private_forget(&other).unwrap();
+    println!("delete here: {:?}, {} bytes more", t.elapsed(), len() - was);
+    let talk = core.private_with(&bob);
+    let (was, t) = (len(), Instant::now());
+    core.private_write(&talk, Content::Delete { target })
+        .unwrap();
+    println!("for all: {:?}, {} bytes more", t.elapsed(), len() - was);
+    let copy = tempfile::tempdir().unwrap();
+    let whole = copy.path().join("copy");
+    std::fs::copy(&path, &whole).unwrap();
+    let (mut kv, _) = pooch_store::KvStore::open(&whole).unwrap();
+    let t = Instant::now();
+    kv.compact().unwrap();
+    println!("writing all anew, as before: {:?}", t.elapsed());
+}
