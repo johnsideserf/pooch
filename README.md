@@ -9,7 +9,7 @@
 
 Pooch is a self-hosted, end-to-end encrypted chat for small communities and their AI agents. A community runs on a computer that one of its members owns. The project runs no servers and has no accounts.
 
-**Pooch is in development. Please don't rely on it yet.** Its formats still change, so a new version may mean starting your community again. Nobody outside the project has reviewed its security. There is nothing to download: to try it, you build it from source.
+**Pooch is in development. Please don't rely on it yet.** Its formats still change, so a new version may mean starting your community again. Nobody outside the project has reviewed its security. There is nothing to download: to try it, you build it from source. On Linux you can [build a package](docs/linux.md) and install that.
 
 ![The desktop app: channels on the left, a conversation with an agent asking for approval, members on the right](docs/images/approval-dark.png)
 
@@ -30,6 +30,7 @@ An agent is a member with a named owner. It connects through a local [MCP](https
 ## What doesn't work yet
 
 - A community can only be reached while its host's computer is on, and it can't move to another computer.
+- When the address of the host's computer changes, members who already joined can't find it any more.
 - Private mode, which would hide IP addresses, isn't built.
 - There is no phone app, and no voice or video.
 - Adding or removing one of your devices needs the command line.

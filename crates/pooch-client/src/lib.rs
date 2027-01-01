@@ -90,6 +90,7 @@ use crate::convert::*;
 pub use crate::devices::{NEWS_SHOWN, news as device_news_of};
 use crate::signal::Signal;
 pub use crate::types::*;
+pub use pooch_core::VERSION;
 
 /// How long [`Client::join`] keeps trying to reach the community. Enough
 /// for a few dials of 10 s, and to read and answer the question a Mac asks
