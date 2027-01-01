@@ -203,6 +203,11 @@ impl Groups {
         let mut inserted = 0;
         for _ in 0..ROUNDS {
             let bodies = self.engine.step(node.store(), &profile.device, now);
+            // (To find out what there is to save takes a look at everything
+            // too.)
+            if self.engine.was_left_out() {
+                break;
+            }
             // State first: a Commit's private half must survive a crash
             // before the Commit can leave this machine.
             self.save()?;

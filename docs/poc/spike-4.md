@@ -18,6 +18,7 @@ checkpoint).
   - `ids`: group IDs and leaf credentials.
   - `roster`: who should be a leaf where; sequencer and committer priority.
   - `chain`: reading the key log, and picking one Commit per epoch.
+  - `kept`: the key log as it was read, kept from step to step.
   - `mls`: openmls calls.
   - `period`: period keys and sealing.
   - `history`: history grants.
@@ -75,6 +76,7 @@ follows it.
    - *Why not simply wait for the first server before going back?* Then two apps that meet without that server would stay on different chains, and couldn't read each other until it is back, or never.
    - *Why not make the Commit anew?* The first one is published. A server may have ordered it already, others have followed it, and nothing takes it back.
 9. **A clock that is wrong for a while.** A computer may start years behind, or ahead, and be put right a little later. So the app doesn't measure how old something is with the clock itself, but with a count of the time that passed (`pooch-group/src/clock.rs`). If the clock goes back, the count goes on from where it was, and when the clock comes to where it had been, the count is what it would have been without that. If the clock leaps ahead by more than ten minutes, as after sleep, nothing is deleted because of that until it has kept to it for ten minutes; if it goes back before, the leap is forgotten. So what is kept goes neither too early nor much later, also if the clock jumps to and fro. What is left: a clock that stays ahead for more than ten minutes, or leaps ahead twice in a row, is believed, and things go too early. So does what is made in the first ten minutes after a sleep of days, if the clock goes back within those minutes and is put right again. If it was ahead by some hours and is put right while the app is closed, things may stay for those hours longer. On the very first start there is nothing to compare the clock with. An app that is open for less than ten minutes at a time deletes the next time it is opened. The waits before somebody orders or proposes a Commit, and the weekly renewal, go by the same count; key packages go by the clock, since others judge them by theirs.
+10. **A long key log.** It only grows, and an app takes up to 20 steps a second. So each entry is read once, when it comes in (`pooch-group/src/kept.rs`), and a step that finds nothing to do is followed by none for a second, unless something new is in the membership log or the key log. (Another store, other settings, a clock that goes back, a save that failed, and whether anything is missing here count as new too.) What is kept is the same as a fresh reading at all times. It is thrown away whenever the membership log grows or the store is another one, since either can change what every entry is worth. A new order, a late piece of a large Commit, and what the device has applied change single Commits, and only those are looked at again. Tests, and every debug build, read the whole log as well at each step and stop if the two differ. What depends on time alone, or on a statement or a message, is seen up to a second later than before.
 
 A Commit is checked against the membership state at the Commit entry's own
 `auth_heads`, so the verdict never changes later. A Commit is rejected if
@@ -181,7 +183,29 @@ members already exceeds. MLS messages over 12 KiB are therefore split:
 
 - the pieces go into content-addressed `key_blob` entries of up to 20 KiB;
 - the `mls_commit` lists their hashes (`Blob::Parts`);
-- a Commit counts only once all its pieces are present.
+- a Commit counts only once all its pieces are present;
+- a Commit and its Welcome may have 16 MiB together once put together
+  (`MOST_BYTES`). A larger one is none, on every device alike. Without a
+  limit a few kB that name one piece again and again could have any size.
+
+Nobody puts one together before looking at it: what an app keeps of the key
+log says only where the bytes are, and putting 1 MB together counts as one
+of the few looks of a step. A piece may be named twice. To forbid it would
+help an attacker: with key packages filled in the right way an honest
+Welcome has the same 20 KiB twice, and nobody could be let in any more.
+
+| Devices | All let in at once: Commit, Welcome | One more | New keys |
+|---|---|---|---|
+| 200 | 0.54 MB, 0.53 MB | 2 kB, 0.29 MB | 0.25 MB |
+| 1,000 | 2.7 MB, 2.6 MB | 2 kB, 1.4 MB | 1.2 MB |
+| 2,000 | 5.5 MB, 5.3 MB | 2 kB, 2.9 MB | 2.4 MB |
+
+(New keys: the worst case, when nobody else in the group has made a Commit
+yet.) About 3,000 devices can be let in at once. If there are more, the app
+that lets them in takes several Commits. If there is no room for even one
+more, it tries again after an hour, and removals and new keys go on. An app
+lets nobody in with a key package of more than 8 kB (a real one has
+2.7 kB): what somebody fills it with would be in every later Welcome.
 
 The test `large_welcome_is_split_into_blobs` covers this. The control
 channel's inline Welcome is sent only if it is 16 KiB or less; otherwise
@@ -391,7 +415,7 @@ the answers are built:
 
 `pooch-sim/tests/prepared.rs`: an app that goes back past a Commit of its own, which then wins after all (one server, the owner's and an admin's app). It follows it, whether it had only proposed or already applied it; with restarts in between; when the app dies before going back or coming back is saved; when it had come in with the Commit before, and so has no snapshot. What is written meanwhile is read once by everybody. It makes no second Commit for the slot, and if there are two after a lost log, it can follow either. What is set aside is gone after 72 hours, and ten minutes after the start of an app that was closed; a clock that was behind, ahead or jumped to and fro doesn't delete it earlier, with restarts in between or not, nor keep it longer; it is never more than four per group and holds no private key of a key package. The same bytes, signed again for another slot or in a way that is wrong for everybody, don't bring it back. `pooch-core/tests/mls_storage.rs` checks that it is saved, and gone from the file.
 
-`pooch-sim/tests/ordered.rs`: junk Commits that the server or an admin has ordered, by a device that never counted or by a member. An app looks at a few in each step, and at none again after a start; a real Commit after them has its turn; the order of arrival changes nothing. `pooch-group/tests/large.rs`: an app that goes back in all its channels at once can save that.
+`pooch-sim/tests/ordered.rs`: junk Commits that the server or an admin has ordered, by a device that never counted or by a member. An app looks at a few in each step, and at none again after a start; a real Commit after them has its turn; the order of arrival changes nothing. When nothing happens, nothing is read, and a new entry is read alone; everything that counts as new ends the rest at once. `pooch-sim/tests/kept.rs`: what is kept of the key log against a fresh reading, one test for each thing that it depends on, and random logs. It also counts what pieces cost that come after their Commits, and what Commits take that name the same pieces. The simulator compares the two at every step of every test. `pooch-group/tests/large.rs`: an app that goes back in all its channels at once can save that.
 
 `pooch-core/tests/memnet.rs`:
 
@@ -427,7 +451,7 @@ Wire: golden vectors for every new kind, for a really sealed message and for its
 - **An app that has lost a snapshot it needs has to wait for the server.** openmls doesn't apply a device's own Commits again. If one lies between the last snapshot and the slot to go back to, the device can't read or write in the group until a Commit wins that is early enough. Snapshots from before own Commits are kept, so that happens only to an app that was alone for more than half a year (26 of them), if the server took some of its Commits and not the rest.
 - **An own Commit that wins too late is lost to its author.** If the first server's order for it comes more than 72 hours after the device went back, or the device had more than four such Commits in one group, the device refuses its own Commit and stays outside that channel until it is taken out and let in again. Everybody else goes on. While the first server is away, an admin with a changed app can bring that about: they order a Commit, let the device build on it, and then order another for the same slot.
 - **Somebody in a direct message can block it.** The server can't check a Commit there, so it may order one that only looks right, and the others then wait. Somebody in a group message can stop their own removal this way, and so can whoever has a stolen device of somebody in it. Nobody reads more than they should, because no app seals while somebody unwanted is in the group. In a group message a new conversation without that person works. Between two people there is no way out yet: opening the conversation again gives the same one.
-- **A long key log makes every step slower.** Each step reads all of it. Commits that are ordered but worth nothing stay there like anything else: a changed app of an admin can order thousands, and anybody can get the server to order hundreds in a direct message of their own (715 in a test). With 5,000 of them a step takes about 0.1 s, with 700 about 0.01 s. An app takes up to 20 steps a second, so 5,000 keep one processor core busy for as long as it runs. An app that hasn't seen them yet also needs a minute or two to look at 5,000, a few in each step, and meanwhile that one channel or conversation waits: a real Commit there has its turn after them. The others go on: they take turns at the few looks of a step, so a new Commit in another channel waits for a step or two for each channel with such junk. After that it knows the answers, also after a start.
+- **Junk in the key log stays there.** Commits that are ordered but worth nothing are entries like any other: a changed app of an admin can order thousands, and anybody can get the server to order hundreds in a direct message of their own (715 in a test). They no longer make every step slower (point 10 above), but two things remain. Each new entry of the *membership* log has the key log read again, about 0.1 s with 5,000 of them, and so does each start. And an app that hasn't seen them yet looks at a few in each step, 5,000 in half a minute to a minute, and meanwhile that one channel or conversation waits: a real Commit there has its turn after them. The others go on: they take turns at the few looks of a step, so a new Commit in another channel waits for a step or two for each channel with such junk. After that it knows the answers, also after a start. (Looking at one takes 4 to 5 ms, because it means working out an old state of the community. More looks in each step would hold up everything else in the app.)
 - **A server can throw people out.** It orders everything, so a hostile one can order a second Commit for a slot when nobody has a copy to go back to any more. No rule about copies prevents that.
 - **Before the list of servers may ever change:** a device goes back as soon as another Commit than its own is first at a slot, and checks that one only then. If it has no copy, it leaves the group. The server's orders come first, so nobody can use that today. If a server left the list, its orders would lapse all at once, and one junk order for an old slot, planted before by an admin, would throw everybody out for good. No app changes the list. Whoever builds that has to see to it that a device never goes back without a copy.
 - **What a device remembers of a Commit belongs to one version of the rules.** Whether it was right (`i/` and `l/` in the state file) is never asked again. If a later version judges Commits in another way, an updated device keeps its old answers and a new one gets others. Such a change has to drop the remembered ones, and everybody has to have the version first.

@@ -41,6 +41,7 @@
 //! [`pooch_auth::MembershipView::check_key_entry`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pooch_auth::{ContentReason, ContentVerdict, MembershipView, Verdict};
@@ -120,6 +121,7 @@ pub struct CommunityStore {
     book: Book,
     /// What [`CommunityStore::look_back`] found out.
     old_answers: OldAnswers,
+    which: Which,
     /// What people have started and left (boxed: a store is moved about).
     pub(crate) tally: Box<crate::room::Tally>,
 }
@@ -149,6 +151,24 @@ impl Clone for OldAnswers {
 impl std::fmt::Debug for OldAnswers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OldAnswers")
+    }
+}
+
+/// Which store this is, in this process: a copy may go on with other entries
+/// than the one it was made from, so it is another.
+#[derive(Debug)]
+struct Which(u64);
+
+impl Which {
+    fn next() -> Which {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Which(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Clone for Which {
+    fn clone(&self) -> Self {
+        Which::next()
     }
 }
 
@@ -213,6 +233,7 @@ impl CommunityStore {
             require_sealed: false,
             book: Book::default(),
             old_answers: OldAnswers::default(),
+            which: Which::next(),
             tally: Default::default(),
         };
         store.index_seq(&g);
@@ -782,6 +803,10 @@ impl CommunityStore {
         })
     }
 
+    /// Nothing but the membership log may decide here. What an engine keeps
+    /// of the key log is read anew when that log grows
+    /// ([`CommunityStore::grown`]), and not when a statement comes in: those
+    /// decide about messages only ([`CommunityStore::standing`]).
     fn key_status(&self, id: &EntryId) -> EntryStatus {
         let Some(e) = self.get(id) else {
             return EntryStatus::Invalid(Invalid::BadBody);
@@ -1111,6 +1136,18 @@ impl CommunityStore {
     /// (spike 11).
     pub fn entries_in(&self, log: &LogId) -> &[SignedEntry] {
         self.content.get(log).map_or(&[], |c| c.entries.as_slice())
+    }
+
+    /// How far the two logs that decide about groups have grown: which store
+    /// this is, and how many entries its membership log and its key log
+    /// have. Entries are only ever added, so if all three are the same,
+    /// both logs are, and with them the status of every entry of the key
+    /// log. If only the last is higher, entries were added at the end of
+    /// [`CommunityStore::entries_in`]. (Two stores can have as many entries
+    /// and not the same ones.)
+    pub fn grown(&self) -> (u64, usize, usize) {
+        let keys = self.entries_in(&self.keys).len();
+        (self.which.0, self.membership.len(), keys)
     }
 
     /// Changes whenever the status of an entry already stored may have: a

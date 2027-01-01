@@ -1305,7 +1305,7 @@ fn somebody_banned_gets_no_history_any_more() {
     let server = sim.identity("server").unwrap();
     let grants = |sim: &Sim| {
         let grants = KeyLog::read(sim.store("server").unwrap()).grants;
-        let hers = grants.iter().filter(|g| g.device == eve);
+        let hers = grants.values().filter(|g| g.device == eve);
         hers.filter(|g| g.author == server).count()
     };
     let before = grants(&sim);
@@ -1460,7 +1460,7 @@ fn a_first_commit_that_the_server_has_is_not_made_anew() {
     let g = kind.group_ref(&sim.community());
     let ordered = |sim: &Sim| {
         let log = KeyLog::read(sim.store("server").unwrap());
-        log.orders.iter().any(|o| o.group == g)
+        log.orders.values().flatten().any(|o| o.group == g)
     };
     while !ordered(&sim) {
         sim.step();

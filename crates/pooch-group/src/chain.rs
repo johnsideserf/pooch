@@ -17,14 +17,14 @@
 //! runs the same walk while applying Commits, because only a member at
 //! the right epoch can tell whether a Commit is valid.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use pooch_crypto::PublicKey;
 use pooch_log::CommunityStore;
-use pooch_wire::body::{Body, GroupRef};
-use pooch_wire::{EntryId, Hash, IdentityId, Kind};
+use pooch_wire::body::{Body, GroupRef, MlsCommit};
+use pooch_wire::{EntryId, IdentityId, Kind, SignedEntry};
 
-use crate::blob::resolve;
+use crate::blob::{MlsBytes, Pieces, place};
 use crate::roster::sequencers;
 
 /// A published key package.
@@ -55,10 +55,10 @@ pub struct CommitRec {
     pub epoch: u64,
     /// The chain Commit before it (`None` for a group's first).
     pub prev: Option<EntryId>,
-    /// The MLS Commit message.
-    pub commit: Vec<u8>,
+    /// The MLS Commit message: where it is.
+    pub commit: MlsBytes,
     /// The MLS Welcome for added leaves.
-    pub welcome: Option<Vec<u8>>,
+    pub welcome: Option<MlsBytes>,
     /// Membership heads the author cited: membership checks use the state
     /// there, so a Commit's validity never changes later.
     pub auth_heads: Vec<EntryId>,
@@ -93,19 +93,22 @@ pub struct GrantRec {
     pub group: GroupRef,
     /// The device it is for.
     pub device: PublicKey,
-    /// The key package whose init key it is sealed to.
+    /// The key package whose init key it is sealed to. (What is sealed is in
+    /// the entry. Only one device ever opens it.)
     pub key_package: EntryId,
-    /// HPKE KEM output.
-    pub kem_output: Vec<u8>,
-    /// HPKE ciphertext.
-    pub ciphertext: Vec<u8>,
+}
+
+impl CommitRec {
+    fn held(&self) -> usize {
+        self.commit.held() + self.welcome.as_ref().map_or(0, MlsBytes::held)
+    }
 }
 
 /// A slot: group, epoch, previous chain Commit.
 pub type Slot = (GroupRef, u64, Option<EntryId>);
 
 /// The accepted entries of a key log.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyLog {
     /// Key packages per device, in display order.
     pub kps: BTreeMap<PublicKey, Vec<KpRec>>,
@@ -113,10 +116,10 @@ pub struct KeyLog {
     pub commits: BTreeMap<EntryId, CommitRec>,
     /// Commit IDs per slot, sorted.
     pub slots: BTreeMap<Slot, Vec<EntryId>>,
-    /// Orders, sorted by the Commit that they are for.
-    pub orders: Vec<OrderRec>,
-    /// Grants.
-    pub grants: Vec<GrantRec>,
+    /// Orders by the Commit that they are for, sorted by entry ID.
+    pub orders: BTreeMap<EntryId, Vec<OrderRec>>,
+    /// Grants by entry ID.
+    pub grants: BTreeMap<EntryId, GrantRec>,
 }
 
 impl KeyLog {
@@ -156,24 +159,24 @@ impl KeyLog {
         let mut k = KeyLog::default();
         let mut bodies = Vec::new();
         let mut out = Vec::new();
-        let mut pieces: HashMap<Hash, Vec<u8>> = HashMap::new();
+        // (Of two with the same bytes the one that came first, as in
+        // [`crate::kept`].)
+        let mut pieces = Pieces::default();
+        for e in store.entries_in(&store.key_log()) {
+            if e.entry().kind == Kind::KEY_BLOB {
+                pieces.take(e);
+            }
+        }
         for e in store.key_entries() {
             let f = e.entry();
+            if f.kind == Kind::KEY_BLOB {
+                continue;
+            }
             let accepted = store.status(&e.id()).is_some_and(|s| s.is_accepted());
             if !accepted && f.kind == Kind::MLS_COMMIT {
                 out.push(e);
             }
-            // Pieces are found by the hash of what is in them, so it doesn't
-            // matter whose they are.
-            if !accepted && f.kind != Kind::KEY_BLOB {
-                continue;
-            }
-            let Ok(body) = Body::decode(f.kind, &f.body) else {
-                continue;
-            };
-            if let Body::KeyBlob(b) = body {
-                pieces.insert(b.address(), b.data);
-            } else {
+            if accepted && let Ok(body) = Body::decode(f.kind, &f.body) {
                 bodies.push((e, body));
             }
         }
@@ -195,71 +198,80 @@ impl KeyLog {
             }
         }
         for (i, (e, body)) in bodies.into_iter().enumerate() {
-            let f = e.entry();
             match body {
-                Body::KeyPackage(b) => k.kps.entry(f.device).or_default().push(KpRec {
-                    entry: e.id(),
-                    identity: e.author_identity(),
-                    device: f.device,
-                    bytes: b.key_package,
-                }),
-                Body::MlsCommit(b) => {
-                    // Not a candidate until every piece has arrived.
-                    let Some(commit) = resolve(&b.commit, &pieces) else {
-                        continue;
-                    };
-                    let welcome = match &b.welcome {
-                        None => None,
-                        Some(w) => match resolve(w, &pieces) {
-                            Some(w) => Some(w),
-                            None => continue,
-                        },
-                    };
-                    let id = e.id();
-                    k.slots
-                        .entry((b.group, b.epoch, b.prev))
-                        .or_default()
-                        .push(id);
-                    k.commits.insert(
-                        id,
-                        CommitRec {
-                            id,
-                            author: e.author_identity(),
-                            device: f.device,
-                            group: b.group,
-                            epoch: b.epoch,
-                            prev: b.prev,
-                            commit,
-                            welcome,
-                            auth_heads: f.auth_heads.clone(),
-                            counts: i < counted,
-                        },
-                    );
-                }
-                Body::MlsOrder(b) => k.orders.push(OrderRec {
-                    id: e.id(),
+                Body::MlsCommit(b) => k.add_commit(e, &b, &pieces, i < counted),
+                other => k.add(e, other),
+            }
+        }
+        k
+    }
+
+    /// Adds a Commit, unless it is no candidate ([`place`]).
+    pub(crate) fn add_commit(
+        &mut self,
+        e: &SignedEntry,
+        b: &MlsCommit,
+        pieces: &Pieces,
+        counts: bool,
+    ) {
+        let Some((commit, welcome)) = place(e, b, pieces) else {
+            return;
+        };
+        let (id, f) = (e.id(), e.entry());
+        let slot = self.slots.entry((b.group, b.epoch, b.prev)).or_default();
+        if let Err(at) = slot.binary_search(&id) {
+            slot.insert(at, id);
+        }
+        let rec = CommitRec {
+            id,
+            author: e.author_identity(),
+            device: f.device,
+            group: b.group,
+            epoch: b.epoch,
+            prev: b.prev,
+            commit,
+            welcome,
+            auth_heads: f.auth_heads.clone(),
+            counts,
+        };
+        self.commits.insert(id, rec);
+    }
+
+    /// Adds an accepted entry that isn't a Commit: a key package as the
+    /// newest of its device.
+    pub(crate) fn add(&mut self, e: &SignedEntry, body: Body) {
+        let (id, device) = (e.id(), e.entry().device);
+        match body {
+            Body::KeyPackage(b) => self.kps.entry(device).or_default().push(KpRec {
+                entry: id,
+                identity: e.author_identity(),
+                device,
+                bytes: b.key_package,
+            }),
+            Body::MlsOrder(b) => {
+                let there = self.orders.entry(b.commit).or_default();
+                let at = there.partition_point(|o| o.id < id);
+                let rec = OrderRec {
+                    id,
                     author: e.author_identity(),
                     group: b.group,
                     epoch: b.epoch,
                     commit: b.commit,
-                }),
-                Body::HistoryGrant(b) => k.grants.push(GrantRec {
-                    id: e.id(),
+                };
+                there.insert(at, rec);
+            }
+            Body::HistoryGrant(b) => {
+                let rec = GrantRec {
+                    id,
                     author: e.author_identity(),
                     group: b.group,
                     device: b.device,
                     key_package: b.key_package,
-                    kem_output: b.kem_output,
-                    ciphertext: b.ciphertext,
-                }),
-                _ => {}
+                };
+                self.grants.insert(id, rec);
             }
+            _ => {}
         }
-        for ids in k.slots.values_mut() {
-            ids.sort();
-        }
-        k.orders.sort_by_key(|o| o.commit);
-        k
     }
 
     /// Every Commit proposed at a slot, sorted by entry ID.
@@ -290,12 +302,17 @@ impl KeyLog {
         out
     }
 
-    /// The orders for a Commit. (Every device asks this for each slot of
-    /// each chain at every step, so it can't go through all orders.)
+    /// How many bytes of entries this holds besides the store (tests).
+    #[doc(hidden)]
+    pub fn held(&self) -> usize {
+        let kps = self.kps.values().flatten().map(|k| k.bytes.len());
+        let commits = self.commits.values().map(CommitRec::held);
+        kps.chain(commits).sum()
+    }
+
+    /// The orders for a Commit.
     pub fn orders_for(&self, commit: &EntryId) -> &[OrderRec] {
-        let from = self.orders.partition_point(|o| o.commit < *commit);
-        let rest = &self.orders[from..];
-        &rest[..rest.partition_point(|o| o.commit == *commit)]
+        self.orders.get(commit).map_or(&[], Vec::as_slice)
     }
 
     /// True if any sequencer ordered something at this slot.
@@ -340,7 +357,7 @@ mod tests {
             group: Hash([50; 32]),
             epoch,
             prev: prev.map(|p| Hash([p; 32])),
-            commit: vec![id],
+            commit: MlsBytes::inline(Hash([id; 32]), 1),
             welcome: None,
             auth_heads: Vec::new(),
             counts: true,
@@ -369,8 +386,9 @@ mod tests {
         for ids in k.slots.values_mut() {
             ids.sort();
         }
-        k.orders = orders.to_vec();
-        k.orders.sort_by_key(|o| o.commit);
+        for o in orders {
+            k.orders.entry(o.commit).or_default().push(o.clone());
+        }
         k
     }
 
