@@ -330,6 +330,30 @@ fn a_disk_that_is_full_during_a_removal_loses_no_proof() {
     assert!(!d.is_building());
 }
 
+/// The ways are written, and then the flush with the root fails: it isn't
+/// stated before it is on the disk.
+#[test]
+fn a_root_isnt_stated_before_it_is_on_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let [bob, phone, alice] = [2, 18, 1].map(|n| PublicKey([n; 32]));
+    let mut d = a_desk(dir.path(), &[bob, phone, alice]);
+    give_piece(&mut d, phone, alice, 1, SIZES[0]);
+    d.shelf().sync_fails = true;
+    were(
+        &mut d,
+        &[Hash([8; 32])],
+        &[bob, phone, alice],
+        &[bob, alice],
+    );
+    assert!(!d.shelf().sync_fails, "it was tried");
+    assert!(d.is_building(), "it waits");
+    d.tick(1).unwrap();
+    assert!(!d.is_building());
+    let root = d.root().unwrap();
+    drop(d);
+    assert_eq!(Desk::open(dir.path()).unwrap().root(), Some(root));
+}
+
 /// A long letter, one of its pieces damaged: it is lost, and that is said.
 #[test]
 fn a_long_letter_with_a_damaged_piece_is_counted() {
