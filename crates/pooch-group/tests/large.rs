@@ -8,12 +8,13 @@ use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pooch_crypto::{PublicKey, SigningKey};
-use pooch_group::{Config, Engine, Records, key_entry, key_entry_raw};
+use pooch_group::chain::KeyLog;
+use pooch_group::{Config, Engine, HistoryPolicy, Records, key_entry, key_entry_raw};
 use pooch_log::CommunityStore;
 use pooch_store::{KvOp, KvStore};
 use pooch_wire::body::{
-    Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, MemberAdd, Role,
-    RoleSet, ServerList,
+    Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, KeyPackageBody,
+    MemberAdd, Role, RoleSet, ServerList,
 };
 use pooch_wire::{Entry, Hash, Kind, SignedEntry};
 
@@ -146,11 +147,15 @@ impl App {
         for i in 0..12 {
             let now = now + i * 6_000;
             for body in self.engine.step(&self.store, &self.key, now) {
-                self.seq += 1;
-                let e = key_entry(&self.store, &self.key, self.id, self.seq, &body, now);
-                self.store.insert_signed(e).unwrap();
+                self.say(&body, now);
             }
         }
+    }
+
+    fn say(&mut self, body: &Body, now: u64) {
+        self.seq += 1;
+        let e = key_entry(&self.store, &self.key, self.id, self.seq, body, now);
+        self.store.insert_signed(e).unwrap();
     }
 
     fn hear_all_of(&mut self, other: &App) {
@@ -231,6 +236,108 @@ fn goes_back(devices: usize, channels: usize, weeks: u64) {
         mb(save),
         mb(total(&live)),
     );
+}
+
+/// What the apps of the owner and of the server cost after `weeks` weeks in
+/// which the keys of every channel were renewed each week, and everybody
+/// published a key package every four weeks: a second in which nothing
+/// happens (20 steps), and the step after a new entry of the key log.
+fn costs_later(devices: usize, channels: usize, weeks: u64) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let [mut owner, mut server] = community(devices, channels, now);
+    // As a real server does: it hands older keys to whoever comes in.
+    server.engine.set_config(Config {
+        history: Some(HistoryPolicy::Everything),
+        ..Config::default()
+    });
+    server.run(now);
+    for w in 1..=weeks {
+        let now = now + w * WEEK;
+        // (Three are enough for a Commit and its order.)
+        for i in 0..3 {
+            let now = now + i * 20 * 60_000;
+            for body in server.engine.step(&server.store, &server.key, now) {
+                server.say(&body, now);
+            }
+        }
+        for _ in 0..devices / 4 {
+            let key_package = vec![1; 4_500];
+            server.say(&Body::KeyPackage(KeyPackageBody { key_package }), now);
+        }
+    }
+    owner.hear_all_of(&server);
+    let keys = server.store.key_entries();
+    let bytes: usize = keys.iter().map(|e| e.bytes().len()).sum();
+    println!(
+        "{devices} devices, {channels} channels, {weeks} weeks: {} entries in the key log, {} MB",
+        keys.len(),
+        bytes >> 20,
+    );
+    // (What each step did before it was kept, and more.)
+    let t = Instant::now();
+    let log = KeyLog::read(&server.store);
+    println!(
+        "  reading all of it once: {:.1?}, {} Commits",
+        t.elapsed(),
+        log.commits.len()
+    );
+    drop(log);
+    let mut now = now + weeks * WEEK + 3_600_000;
+    for (who, app) in [("owner", &mut owner), ("server", &mut server)] {
+        app.run(now);
+        now += 3_600_000;
+        app.run(now);
+        now += 3_600_000;
+        let t = Instant::now();
+        for _ in 0..20 {
+            now += 50;
+            app.engine.step(&app.store, &app.key, now);
+        }
+        let second = t.elapsed();
+        let key_package = vec![1; 4_500];
+        app.say(&Body::KeyPackage(KeyPackageBody { key_package }), now);
+        let t = Instant::now();
+        app.engine.step(&app.store, &app.key, now + 50);
+        let after = t.elapsed();
+        println!("  {who}: a second {second:.1?}, after a key entry {after:.1?}");
+    }
+}
+
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn what_an_honest_community_costs_after_years() {
+    for (devices, channels, weeks) in [
+        (20, 10, 50),
+        (20, 10, 150),
+        (20, 30, 150),
+        (60, 10, 150),
+        (200, 100, 10),
+        (200, 100, 20),
+    ] {
+        costs_later(devices, channels, weeks);
+    }
+}
+
+/// For each device in each channel a server asks which Commit let it in, to
+/// know whether it still needs older keys. It must not open all Welcomes
+/// for that at every look: with 200 people in 100 channels they are large,
+/// and that is asked 20,000 times.
+#[test]
+fn a_server_opens_each_welcome_once() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let [_, mut server] = community(6, 3, now);
+    server.engine.set_config(Config {
+        history: Some(HistoryPolicy::Everything),
+        ..Config::default()
+    });
+    server.run(now);
+    let (steps, opened) = (server.engine.steps_run(), server.engine.welcomes_opened());
+    assert_eq!(opened, 3, "one for each channel");
+    server.run(now + 100_000);
+    assert!(server.engine.steps_run() > steps);
+    assert_eq!(server.engine.welcomes_opened(), opened);
 }
 
 #[test]

@@ -397,6 +397,8 @@ impl Engine {
     /// The last [`Engine::take_changes`] did not reach the disk: the next
     /// one rewrites everything.
     pub fn save_failed(&mut self) {
+        // (With a step that is left out, the next try would be too.)
+        self.resting = None;
         self.disk.full = true;
         self.kp_store.mark_reset();
         for l in self.groups.values() {

@@ -62,6 +62,7 @@ use crate::chain::{CommitRec, KeyLog, KpRec, Slot};
 use crate::clock::Clock;
 use crate::history::{HistoryPolicy, decode_keys, encode_keys, grant_aad, grant_info};
 use crate::ids::{GroupKind, group_of};
+use crate::kept::{Kept, difference};
 use crate::mls::Package;
 use crate::period::{WEEK_MS, key_id, open_body, period_key, seal_body, sealed_of, week_of};
 use crate::provider::Prov;
@@ -112,6 +113,13 @@ pub struct Config {
     /// How many entries may be judged again to say what somebody coming
     /// back was shut out of ([`pooch_auth::MOST_JUDGED`]).
     pub most_judged: usize,
+    /// For how long steps are left out while nothing is new
+    /// ([`Engine::step`]).
+    pub rest_ms: u64,
+    /// Compare what is kept of the key log with the log itself at every
+    /// step, and panic if it isn't the same (tests; a debug build always
+    /// does).
+    pub compare: bool,
 }
 
 impl Default for Config {
@@ -120,6 +128,8 @@ impl Default for Config {
             delay_ms: DEFAULT_DELAY_MS,
             history: None,
             most_judged: pooch_auth::MOST_JUDGED,
+            rest_ms: 1_000,
+            compare: false,
         }
     }
 }
@@ -322,6 +332,11 @@ pub struct Engine {
     packages: BTreeMap<EntryId, Option<Package>>,
     /// How often it has checked a published key package. Not persisted.
     checked: u64,
+    /// Whom the Welcomes of Commits on its chains are for (names of key
+    /// packages), for the same reason.
+    welcomes: BTreeMap<EntryId, Vec<Vec<u8>>>,
+    /// How often it has opened one. Not persisted.
+    opened: u64,
     /// How often it has worked out an old state of the community. Not
     /// persisted.
     worked_out: u64,
@@ -329,6 +344,13 @@ pub struct Engine {
     pub(crate) looks: BTreeMap<EntryId, bool>,
     /// How many old states were worked out in this step ([`NEW_LOOKS`]).
     new_looks: usize,
+    /// The key log as far as it was read.
+    kept: Kept,
+    /// Set when a step found nothing to do ([`Engine::step`]).
+    pub(crate) resting: Option<Rest>,
+    left_out: bool,
+    /// How many steps there were that weren't left out. Not persisted.
+    steps_run: u64,
     /// The group with which the next step starts: the first that came after
     /// there were enough new ones ([`NEW_LOOKS`]).
     turn: Option<GroupRef>,
@@ -342,6 +364,17 @@ pub struct Engine {
     pub(crate) clock_saved: Clock,
     /// What is on disk, for incremental saves (see `persist`).
     pub(crate) disk: crate::persist::DiskState,
+}
+
+/// What a step that found nothing to do had looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rest {
+    /// The logs ([`CommunityStore::grown`]).
+    grown: (u64, usize, usize),
+    /// Whether the log here lacked nothing ([`Engine::nothing_missing`]).
+    whole: bool,
+    /// What the clock said.
+    since: u64,
 }
 
 /// Where local state stands against the chain walked so far.
@@ -493,9 +526,15 @@ impl Engine {
             keys_changed: 0,
             packages: BTreeMap::new(),
             checked: 0,
+            welcomes: BTreeMap::new(),
+            opened: 0,
             worked_out: 0,
             looks: BTreeMap::new(),
             new_looks: 0,
+            kept: Kept::default(),
+            resting: None,
+            left_out: false,
+            steps_run: 0,
             turn: None,
             forgot_key: false,
             clock: Clock::default(),
@@ -517,6 +556,7 @@ impl Engine {
     /// Changes the settings (e.g. a server's history policy).
     pub fn set_config(&mut self, cfg: Config) {
         self.cfg = cfg;
+        self.resting = None;
     }
 
     /// True if state changed since the last [`Engine::take_dirty`]: the
@@ -537,6 +577,7 @@ impl Engine {
             self.new_key_package(key, now)?;
         }
         self.kp_emitted = true;
+        self.resting = None;
         let bytes = self.kps.last().map(|k| k.bytes.clone()).unwrap_or_default();
         Ok(Body::KeyPackage(KeyPackageBody { key_package: bytes }))
     }
@@ -593,7 +634,7 @@ impl Engine {
                     .flat_map(|s| s.heads_of(&store.key_log()));
                 // What it orders comes after what it has. (After a fork in
                 // its statements nobody takes those any more.)
-                let orders = log.orders.iter();
+                let orders = log.orders.values().flatten();
                 let orders = orders.filter(|o| servers.contains(&o.author));
                 let mut later = heads.chain(orders.map(|o| &o.id));
                 later.any(|h| store.is_ancestor(&r.entry, h))
@@ -667,6 +708,9 @@ impl Engine {
         if self.looks.len() > log.commits.len() {
             self.looks.retain(|id, _| log.commits.contains_key(id));
         }
+        if self.welcomes.len() > log.commits.len() {
+            self.welcomes.retain(|id, _| log.commits.contains_key(id));
+        }
     }
 
     /// The newest key package that `leaf` can be added with now. Not simply
@@ -706,7 +750,56 @@ impl Engine {
     /// Runs one round. Returns key-log bodies to sign (with
     /// [`key_entry`]) and insert, in order. Call again after inserting
     /// them, and whenever new entries arrive or time passes.
+    ///
+    /// An app calls this 20 times a second, and nearly always nothing is
+    /// new. So once a step has changed nothing and had nothing to say, those
+    /// after it are left out until there is a new entry in the membership
+    /// log or the key log, or [`Config::rest_ms`] are over. A step that is
+    /// taken looks at everything, so it can't go by something out of date:
+    /// whatever else it depends on (waits that run out, statements,
+    /// messages) is only seen that much later.
     pub fn step(&mut self, store: &CommunityStore, key: &SigningKey, now: u64) -> Vec<Body> {
+        let rest = Rest {
+            grown: store.grown(),
+            whole: self.whole_since.is_some(),
+            since: now,
+        };
+        if let Some(r) = self.resting
+            && (r.grown, r.whole) == (rest.grown, rest.whole)
+            && now.abs_diff(r.since) < self.cfg.rest_ms
+        {
+            self.left_out = true;
+            return Vec::new();
+        }
+        self.left_out = false;
+        self.resting = None;
+        let before = std::mem::take(&mut self.dirty);
+        let mut kept = std::mem::take(&mut self.kept);
+        let out = self.full_step(store, &mut kept, key, now);
+        self.kept = kept;
+        // (Whatever it has looked at it has written down. So if it isn't
+        // through, something has changed.)
+        if out.is_empty() && !self.dirty {
+            self.resting = Some(rest);
+        }
+        self.dirty |= before;
+        out
+    }
+
+    /// True if the last [`Engine::step`] was left out: nothing has changed
+    /// since the one before, so there is nothing to save either.
+    pub fn was_left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// A step that isn't left out.
+    fn full_step(
+        &mut self,
+        store: &CommunityStore,
+        kept: &mut Kept,
+        key: &SigningKey,
+        now: u64,
+    ) -> Vec<Body> {
         let mut out = Vec::new();
         // What it signs has to cite every head of the membership log.
         if store.too_scattered() || store.log_status() != LogStatus::Ok {
@@ -720,14 +813,24 @@ impl Engine {
         {
             return out;
         }
+        self.steps_run += 1;
         let state = view.state();
         let specs = desired(view, &state);
         let seqs = sequencers(view, &state);
         let applied = self.groups.values().flat_map(|l| &l.applied);
-        let log = KeyLog::read_for(store, &seqs, &applied.copied().collect());
+        let log = kept.read(store, &seqs, applied);
+        if self.cfg.compare || cfg!(debug_assertions) {
+            let applied = self.groups.values().flat_map(|l| &l.applied);
+            let right = KeyLog::read_for(store, &seqs, &applied.copied().collect());
+            let wrong = difference(log, &right);
+            assert!(
+                wrong.is_none(),
+                "the kept key log is out of date: {wrong:?}"
+            );
+        }
 
-        self.renew_key_package(store, &state.servers, &log, key, now);
-        self.forget_what_is_gone(&log);
+        self.renew_key_package(store, &state.servers, log, key, now);
+        self.forget_what_is_gone(log);
         self.tell_clock(now);
         let at = self.clock.count();
         self.new_looks = 0;
@@ -741,14 +844,14 @@ impl Engine {
         {
             out.push(b);
         }
-        self.open_grants(&log);
+        self.open_grants(log);
 
         // The Commits that servers have ordered, each with the place on the
         // list of the first of them.
         let servers = seqs.iter().take_while(|s| state.servers.contains(s));
         let servers: Vec<IdentityId> = servers.copied().collect();
         let mut by_server: BTreeMap<EntryId, usize> = BTreeMap::new();
-        for o in &log.orders {
+        for o in log.orders.values().flatten() {
             if let Some(p) = servers.iter().position(|s| *s == o.author) {
                 let best = by_server.entry(o.commit).or_insert(p);
                 *best = p.min(*best);
@@ -772,7 +875,7 @@ impl Engine {
         kinds.rotate_left(first.unwrap_or(0));
         for (i, (kind, g)) in kinds.into_iter().enumerate() {
             let spec = specs.get(&kind).cloned().unwrap_or_default();
-            let through = self.follow(view, &log, &by_server, whole, &seqs, kind, g, at);
+            let through = self.follow(view, log, &by_server, whole, &seqs, kind, g, at);
             // (The first has had its turn.)
             if self.new_looks >= NEW_LOOKS && i > 0 {
                 self.turn.get_or_insert(g);
@@ -781,16 +884,15 @@ impl Engine {
                 continue;
             }
             if let Some(place) = my_place {
-                out.extend(self.confirm(view, &log, &by_server, place, kind, g));
+                out.extend(self.confirm(view, log, &by_server, place, kind, g));
             }
-            if let Some(b) = self.sequence(view, &log, &seqs, kind, g, at) {
+            if let Some(b) = self.sequence(view, log, &seqs, kind, g, at) {
                 out.push(b);
             }
-            if let Some(b) = self.maybe_commit(view, &state, &log, whole, &spec, kind, g, key, now)
-            {
+            if let Some(b) = self.maybe_commit(view, &state, log, whole, &spec, kind, g, key, now) {
                 out.extend(b);
             }
-            out.extend(self.grants(store, view, &state, &log, &spec, kind, g, now));
+            out.extend(self.grants(store, view, &state, log, &spec, kind, g, now));
         }
         self.expire(store, &state, &by_server, self.clock.sure());
         if self.dirty {
@@ -1886,21 +1988,27 @@ impl Engine {
             .filter(|l| l.device != self.device && spec.leaves.contains(l))
             .collect();
         let mut out = Vec::new();
+        let adds = self.adds(log, &g);
+        // (Once for the group, not for each leaf: a large community has as
+        // many grants as leaves.)
+        let mut given: BTreeMap<PublicKey, Vec<EntryId>> = BTreeMap::new();
+        for gr in log.grants.values().filter(|gr| gr.group == g) {
+            if state.servers.contains(&gr.author) {
+                given.entry(gr.device).or_default().push(gr.id);
+            }
+        }
         for leaf in leaves {
             self.look_at_packages(log, &leaf.device);
-            let added = self.added_by(log, &g, &leaf).map(|r| r.id);
+            let added_by = self.added_by(log, &adds, &leaf);
+            let added = added_by.map(|r| r.id);
             if self.no_grant.contains(&(g, leaf.device, added)) {
                 continue;
             }
             // Granted already by a server, after the Commit on this chain
             // that added the leaf? (A grant made on a losing branch of a
             // split brain doesn't count: it holds that branch's keys.)
-            if log.grants.iter().any(|gr| {
-                gr.group == g
-                    && gr.device == leaf.device
-                    && state.servers.contains(&gr.author)
-                    && added.is_none_or(|c| descends(store, gr.id, c))
-            }) {
+            let mut given = given.get(&leaf.device).into_iter().flatten();
+            if given.any(|gr| added.is_none_or(|c| descends(store, *gr, c))) {
                 continue;
             }
             let Some(kp) = self.usable_package(log, &leaf, now) else {
@@ -1908,7 +2016,7 @@ impl Engine {
             };
             // Every joiner gets the period that was current when it was
             // added; older periods only under the history setting.
-            let mut keys = self.current_period_keys(log, kind, &g, &leaf, now);
+            let mut keys = self.current_period_keys(added_by, kind, &g, now);
             if spec.history.contains(&leaf.identity) {
                 for k in self.history_keys(store, view, state, kind, &leaf, policy, now) {
                     if !keys.contains(&k) {
@@ -1959,16 +2067,15 @@ impl Engine {
     /// whole of what "current period" gives a joiner without history.
     fn current_period_keys(
         &self,
-        log: &KeyLog,
+        added: Option<&CommitRec>,
         kind: GroupKind,
         g: &GroupRef,
-        leaf: &Leaf,
         now: u64,
     ) -> Vec<[u8; 32]> {
         let GroupKind::Channel(channel) = kind else {
             return Vec::new();
         };
-        let Some(rec) = self.added_by(log, g, leaf) else {
+        let Some(rec) = added else {
             return Vec::new();
         };
         let Some(branch) = rec.prev else {
@@ -1985,7 +2092,12 @@ impl Engine {
     /// The Commit on this device's chain for `g` whose Welcome added
     /// `leaf` (names one of its key packages). (After
     /// [`Engine::look_at_packages`].)
-    fn added_by<'a>(&self, log: &'a KeyLog, g: &GroupRef, leaf: &Leaf) -> Option<&'a CommitRec> {
+    fn added_by<'a>(
+        &self,
+        log: &KeyLog,
+        adds: &[&'a CommitRec],
+        leaf: &Leaf,
+    ) -> Option<&'a CommitRec> {
         let refs: Vec<&Vec<u8>> = log
             .kps
             .get(&leaf.device)
@@ -1994,19 +2106,32 @@ impl Engine {
             .filter_map(|r| self.packages.get(&r.entry)?.as_ref())
             .map(|p| &p.kp_ref)
             .collect();
-        let chain = self.heads.get(g)?;
         // The latest such Commit: a leaf removed (a channel restricted)
         // and added again (opened again, spike 7) reuses its last-resort
         // key package, and the grant it needs is for the latest add.
-        chain
-            .iter()
-            .rev()
+        adds.iter().rev().copied().find(|rec| {
+            let targets = self.welcomes.get(&rec.id).into_iter().flatten();
+            targets.into_iter().any(|t| refs.contains(&t))
+        })
+    }
+
+    /// The Commits on this device's chain for `g` that added somebody, in
+    /// order. What their Welcomes say is then in `welcomes`.
+    fn adds<'a>(&mut self, log: &'a KeyLog, g: &GroupRef) -> Vec<&'a CommitRec> {
+        let chain = self.heads.get(g).into_iter().flatten();
+        let adds: Vec<&CommitRec> = chain
             .filter_map(|c| log.commits.get(c))
-            .find(|rec| {
-                rec.welcome
-                    .as_ref()
-                    .is_some_and(|w| mls::welcome_targets(w).iter().any(|t| refs.contains(&t)))
-            })
+            .filter(|rec| rec.welcome.is_some())
+            .collect();
+        for rec in &adds {
+            if let Some(w) = &rec.welcome
+                && !self.welcomes.contains_key(&rec.id)
+            {
+                self.opened += 1;
+                self.welcomes.insert(rec.id, mls::welcome_targets(w));
+            }
+        }
+        adds
     }
 
     /// The period keys of existing entries in the group's logs that
@@ -2164,7 +2289,7 @@ impl Engine {
     fn open_grants(&mut self, log: &KeyLog) {
         let mine: Vec<_> = log
             .grants
-            .iter()
+            .values()
             .filter(|g| g.device == self.device && !self.done_grants.contains(&g.id))
             .cloned()
             .collect();
@@ -2732,11 +2857,30 @@ impl Engine {
         self.checked
     }
 
+    /// How often this engine has opened a Welcome to see whom it is for
+    /// (tests).
+    #[doc(hidden)]
+    pub fn welcomes_opened(&self) -> u64 {
+        self.opened
+    }
+
     /// How often this engine has worked out an old state of the community
     /// (tests).
     #[doc(hidden)]
     pub fn states_worked_out(&self) -> u64 {
         self.worked_out
+    }
+
+    /// How many entries of the key log this engine has read (tests).
+    #[doc(hidden)]
+    pub fn entries_read(&self) -> u64 {
+        self.kept.entries_read()
+    }
+
+    /// How many steps this engine has taken and not left out (tests).
+    #[doc(hidden)]
+    pub fn steps_run(&self) -> u64 {
+        self.steps_run
     }
 
     /// Number of history keys received.
@@ -2896,6 +3040,9 @@ mod tests {
         e.looks.insert(id(20), false);
         e.forget_what_is_gone(&log);
         assert!(e.looks.is_empty());
+        e.welcomes.insert(id(20), Vec::new());
+        e.forget_what_is_gone(&log);
+        assert!(e.welcomes.is_empty());
     }
 
     /// The clock was a year ahead when four states were set aside. Then it
