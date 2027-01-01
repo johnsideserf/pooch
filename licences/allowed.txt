@@ -1,0 +1,20 @@
+# Licences that parts of Pooch may have, as SPDX names. Each one fits the GNU
+# AGPL, version 3, with Pooch's additional terms, app stores included. Before
+# you add one, read docs/licences.md.
+
+MIT
+MIT-0
+ISC
+0BSD
+BSD-2-Clause
+BSD-3-Clause
+Zlib
+Unlicense
+CC0-1.0
+BSL-1.0
+Apache-2.0                       # fits version 3 of the GNU licences, not version 2
+Apache-2.0 WITH LLVM-exception
+Unicode-3.0                      # tables of letters
+BlueOak-1.0.0                    # asks for its text or a link to it
+MPL-2.0                          # its files stay under the MPL: say where their source is
+CDLA-Permissive-2.0              # data (the list of web authorities); asks for its text

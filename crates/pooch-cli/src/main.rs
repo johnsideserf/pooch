@@ -16,6 +16,7 @@
 mod chat;
 mod devices;
 mod files;
+mod licences;
 mod moderation;
 mod recovery;
 mod search;
@@ -278,6 +279,9 @@ enum Cmd {
         #[arg(long)]
         invite: bool,
     },
+    /// Pooch's licence, and the licences of the work by others in it.
+    #[command(alias = "licenses")]
+    Licences,
 }
 
 #[derive(Args, Debug)]
@@ -759,6 +763,9 @@ fn main() -> ExitCode {
 
 fn start() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.cmd, Cmd::Licences) {
+        return licences::print();
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1080,6 +1087,7 @@ async fn run_command(
         Cmd::Agent(AgentCmd::Add { name, link }) => agent_add(&ctx, &name, &link).await?,
         Cmd::Mcp { agent } => mcp(&ctx, &agent).await?,
         Cmd::Relay { bind, public_url } => relay(bind, public_url).await?,
+        Cmd::Licences => licences::print(),
         Cmd::Doctor {
             fix,
             offline,

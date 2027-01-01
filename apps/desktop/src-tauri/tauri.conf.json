@@ -37,6 +37,18 @@
     "longDescription": "Pooch is a self-hosted, end-to-end encrypted chat for small communities and their AI agents.",
     "copyright": "Copyright (C) 2026 John Sideserf and contributors. AGPL-3.0-only with additional terms.",
     "createUpdaterArtifacts": false,
+    "resources": {
+      "../../../LICENSE": "LICENSE",
+      "../../../LICENSE-ADDITIONAL-TERMS.md": "LICENSE-ADDITIONAL-TERMS.md",
+      "../../../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/doc/pooch/copyright": "../../../licences/debian-copyright"
+        }
+      }
+    },
     "macOS": {
       "signingIdentity": "-"
     },

@@ -13,6 +13,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
     "test": "vitest run",
     "e2e": "playwright test",
+    "notices": "node scripts/notices/make.ts",
     "tauri": "tauri"
   },
   "dependencies": {

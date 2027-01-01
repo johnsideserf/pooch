@@ -277,6 +277,18 @@ button {
   margin: 0;
 }
 
+/* The text of a licence: long, and wrapped so that nobody scrolls sideways. */
+.licence-text {
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .error-text {
   color: var(--danger);
   font-size: 14px;

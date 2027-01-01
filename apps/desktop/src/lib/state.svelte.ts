@@ -160,7 +160,8 @@ export type Modal =
   | { kind: 'channel-settings'; channel: string }
   | { kind: 'new-dm' }
   /** `at`: opened at its part about downloaded files. */
-  | { kind: 'settings'; at?: 'downloaded' }
+  | { kind: 'settings'; at?: 'downloaded' | 'about' }
+  | { kind: 'licences' }
   | { kind: 'shortcuts' }
   | { kind: 'community-settings' }
   | {
