@@ -208,6 +208,55 @@ fn a_late_piece_completes_a_commit() {
     }
 }
 
+/// Commits that name many pieces, and the pieces come after them, in any
+/// order: each Commit is decoded when it comes and when it is complete, and
+/// each piece is fetched once for each Commit that names it. The same if
+/// all of it is read at once, as after every membership entry.
+#[test]
+fn pieces_after_their_commits_are_fetched_once() {
+    const COMMITS: u64 = 20;
+    const PIECES: u64 = 100;
+    let piece = |n: u64| KeyBlob {
+        data: n.to_le_bytes().to_vec(),
+    };
+    for one_by_one in [false, true] {
+        for backwards in [false, true] {
+            let case = format!("one by one {one_by_one}, backwards {backwards}");
+            let mut t = Town::new();
+            let names = Blob::Parts((0..PIECES).map(|n| piece(n).address()).collect());
+            let mut last = None;
+            for _ in 0..COMMITS {
+                last = Some(t.says(ANN, &with(names.clone(), None)));
+            }
+            if one_by_one {
+                t.check();
+            }
+            let before = t.kept.work();
+            for n in 0..PIECES {
+                let n = if backwards { PIECES - 1 - n } else { n };
+                assert_eq!(t.kept.work(), before, "{case}: only the last completes");
+                t.says(ANN, &Body::KeyBlob(piece(n)));
+                if one_by_one {
+                    t.check();
+                }
+            }
+            assert!(t.lists(last.unwrap()));
+            let (decoded, fetched) = t.kept.work();
+            assert!(decoded <= 2 * COMMITS, "{case}: {decoded} decoded");
+            assert!(fetched <= COMMITS * PIECES, "{case}: {fetched} fetched");
+            t.role(BOB, Role::Mod);
+            t.check();
+            let again = t.kept.work();
+            let (decoded, fetched) = (again.0 - decoded, again.1 - fetched);
+            assert!(decoded <= COMMITS, "{case}, again: {decoded} decoded");
+            assert!(
+                fetched <= COMMITS * PIECES,
+                "{case}, again: {fetched} fetched"
+            );
+        }
+    }
+}
+
 /// Bob let Zed in, and then the owner bans Bob as if from before. So Zed
 /// never was a member, and what he wrote no longer counts.
 #[test]

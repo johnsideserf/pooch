@@ -40,7 +40,7 @@ pub struct Kept {
     /// it, and large groups have many.)
     pieces: HashMap<Hash, EntryId>,
     /// Commits that lack a piece, by the first that they lack.
-    waiting: HashMap<Hash, Vec<EntryId>>,
+    waiting: HashMap<Hash, Vec<Waiting>>,
     /// What sequencers have ordered.
     ordered: BTreeSet<EntryId>,
     /// Commits whose author doesn't count and that no sequencer has
@@ -52,6 +52,20 @@ pub struct Kept {
     mixed: BTreeSet<PublicKey>,
     /// How many entries were read so far (tests).
     entries_read: u64,
+    /// How often a Commit was decoded, and a piece fetched (tests).
+    work: (u64, u64),
+}
+
+/// A Commit that lacks a piece. Anybody can write hundreds that name
+/// hundreds each, and the pieces afterwards. So it isn't decoded again for
+/// each piece that comes, and no name is looked at twice.
+#[derive(Debug)]
+struct Waiting {
+    commit: EntryId,
+    /// The pieces that it names.
+    names: Vec<Hash>,
+    /// All before this one are there.
+    at: usize,
 }
 
 impl Kept {
@@ -71,11 +85,25 @@ impl Kept {
         {
             *self = Kept {
                 entries_read: self.entries_read,
+                work: self.work,
                 ..Kept::default()
             };
         }
         let from = self.grown.map_or(0, |(_, _, n)| n);
-        for e in &store.entries_in(&store.key_log())[from..] {
+        let new = &store.entries_in(&store.key_log())[from..];
+        // All pieces first: then a Commit waits only for what isn't there.
+        let (pieces, rest): (Vec<_>, Vec<_>) =
+            new.iter().partition(|e| e.entry().kind == Kind::KEY_BLOB);
+        let came: Vec<Hash> = pieces
+            .into_iter()
+            .filter_map(|e| self.take_piece(e))
+            .collect();
+        for piece in came {
+            for w in self.waiting.remove(&piece).unwrap_or_default() {
+                self.go_on(store, w);
+            }
+        }
+        for e in rest {
             self.take_in(store, seqs, e);
         }
         self.grown = Some(grown);
@@ -107,6 +135,44 @@ impl Kept {
         self.entries_read
     }
 
+    /// How often a Commit was decoded, and how often a piece was fetched
+    /// (tests).
+    #[doc(hidden)]
+    pub fn work(&self) -> (u64, u64) {
+        self.work
+    }
+
+    /// Notes where a piece is. (Whoever it is by: it is found by the hash of
+    /// what is in it.)
+    fn take_piece(&mut self, e: &SignedEntry) -> Option<Hash> {
+        self.entries_read += 1;
+        let Ok(Body::KeyBlob(b)) = Body::decode(e.entry().kind, &e.entry().body) else {
+            return None;
+        };
+        let piece = b.address();
+        self.pieces.insert(piece, e.id());
+        Some(piece)
+    }
+
+    /// Goes on with a Commit that waited for a piece, to the next that isn't
+    /// there.
+    fn go_on(&mut self, store: &CommunityStore, mut w: Waiting) {
+        let left = &w.names[w.at..];
+        match left.iter().position(|p| !self.pieces.contains_key(p)) {
+            Some(n) => {
+                w.at += n;
+                self.waiting.entry(w.names[w.at]).or_default().push(w);
+            }
+            None => {
+                let c = &w.commit;
+                let counts = store.status(c).is_some_and(|s| s.is_accepted());
+                if counts || self.ordered.contains(c) || self.applied.contains(c) {
+                    self.list(store, c, counts);
+                }
+            }
+        }
+    }
+
     fn take_in(&mut self, store: &CommunityStore, seqs: &[IdentityId], e: &SignedEntry) {
         self.entries_read += 1;
         let (id, f) = (e.id(), e.entry());
@@ -119,24 +185,13 @@ impl Kept {
             }
             return;
         }
-        if !accepted && f.kind != Kind::KEY_BLOB {
+        if !accepted {
             return;
         }
         let Ok(body) = Body::decode(f.kind, &f.body) else {
             return;
         };
         match &body {
-            Body::KeyBlob(b) => {
-                let piece = b.address();
-                self.pieces.insert(piece, id);
-                for c in self.waiting.remove(&piece).unwrap_or_default() {
-                    let counts = store.status(&c).is_some_and(|s| s.is_accepted());
-                    if counts || self.ordered.contains(&c) || self.applied.contains(&c) {
-                        self.list(store, &c, counts);
-                    }
-                }
-                return;
-            }
             Body::KeyPackage(_) => {
                 // One that came after the newest is the newest. Otherwise
                 // only the whole log says.
@@ -159,18 +214,34 @@ impl Kept {
     /// Lists a Commit, or notes what it waits for.
     fn list(&mut self, store: &CommunityStore, id: &EntryId, counts: bool) {
         let Some(e) = store.get(id) else { return };
+        self.work.0 += 1;
         let Ok(Body::MlsCommit(b)) = Body::decode(e.entry().kind, &e.entry().body) else {
             return;
         };
+        let names: Vec<Hash> = [Some(&b.commit), b.welcome.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|blob| match blob {
+                Blob::Parts(parts) => Some(parts),
+                Blob::Inline(_) => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        if let Some(at) = names.iter().position(|p| !self.pieces.contains_key(p)) {
+            let first = names[at];
+            let w = Waiting {
+                commit: *id,
+                names,
+                at,
+            };
+            self.waiting.entry(first).or_default().push(w);
+            return;
+        }
         let mut pieces = HashMap::new();
-        for blob in [Some(&b.commit), b.welcome.as_ref()].into_iter().flatten() {
-            let Blob::Parts(parts) = blob else { continue };
-            for p in parts {
-                let Some(piece) = self.piece(store, p) else {
-                    self.waiting.entry(*p).or_default().push(*id);
-                    return;
-                };
-                pieces.insert(*p, piece);
+        for p in names {
+            if let Some(piece) = self.piece(store, &p) {
+                pieces.insert(p, piece);
             }
         }
         let Some(commit) = resolve(&b.commit, &pieces) else {
@@ -180,8 +251,9 @@ impl Kept {
         self.log.add_commit(e, &b, commit, welcome, counts);
     }
 
-    fn piece(&self, store: &CommunityStore, hash: &Hash) -> Option<Vec<u8>> {
+    fn piece(&mut self, store: &CommunityStore, hash: &Hash) -> Option<Vec<u8>> {
         let e = store.get(self.pieces.get(hash)?)?.entry();
+        self.work.1 += 1;
         match Body::decode(e.kind, &e.body) {
             Ok(Body::KeyBlob(b)) => Some(b.data),
             _ => None,
