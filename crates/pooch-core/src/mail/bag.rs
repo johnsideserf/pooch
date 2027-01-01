@@ -95,7 +95,7 @@ use super::letter::{
     MAX_TEXT, Place, Signed, Start, Stated, Unread, conversation, envelope_info, join, pad, split,
     unpad,
 };
-use super::vault::{Op as KvOp, Vault};
+use super::vault::{Op as KvOp, PrivateTrouble, Vault};
 use super::{EnvelopeId, KEEP_DAYS, MAX_IDS, MailMsg, NotTaken, Receipt, Run, sized};
 use crate::Out;
 use crate::error::CoreError;
@@ -298,6 +298,8 @@ pub enum CantWrite {
     NobodyLeft,
     /// Private messages don't work with them yet: an agent, or a server.
     NotAPerson,
+    /// Those on this device can't be read or written.
+    Trouble(PrivateTrouble),
 }
 
 /// A conversation in the list of all.
@@ -559,6 +561,9 @@ pub struct Private {
     /// So many judgements were made (tests).
     #[cfg(test)]
     pub(crate) judgements: usize,
+    /// The files can't be opened (tests).
+    #[cfg(test)]
+    locked_out: bool,
     junk: BTreeMap<EnvelopeId, Junk>,
     /// Records that can't be read, counted at each start.
     damaged: u64,
@@ -612,6 +617,8 @@ pub struct Private {
     heard: Vec<MailMsg>,
     /// Envelopes that wait until this device knows what the server knows.
     came: Came,
+    /// The files can't be opened: when it is tried again.
+    try_at: Option<u64>,
 }
 
 /// Says how much there is, never who or what.
@@ -628,6 +635,22 @@ fn key(kind: &[u8], id: &[u8]) -> Vec<u8> {
 fn number(b: Option<&[u8]>) -> u64 {
     b.and_then(|b| <[u8; 8]>::try_from(b).ok())
         .map_or(0, u64::from_be_bytes)
+}
+
+/// How many couldn't be opened, were refused, and weren't delivered.
+fn read_counts(b: Option<&[u8]>) -> (u64, u64, u64) {
+    let mut d = Dec::new(b.unwrap_or_default());
+    let mut read = || {
+        d.array_of(3)?;
+        Ok::<_, WireError>((d.u64()?, d.u64()?, d.u64()?))
+    };
+    read().unwrap_or_default()
+}
+
+fn write_counts(all: (u64, u64, u64)) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.array(3).u64(all.0).u64(all.1).u64(all.2);
+    e.into_bytes()
 }
 
 fn write_people(e: &mut Enc, all: &[IdentityId]) {
@@ -746,11 +769,20 @@ impl Post {
 const GONE: WireError = WireError::Shape(String::new());
 
 impl Private {
-    /// Opens (or creates) them in a profile folder. A record that makes no
-    /// sense is left alone and counted, and the others are there.
-    pub(crate) fn open(dir: &Path, me: IdentityId) -> Result<Private, CoreError> {
-        let kv = Vault::open(dir)?;
-        let mut p = Private {
+    /// Opens (or creates) them in a profile folder. If that can't be done,
+    /// they are closed, and everything else in the app works.
+    pub(crate) fn open(dir: &Path, me: IdentityId) -> Private {
+        Private::read(Vault::open(dir), me).unwrap_or_else(|e| {
+            let why = match e {
+                CoreError::Private(why) => why,
+                _ => PrivateTrouble::Disk,
+            };
+            Private::empty(Vault::closed(Some(why)), me)
+        })
+    }
+
+    fn empty(kv: Vault, me: IdentityId) -> Private {
+        Private {
             me,
             letters: BTreeMap::new(),
             talks: BTreeMap::new(),
@@ -761,6 +793,8 @@ impl Private {
             judged: (0, Vec::new()),
             #[cfg(test)]
             judgements: 0,
+            #[cfg(test)]
+            locked_out: false,
             junk: BTreeMap::new(),
             damaged: 0,
             unsure: BTreeSet::new(),
@@ -774,7 +808,7 @@ impl Private {
             day_at: None,
             items: BTreeMap::new(),
             no_device: BTreeSet::new(),
-            next_item: number(kv.get(b"i")).max(1),
+            next_item: 1,
             posts: BTreeMap::new(),
             missed: 0,
             tally: (Hash::ZERO, 0),
@@ -782,7 +816,7 @@ impl Private {
             copies: BTreeMap::new(),
             out: BTreeSet::new(),
             astray: BTreeSet::new(),
-            checked: kv.get(b"c").and_then(|b| Run::try_from(b).ok()),
+            checked: None,
             run: None,
             asked: None,
             unchecked: BTreeMap::new(),
@@ -792,8 +826,17 @@ impl Private {
             full: BTreeMap::new(),
             heard: Vec::new(),
             came: Came::new(),
+            try_at: None,
             kv,
-        };
+        }
+    }
+
+    /// A record that makes no sense is left alone and counted, and the
+    /// others are there.
+    fn read(kv: Result<Vault, CoreError>, me: IdentityId) -> Result<Private, CoreError> {
+        let mut p = Private::empty(kv?, me);
+        p.next_item = number(p.kv.get(b"i")).max(1);
+        p.checked = p.kv.get(b"c").and_then(|b| Run::try_from(b).ok());
         if let Some(b) = p.kv.get(b"m") {
             let mut d = Dec::new(b);
             let mut read = || {
@@ -802,14 +845,7 @@ impl Private {
             };
             (p.missed, p.tally) = read().unwrap_or_default();
         }
-        if let Some(b) = p.kv.get(b"u") {
-            let mut d = Dec::new(b);
-            let mut read = || {
-                d.array_of(3)?;
-                Ok::<_, WireError>((d.u64()?, d.u64()?, d.u64()?))
-            };
-            (p.unopened, p.refused, p.undelivered) = read().unwrap_or_default();
-        }
+        (p.unopened, p.refused, p.undelivered) = read_counts(p.kv.get(b"u"));
         if let Some(b) = p.kv.get(b"d") {
             let mut d = Dec::new(b);
             let mut read = || {
@@ -884,8 +920,11 @@ impl Private {
                     proof: (_proof.1.is_some(), _proof.0),
                 })
             };
-            if let Ok(j) = read() {
-                p.junk.insert(id(k), j);
+            match read() {
+                Ok(j) => {
+                    p.junk.insert(id(k), j);
+                }
+                Err(_) => damaged += 1,
             }
         }
         for (k, v) in p.kv.texts(b"q/")? {
@@ -920,6 +959,8 @@ impl Private {
             let t = p.talks.entry(i.talk).or_default();
             (t.start, t.people) = (i.start, i.people.clone());
         }
+        let last = p.items.keys().next_back();
+        p.next_item = p.next_item.max(last.map_or(0, |n| n + 1));
         p.damaged = damaged;
         Ok(p)
     }
@@ -1296,6 +1337,18 @@ impl Private {
         self.kv.disk_full = yes;
     }
 
+    /// Opening fails, or works again (tests).
+    #[cfg(test)]
+    pub(crate) fn cant_open(&mut self, yes: bool) {
+        self.locked_out = yes;
+    }
+
+    /// Nothing from the server waits here (tests).
+    #[cfg(test)]
+    pub(crate) fn hears_nothing(&self) -> bool {
+        self.heard.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn has_letter(&self, id: &LetterId) -> bool {
         self.letters.contains_key(id)
@@ -1430,9 +1483,44 @@ impl Private {
         self.flying.retain(|_, (_, _, at)| *at >= since);
     }
 
-    /// Something from the server.
+    /// Something from the server. What can't be kept isn't confirmed, and so
+    /// it waits there.
     pub(crate) fn hear(&mut self, m: MailMsg) {
-        self.heard.push(m);
+        if self.kv.is_open() {
+            self.heard.push(m);
+        }
+    }
+
+    /// What goes on when it starts anew ([`MemberCore::private_start_anew`]),
+    /// of all that can still be read. What can't is counted.
+    fn choose(all: Vec<(Vec<u8>, Vec<u8>)>, lost: u64, device: &PublicKey) -> Vec<KvOp> {
+        let mut there: BTreeMap<Vec<u8>, Vec<u8>> = all.into_iter().collect();
+        // Where one of yours was handed over makes no sense without it.
+        let letters: BTreeSet<Vec<u8>> = there
+            .keys()
+            .filter_map(|k| Some(k.strip_prefix(b"l/")?.to_vec()))
+            .collect();
+        there.retain(|k, _| k.strip_prefix(b"p/").is_none_or(|id| letters.contains(id)));
+        // A number that you used already isn't used again, as far as can be
+        // told from what is here.
+        let mut last: BTreeMap<Hash, u64> = BTreeMap::new();
+        for (_, v) in there.iter().filter(|(k, _)| k.starts_with(b"l/")) {
+            if let Ok(k) = Kept::decode(v)
+                && k.letter().device == *device
+            {
+                let n = last.entry(k.letter().talk).or_default();
+                *n = k.letter().n.max(*n);
+            }
+        }
+        for (talk, n) in last {
+            let name = key(b"n/", &talk.0);
+            let n = n.max(number(there.get(&name).map(|v| &v[..])));
+            there.insert(name, n.to_be_bytes().to_vec());
+        }
+        let mut said = read_counts(there.get(&b"u"[..]).map(|v| &v[..]));
+        said.0 += lost;
+        there.insert(b"u".to_vec(), write_counts(said));
+        there.into_iter().map(|(k, v)| KvOp::Put(k, v)).collect()
     }
 
     fn put_post(&mut self, id: LetterId, post: Post) -> KvOp {
@@ -1667,10 +1755,8 @@ impl Private {
     }
 
     fn counts(&self) -> KvOp {
-        let mut e = Enc::new();
-        e.array(3).u64(self.unopened).u64(self.refused);
-        e.u64(self.undelivered);
-        KvOp::Put(b"u".to_vec(), e.into_bytes())
+        let all = (self.unopened, self.refused, self.undelivered);
+        KvOp::Put(b"u".to_vec(), write_counts(all))
     }
 }
 
@@ -1768,6 +1854,7 @@ impl MemberCore {
     /// have several. Nobody hears of it before something is written.
     pub fn private_start(&mut self, others: &[IdentityId]) -> Result<Hash, CoreError> {
         self.check_private(others)?;
+        self.private_ready()?;
         let me = self.identity();
         let all: BTreeSet<IdentityId> = others.iter().copied().chain([me]).collect();
         if !(3..=MAX_PEOPLE).contains(&all.len()) {
@@ -1841,6 +1928,9 @@ impl MemberCore {
         if self.ended().is_some() || !self.state().is_member(&me) {
             return Err(CantWrite::YouAreOut);
         }
+        if let Some(why) = self.private_trouble() {
+            return Err(CantWrite::Trouble(why));
+        }
         let people = self.talk_of(talk).map(|t| t.1).unwrap_or_default();
         let others = || people.iter().filter(|p| **p != me);
         if self.is_person(&me) && others().any(|p| self.is_person(p)) {
@@ -1870,6 +1960,7 @@ impl MemberCore {
     /// it can, also after a restart. Returns its number.
     pub fn private_write(&mut self, talk: &Hash, content: Content) -> Result<u64, CoreError> {
         self.check_private(&[])?;
+        self.private_ready()?;
         self.check_content(talk, &content)?;
         let me = self.identity();
         let Some((start, people)) = self.talk_of(talk) else {
@@ -1912,7 +2003,7 @@ impl MemberCore {
         match self.run_private() {
             // It is saved. Sending it is tried again in a moment, and nobody
             // should write it a second time.
-            Err(CoreError::Store(_)) | Ok(()) => Ok(n),
+            Err(CoreError::Store(_) | CoreError::Private(_)) | Ok(()) => Ok(n),
             Err(e) => Err(e),
         }
     }
@@ -1921,22 +2012,85 @@ impl MemberCore {
     /// disk. So everything is read back before anything else is done or
     /// said, and the connection counts as new: what was on its way may have
     /// arrived, and what came wasn't confirmed and comes again.
+    ///
+    /// As long as that can't be read, what is in memory only shows. Nothing
+    /// is done with it.
     fn private_or_back<T>(&mut self, done: Result<T, CoreError>) -> Result<T, CoreError> {
-        if self.private.kv.failed() {
-            let was = &self.private;
-            let mut p = Private::open(self.profile.dir(), was.me)?;
-            p.day_at = was.day_at;
-            p.changed = true;
-            #[cfg(test)]
-            {
-                p.kv.disk_full = was.kv.disk_full;
+        if !self.private.kv.failed() {
+            return done;
+        }
+        let was = &self.private;
+        #[cfg(test)]
+        let out = was.locked_out;
+        #[cfg(not(test))]
+        let out = false;
+        let disk = CoreError::Private(PrivateTrouble::Disk);
+        let back = if out {
+            Err(disk)
+        } else {
+            Private::read(Vault::open(self.profile.dir()), was.me)
+        };
+        let mut p = match back {
+            Ok(p) => p,
+            Err(CoreError::Private(why)) if why != PrivateTrouble::Disk => {
+                Private::empty(Vault::closed(Some(why)), was.me)
             }
-            self.private = p;
-            if *self.auth() == AuthState::Ready {
-                self.collect_private();
+            Err(_) => {
+                let tick = self.ticks();
+                let p = &mut self.private;
+                p.changed |= p.try_at.is_none();
+                p.try_at = Some(tick + TIDY);
+                return done.and(Err(CoreError::Private(PrivateTrouble::Disk)));
             }
+        };
+        p.day_at = was.day_at;
+        p.changed = true;
+        #[cfg(test)]
+        {
+            p.kv.disk_full = was.kv.disk_full;
+        }
+        self.private = p;
+        if *self.auth() == AuthState::Ready {
+            self.collect_private();
         }
         done
+    }
+
+    /// Why private messages are closed on this device, if they are. Then
+    /// there is nothing to see, or only what was there before, and every
+    /// call that changes something fails and says the same.
+    pub fn private_trouble(&self) -> Option<PrivateTrouble> {
+        self.private.kv.trouble()
+    }
+
+    /// Before anything is changed: what is in memory is what is on the disk.
+    fn private_ready(&mut self) -> Result<(), CoreError> {
+        self.private_or_back(Ok(()))?;
+        let why = self.private.kv.trouble();
+        why.map_or(Ok(()), |why| Err(CoreError::Private(why)))
+    }
+
+    /// The files are damaged ([`PrivateTrouble::Damaged`]), and nobody has
+    /// the right ones: puts them aside, in the same folder, and goes on with
+    /// what can still be read of them. What can't is counted
+    /// ([`MemberCore::private_unreadable`]), and what is missing in a
+    /// conversation shows there. Nothing is deleted.
+    pub fn private_start_anew(&mut self) -> Result<(), CoreError> {
+        if self.private_trouble() != Some(PrivateTrouble::Damaged) {
+            return Err(CoreError::NotAllowed(
+                "The private messages on this device aren't damaged.".into(),
+            ));
+        }
+        let device = self.profile.device.public();
+        let dir = self.profile.dir();
+        let new = Vault::start_anew(dir, |all, lost| Private::choose(all, lost, &device))?;
+        let mut p = Private::read(Ok(new), self.private.me)?;
+        p.changed = true;
+        self.private = p;
+        if *self.auth() == AuthState::Ready {
+            self.collect_private();
+        }
+        Ok(())
     }
 
     /// Whether `content` makes sense from this person, here and now.
@@ -1990,6 +2144,7 @@ impl MemberCore {
     /// Tries again to send one that isn't signed yet and is marked as not
     /// sent.
     pub fn private_retry(&mut self, item: u64) -> Result<(), CoreError> {
+        self.private_ready()?;
         self.unsigned(item)?;
         let now = (self.clock)();
         let p = &mut self.private;
@@ -2015,6 +2170,7 @@ impl MemberCore {
     /// if it is signed by now ([`CoreEvent::PrivateSigned`]): then it can
     /// only be taken back.
     pub fn private_discard(&mut self, item: u64) -> Result<(), CoreError> {
+        self.private_ready()?;
         self.unsigned(item)?;
         let p = &mut self.private;
         p.items.remove(&item);
@@ -2027,6 +2183,7 @@ impl MemberCore {
     /// for what you changed about it or that you took it back
     /// ([`PrivateMessage::change`]).
     pub fn private_retry_letter(&mut self, id: &LetterId) -> Result<(), CoreError> {
+        self.private_ready()?;
         let now = (self.clock)();
         let p = &mut self.private;
         let of = |l: &Letter| !matches!(l.content, Content::Message { .. });
@@ -2062,6 +2219,7 @@ impl MemberCore {
     /// Throws away what you changed about a message and isn't signed yet.
     /// What is signed goes out.
     pub fn private_drop_change(&mut self, id: &LetterId) -> Result<(), CoreError> {
+        self.private_ready()?;
         let p = &mut self.private;
         let items = p.items.iter();
         let items = items.filter(|(_, i)| about_it(&i.content, id) && !p.belongs_to_nothing(i));
@@ -2229,6 +2387,7 @@ impl MemberCore {
     /// [`MemberCore::private_undelivered`] say now, or, with a conversation,
     /// what is missing there. From now on they say only what came since.
     pub fn private_noticed(&mut self, talk: Option<&Hash>) -> Result<(), CoreError> {
+        self.private_ready()?;
         let op = match talk {
             Some(talk) => {
                 let name = key(b"z/", &talk.0);
@@ -2296,6 +2455,7 @@ impl MemberCore {
     /// Returns what that meant for the others. Say so, and if it is or may
     /// be out, offer to take it back for everybody ([`Content::Delete`]).
     pub fn private_forget(&mut self, id: &LetterId) -> Result<Forgotten, CoreError> {
+        self.private_ready()?;
         let (now, others) = ((self.clock)(), {
             let people = self.private.letters.get(id).map(|k| &k.letter().people);
             let me = self.identity();
@@ -2417,8 +2577,8 @@ impl MemberCore {
     /// Asks the server for what waits. After every sign-in.
     pub(crate) fn collect_private(&mut self) {
         self.private.disconnected();
-        if !super::switch::is_on() {
-            return;
+        if !self.private.kv.is_open() {
+            return; // off, or closed: what waits there goes on waiting
         }
         self.private.asked = Some(self.ticks());
         self.send_mail(&MailMsg::Collect);
@@ -2435,8 +2595,21 @@ impl MemberCore {
         if !super::switch::is_on() {
             return Ok(());
         }
-        let done = self.step_private();
-        let done = self.private_or_back(done);
+        // First of all: if what is in memory isn't on the disk, not one more
+        // step may be taken with it.
+        let tick = self.ticks();
+        let waits = self.private.kv.failed() && self.private.try_at.is_some_and(|t| tick < t);
+        let done = if waits {
+            Ok(())
+        } else {
+            self.private_or_back(Ok(()))
+        };
+        let done = if done.is_ok() && self.private.kv.is_open() && !self.private.kv.failed() {
+            let done = self.step_private();
+            self.private_or_back(done)
+        } else {
+            done
+        };
         if std::mem::take(&mut self.private.changed) {
             self.emit(CoreEvent::PrivateChanged);
         }

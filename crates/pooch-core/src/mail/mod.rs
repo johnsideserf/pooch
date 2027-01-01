@@ -82,6 +82,7 @@ pub use bag::{
     Shown, Unreadable, Unsent,
 };
 pub use desk::MailLimits;
+pub use vault::PrivateTrouble;
 
 use pooch_crypto::PublicKey;
 use pooch_wire::codec::{Dec, Enc, decode_canonical};

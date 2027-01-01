@@ -21,13 +21,13 @@ fn no_room() -> MailLimits {
     }
 }
 
-fn offline(c: &mut MemCommunity, who: &str) {
+pub(super) fn offline(c: &mut MemCommunity, who: &str) {
     c.cut(who).unwrap();
     c.run_until(2000, |c| *c.nodes[who].core.auth() == AuthState::Offline)
         .unwrap();
 }
 
-fn view(c: &MemCommunity, who: &str, with: &str) -> bag::PrivateView {
+pub(super) fn view(c: &MemCommunity, who: &str, with: &str) -> bag::PrivateView {
     let with = c.identity(with).unwrap();
     c.nodes[who].core.private_view(&with, ALL_OF_IT)
 }
@@ -37,7 +37,7 @@ fn events(c: &mut MemCommunity, who: &str) -> Vec<CoreEvent> {
     std::iter::from_fn(|| core.next_event()).collect()
 }
 
-fn change(c: &mut MemCommunity, who: &str, with: &str, what: Content) -> u64 {
+pub(super) fn change(c: &mut MemCommunity, who: &str, with: &str, what: Content) -> u64 {
     let with = c.identity(with).unwrap();
     let core = &mut c.node(who).unwrap().core;
     let talk = core.private_with(&with);
@@ -191,13 +191,13 @@ fn it_isnt_sent_while_somebody_has_no_device_for_it() {
 // A disk that fails for a moment
 // ---------------------------------------------------------------------
 
-fn disk(c: &mut MemCommunity, who: &str, works: bool) {
+pub(super) fn disk(c: &mut MemCommunity, who: &str, works: bool) {
     c.node(who).unwrap().core.private.disk_fails(!works);
 }
 
 /// Steps until `who`'s disk has failed a few times. The app goes on after
 /// each error, as the real one does.
-fn trouble(c: &mut MemCommunity, who: &str, n: u32) -> u32 {
+pub(super) fn trouble(c: &mut MemCommunity, who: &str, n: u32) -> u32 {
     let mut failed = 0;
     for _ in 0..n {
         failed += u32::from(c.step().is_err());
@@ -450,8 +450,19 @@ fn a_file_of_a_later_version_is_left_alone() {
     steps(&mut c, 60);
     let core = &mut c.node("alice").unwrap().core;
     core.private.is_of_version(2);
-    let e = c.restart("alice").unwrap_err().to_string();
+    c.restart("alice").unwrap();
+    let was = files(&c.nodes["alice"].dir);
+    steps(&mut c, 60);
+    let bob = c.identity("bob").unwrap();
+    let core = &mut c.node("alice").unwrap().core;
+    assert_eq!(core.private_trouble(), Some(PrivateTrouble::Newer));
+    let e = core.private_say(&bob, "hello").unwrap_err().to_string();
     assert!(e.contains("newer version of Pooch"), "{e}");
+    assert!(core.private_start_anew().is_err(), "nothing is damaged");
+    let now = files(&c.nodes["alice"].dir);
+    for file in [vault::FILE, vault::KEYS] {
+        assert!(now[file] == was[file], "{file}");
+    }
 }
 
 /// A deletion that arrives from the laptop also brings what the phone had
