@@ -1,5 +1,5 @@
-//! What the fourth review found besides the files: what may show in a
-//! conversation, what was told, and devices that have used up their points.
+//! What may show in a conversation, what was told, devices that have used up
+//! their points, and proofs that stay.
 
 use super::desk::Desk;
 use super::findings::{a_desk, were, who};
@@ -246,6 +246,22 @@ fn who_has_used_up_their_points_still_confirms() {
     let told = d.drain().unwrap();
     let fetched = |(_, m): &(_, MailMsg)| matches!(m, MailMsg::Fetched { ids } if ids == &[copy]);
     assert!(told.iter().any(fetched), "{told:?}");
+}
+
+/// What was never sent to somebody isn't looked for when they say that they
+/// got it, and so it stays. Made-up IDs cost nothing that way.
+#[test]
+fn what_wasnt_sent_isnt_taken_as_got() {
+    let dir = tempfile::tempdir().unwrap();
+    let [bob, bob2] = [2, 18].map(|n| PublicKey([n; 32]));
+    let mut d = a_desk(dir.path(), &[bob, bob2]);
+    let copy = give_piece(&mut d, bob2, bob, 2, SIZES[0]);
+    d.handle(who(bob), MailMsg::Got { ids: vec![copy] })
+        .unwrap();
+    d.handle(who(bob2), MailMsg::Collect).unwrap();
+    let told = d.drain().unwrap();
+    let fetched = |(_, m): &(_, MailMsg)| matches!(m, MailMsg::Fetched { ids } if !ids.is_empty());
+    assert!(!told.iter().any(fetched), "{told:?}");
 }
 
 /// Flips a byte of the slot with a header that `is` says it is, `at` bytes
