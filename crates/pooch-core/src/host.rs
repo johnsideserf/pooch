@@ -63,8 +63,6 @@ use crate::{Core, Out};
 
 /// Ticks in an hour.
 const HOUR: u64 = 72_000;
-/// Statement sequence numbers reserved per write of `profile.json`.
-const STMT_BLOCK: u64 = 1000;
 /// Ticks a refused session stays open so the refusal arrives.
 const REFUSED_LINGER: u64 = 40;
 /// Ticks an unauthenticated session may stay open.
@@ -214,7 +212,17 @@ pub enum HostEvent {
         /// The device it came from. It can be a stolen one.
         device: PublicKey,
     },
+    /// Somebody wanted to start a thread or DM, and there is no room left
+    /// for them and whoever came in by the same link. Once an hour.
+    NoRoom {
+        /// Who has used it up: those who started the most, what they call
+        /// themselves and how many. At most three.
+        most: Vec<(IdentityId, Option<String>, usize)>,
+    },
 }
+
+/// Ticks between two looks at who has room for a thread or DM.
+const LOOK_FOR_ROOM: u64 = 20;
 
 /// The server.
 #[derive(Debug)]
@@ -262,6 +270,10 @@ pub struct HostCore {
     put_back: bool,
     /// When [`HostEvent::AtLimit`] was said of each person.
     at_limit: BTreeMap<IdentityId, u64>,
+    /// When [`HostEvent::NoRoom`] was said, by who had started the most.
+    no_room: BTreeMap<IdentityId, u64>,
+    /// Who was told that there is no room for a thread or DM of theirs.
+    told_no_room: BTreeSet<PeerId>,
 }
 
 /// Why `identity` may not be connected with `device`, if so: the device
@@ -320,6 +332,17 @@ fn refuse(code: &str, message: &str) -> Control {
     }
 }
 
+/// By which link each person came in: the first one they used.
+fn links(book: &InviteBook) -> BTreeMap<IdentityId, usize> {
+    let mut by = BTreeMap::new();
+    for (n, r) in book.records.iter().enumerate() {
+        for who in &r.used_by {
+            by.entry(*who).or_insert(n);
+        }
+    }
+    by
+}
+
 impl HostCore {
     /// Starts a server over an open host profile. `local` is the server's
     /// transport identity; `dials` go into invite links.
@@ -334,14 +357,14 @@ impl HostCore {
         let statement = profile.device.duplicate();
         let statement_key = statement.public();
         let identity = profile.config.identity_id()?;
+        let stated = profile.stated(&store);
         let host = profile
             .config
             .host
             .as_mut()
             .ok_or_else(|| CoreError::corrupt("profile.json", "not a host profile"))?;
         let mut cfg = NodeConfig::server(identity, statement).with_max_frame(MAX_FRAME - 1);
-        cfg.first_statement_seq = host.stmt_seq_reserved;
-        host.stmt_seq_reserved += STMT_BLOCK;
+        cfg.stated = stated;
         let limits = host.files;
         profile.save_config()?;
         let history = crate::group::config_for(&profile)
@@ -357,6 +380,7 @@ impl HostCore {
         node.enable_journal();
         node.enable_statement_journal();
         let book = profile.read_invites()?;
+        node.came_in_by(links(&book));
         let groups = Groups::load(&profile)?;
         Ok(HostCore {
             groups,
@@ -386,6 +410,8 @@ impl HostCore {
             time: None,
             unread: BTreeSet::new(),
             at_limit: BTreeMap::new(),
+            no_room: BTreeMap::new(),
+            told_no_room: BTreeSet::new(),
             put_back: false,
         })
     }
@@ -418,6 +444,54 @@ impl HostCore {
                     device,
                 });
             }
+        }
+    }
+
+    /// Tells whoever runs the server who has used up the room for threads
+    /// and DMs, not who was refused: they may have started none.
+    fn tell_no_room(&mut self) {
+        let now = self.time();
+        self.no_room.retain(|_, at| now < *at + HOUR);
+        for (_, mut most) in self.node.take_no_room() {
+            most.truncate(3);
+            let Some((first, _)) = most.first() else {
+                continue;
+            };
+            if self.no_room.insert(*first, now).is_none() {
+                let state = self.node.store().membership().state();
+                let name = |who| state.profiles.get(who).map(|p| p.name.clone());
+                let most = most.iter().map(|(who, n)| (*who, name(who), *n));
+                let most = most.collect();
+                self.events.push_back(HostEvent::NoRoom { most });
+            }
+        }
+    }
+
+    /// Tells the apps whose person can't start a thread or DM, and those
+    /// whose person can again.
+    fn tell_room(&mut self) {
+        if !self.tick.is_multiple_of(LOOK_FOR_ROOM) || !self.node.take_room_changed() {
+            return;
+        }
+        let of = self.sessions.iter().filter_map(|(p, s)| match s {
+            Session::Authed { identity, device } => Some((*p, (*identity, *device))),
+            _ => None,
+        });
+        let (peers, who): (Vec<PeerId>, Vec<_>) = of.unzip();
+        for (peer, left) in peers.into_iter().zip(self.node.may_start_logs(&who)) {
+            self.say_room(peer, left);
+        }
+    }
+
+    fn say_room(&mut self, peer: PeerId, left: bool) {
+        let news = if left {
+            self.told_no_room.remove(&peer)
+        } else {
+            self.told_no_room.insert(peer)
+        };
+        if news {
+            self.node.holds_back(&peer, !left);
+            self.send_control(peer, &Control::Room { left });
         }
     }
 
@@ -497,10 +571,22 @@ impl HostCore {
         let _ = self.node.add_local(entry);
     }
 
+    /// The node, for its limits.
+    #[cfg(test)]
+    pub(crate) fn node_mut(&mut self) -> &mut SyncNode {
+        &mut self.node
+    }
+
     /// Hands an entry over at the door, as the control channel does.
     #[cfg(test)]
     pub(crate) fn take_in(&mut self, entry: &[u8]) -> Result<(), pooch_sync::LocalError> {
         self.node.take_in(entry).map(|_| ())
+    }
+
+    /// The next write of entries fails.
+    #[cfg(test)]
+    pub(crate) fn disk_is_full(&mut self) {
+        self.profile.disk_is_full = true;
     }
 
     /// The server's file housekeeping as it would run at `now` (tests).
@@ -820,6 +906,9 @@ impl HostCore {
         self.presence_new.insert(peer);
         self.node.belongs_to(peer, identity, device);
         self.node.peer_up(peer);
+        self.told_no_room.remove(&peer);
+        let left = self.node.may_start_a_log(&identity, &device);
+        self.say_room(peer, left);
     }
 
     fn send_welcome(&mut self, peer: PeerId, identity: IdentityId, mls_welcome: Vec<u8>) {
@@ -1182,6 +1271,7 @@ impl HostCore {
         let say = |e: CoreError| (e.code(), e.to_string());
         if self.book.record_use(invite, identity) {
             self.profile.write_invites(&self.book).map_err(say)?;
+            self.node.came_in_by(links(&self.book));
         }
         self.events.push_back(HostEvent::Joined { identity, agent });
         self.run_groups().map_err(say)
@@ -1787,7 +1877,11 @@ impl HostCore {
     fn persist(&mut self) -> Result<(), CoreError> {
         let new = self.node.take_inserted();
         if !new.is_empty() {
-            self.profile.persist(&new)?;
+            // The entries before the statements that name them, now or later.
+            if let Err(e) = self.profile.persist(&new) {
+                self.node.put_back_inserted(new);
+                return Err(e);
+            }
             let entries: Vec<SignedEntry> = new
                 .iter()
                 .filter_map(|b| SignedEntry::decode(b).ok())
@@ -1795,17 +1889,12 @@ impl HostCore {
             self.files.entries_stored(self.node.store(), &entries);
         }
         let changes = self.node.take_statement_changes();
-        self.profile.persist_statements(&changes)?;
-        if !changes.is_empty() {
+        let any = !changes.is_empty();
+        self.profile.persist_statements(changes)?;
+        if any {
             self.files.standing_changed();
         }
-        if let Some(h) = self.profile.config.host.as_mut()
-            && self.node.statement_seq() > h.stmt_seq_reserved
-        {
-            h.stmt_seq_reserved = self.node.statement_seq() + STMT_BLOCK;
-            self.profile.save_config()?;
-        }
-        Ok(())
+        self.profile.note_stated(&self.node)
     }
 }
 
@@ -1862,6 +1951,7 @@ impl Core for HostCore {
                 self.forget_session(&peer);
                 self.up_to_date.remove(&peer);
                 self.unread.remove(&peer);
+                self.told_no_room.remove(&peer);
                 if matches!(self.sessions.remove(&peer), Some(Session::Authed { .. })) {
                     self.node
                         .handle_event(TransportEvent::PeerGone { peer, reason });
@@ -1909,6 +1999,8 @@ impl Core for HostCore {
         self.hold();
         self.tell_put_back()?;
         self.tell_limited();
+        self.tell_no_room();
+        self.tell_room();
         if std::mem::take(&mut self.group_due) {
             self.run_groups()?;
         }

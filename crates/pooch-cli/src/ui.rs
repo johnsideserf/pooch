@@ -89,6 +89,24 @@ pub fn at_limit(id: &IdentityId, name: Option<&str>, device: &[u8; 32]) -> Strin
     )
 }
 
+/// The line for whoever runs the server when somebody couldn't start a
+/// thread or DM: who has used up the room. The one who couldn't may have
+/// started none.
+pub fn no_room(most: &[(IdentityId, Option<String>, usize)]) -> String {
+    let one = |(id, name, n): &(IdentityId, Option<String>, usize)| {
+        let name = name.as_deref().map(pooch_core::threads::safe_title);
+        let name = name.unwrap_or_else(|| "Somebody without a name".into());
+        format!("{name} ({}): {n}", &id.to_hex()[..16])
+    };
+    let most: Vec<String> = most.iter().map(one).collect();
+    format!(
+        "Somebody couldn't start a thread or direct message: those who came in by the \
+         same invite link have used up their room. Most were started by {}. If you don't \
+         expect that of them, look at what they write. Banning them makes room again.",
+        most.join(", ")
+    )
+}
+
 fn clock(ts_ms: u64) -> String {
     let secs = ts_ms / 1000;
     let day = secs % 86_400;
@@ -191,5 +209,8 @@ mod tests {
         assert!(line(1).contains("with device-cdcdcdcdcdcdcdcd."));
         assert!(line(1).ends_with("or have them remove that device."));
         assert!(at_limit(&id(1), None, &[1; 32]).starts_with("Somebody without a name (ab"));
+        let line = no_room(&[(id(1), Some("Bob\nEve".into()), 12), (id(2), None, 3)]);
+        assert!(line.contains(": 12, Somebody without a name (ab"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 }

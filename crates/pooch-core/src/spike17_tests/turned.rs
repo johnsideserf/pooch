@@ -644,8 +644,8 @@ fn a_forked_server_doesnt_stop_the_app_from_signing() {
     let last = t.c.host.node().last_statement().unwrap().clone();
     let key = t.c.host.profile().device.duplicate();
     let logs: Vec<_> = last.logs.iter().map(|l| (**l).clone()).collect();
-    for prev in [Some(last.id()), None] {
-        let (c, seq) = (last.community, last.seq + 5);
+    for prev in [Some(last.id()), last.prev] {
+        let (c, seq) = (last.community, last.seq + 1);
         let s = HeadsStatement::sign(&key, c, last.signer, seq, prev, logs.clone());
         let stated = Sync::Statement(Box::new(StatementDelta::new(&s, None)));
         let frame = Frame::new([vec![CH_SYNC], stated.encode()].concat()).unwrap();
@@ -658,6 +658,86 @@ fn a_forked_server_doesnt_stop_the_app_from_signing() {
         let name = format!("Bob {n}");
         t.core("bob").set_profile(&name, None).unwrap();
     }
+}
+
+/// The server has another device, for instance the one it had before, and
+/// that one contradicts itself. Nothing that the server says about the order
+/// counts then, so the admins' apps say it, though the server is there.
+#[test]
+fn the_admins_step_in_when_any_device_of_the_server_lies() {
+    let (mut t, server) = two_admins(4125);
+    let old = SigningKey::from_seed([125; 32]);
+    let device = old.public();
+    let add = Body::DeviceAdd(pooch_wire::body::DeviceChange { device });
+    let key = t.c.host.profile().device.duplicate();
+    let e = t.signed(&key, server, t.heads(), 1, what(&add));
+    t.c.host.take_in(e.bytes()).unwrap();
+    t.settle();
+    t.steps_of(60);
+    assert!(t.core("bob").node().last_statement().is_none());
+    let last = t.c.host.node().last_statement().unwrap().clone();
+    let logs: Vec<_> = last.logs.iter().map(|l| (**l).clone()).collect();
+    let from = t.core("bob").server_peer();
+    let community = last.community;
+    let less = logs.iter().filter(|l| l.log == community).cloned();
+    for logs in [logs.clone(), less.collect::<Vec<_>>()] {
+        let s = HeadsStatement::sign(&old, last.community, server, 1, None, logs);
+        let stated = Sync::Statement(Box::new(StatementDelta::new(&s, None)));
+        let frame = Frame::new([vec![CH_SYNC], stated.encode()].concat()).unwrap();
+        t.core("bob").handle(TransportEvent::Frame { from, frame });
+    }
+    assert_eq!(t.core("bob").store().statement_forks().len(), 1);
+    t.steps_of(60);
+    assert!(t.core("bob").node().last_statement().is_some());
+}
+
+/// While the owner has put the server out, its statements say nothing about
+/// what happens then, but it signs them, and everybody keeps them. After a
+/// restart it goes on from there, so once it is back, it is no liar.
+#[test]
+fn a_server_that_was_put_out_uses_no_number_twice() {
+    let (mut t, server) = two_admins(4126);
+    assert!(t.takes("owner", t.heads(), &ban(server)));
+    t.steps_of(20);
+    let said = t.c.host.node().last_statement().unwrap().clone();
+    assert!(t.c.host.store().has_statement(&said.id()));
+    t.c.restart_host().unwrap();
+    t.owner_restores(server);
+    t.settle();
+    t.steps_of(100);
+    let now = t.c.host.node().last_statement().unwrap().seq;
+    assert!(now > said.seq, "{now} after {}", said.seq);
+    for who in ["bob", "carl"] {
+        let node = t.core(who).node();
+        assert!(node.fork_proofs().is_empty(), "{who}");
+        assert!(node.store().statement_forks().is_empty(), "{who}");
+    }
+}
+
+/// The disk is full for a moment, and hosting ends with that error. What the
+/// server had taken in by then isn't forgotten when it writes once more
+/// before it ends. A statement that names it is on the disk then, and if the
+/// entry weren't, the server would wait for it for good.
+#[test]
+fn a_full_disk_leaves_no_statement_without_its_entries() {
+    let (mut t, _) = two_admins(4127);
+    let (kind, body) = super::review::named("Olivia");
+    let owner = t.id("owner");
+    t.steps_of(20);
+    let e = t.signed(&t.device_of("owner"), owner, t.heads(), 1, (kind, body));
+    t.c.host.disk_is_full();
+    t.c.host.take_in(e.bytes()).unwrap();
+    assert!(t.c.host.drain().is_err());
+    for _ in 0..30 {
+        t.c.host.on_tick();
+    }
+    let last = t.c.host.node().last_statement().unwrap().clone();
+    let c = last.community;
+    assert_eq!(last.heads_of(&c), [e.id()], "it stated that");
+    t.c.host.drain().unwrap();
+    t.c.restart_host().unwrap();
+    assert!(t.c.host.store().contains(&e.id()));
+    assert!(!t.c.host.node().lost_something());
 }
 
 // -------------------------------------------- who is at a limit

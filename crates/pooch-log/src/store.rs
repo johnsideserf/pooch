@@ -102,7 +102,7 @@ pub struct CommunityStore {
     view: OnceLock<MembershipView>,
     /// The last one, from before the newest entries.
     earlier: Earlier,
-    content: BTreeMap<LogId, ContentLog>,
+    pub(crate) content: BTreeMap<LogId, ContentLog>,
     /// Which log each entry is in.
     location: HashMap<EntryId, LogRef>,
     /// `channel_create` entries seen (valid or not): IDs of channel logs.
@@ -122,6 +122,8 @@ pub struct CommunityStore {
     /// What [`CommunityStore::look_back`] found out.
     old_answers: OldAnswers,
     which: Which,
+    /// What people have started and left (boxed: a store is moved about).
+    pub(crate) tally: Box<crate::room::Tally>,
 }
 
 /// Whose entry (author, device and what it cites, hashed), in which log, and
@@ -232,6 +234,7 @@ impl CommunityStore {
             book: Book::default(),
             old_answers: OldAnswers::default(),
             which: Which::next(),
+            tally: Default::default(),
         };
         store.index_seq(&g);
         store.location.insert(community, LogRef::Membership);
@@ -503,16 +506,19 @@ impl CommunityStore {
                 }
             }
             LogRef::Channel(l) | LogRef::Thread { thread: l, .. } | LogRef::Keys(l) => {
+                let is_channel = matches!(log, LogRef::Keys(_)) || self.was_created_as_one(&l);
                 let content = self.content.entry(l).or_insert_with(|| ContentLog {
                     log,
                     graph: LogGraph::new(),
                     entries: Vec::new(),
                 });
+                let ends = content.graph.heads();
                 content
                     .graph
                     .insert(id, &e.entry().parents)
                     .map_err(|m| InsertError::MissingDependencies(m.0))?;
                 content.entries.push(e.clone());
+                self.tally.add(content, &ends, &e, is_channel);
                 if kind == Kind::THREAD_OPEN && !matches!(log, LogRef::Keys(_)) {
                     self.threads.insert(id, l);
                 }

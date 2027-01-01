@@ -461,16 +461,20 @@ proptest! {
             store.add_statement(s);
         }
         let new = all(&store);
+        store.check_tally();
         prop_assert_eq!(&new.0, &old.0);
         prop_assert_eq!(&new.1, &old.1);
         prop_assert_eq!(new.2.len(), old.2.len());
 
         // Off the disk again, in any order.
         let mut disk: HashMap<_, Vec<u8>> = HashMap::new();
+        let forks = store.statement_forks();
         for c in store.take_statement_changes() {
             match c {
+                StatementChange::Forked(c) if forks.iter().any(|f| f.chain == c) => continue,
                 StatementChange::Keep(d) => disk.insert(d.id(), d.encode()),
                 StatementChange::Drop(id) => disk.remove(&id),
+                other => panic!("nothing had to go: {other:?}"),
             };
         }
         let kept = disk.values().map(|b| StatementDelta::decode(b).unwrap());

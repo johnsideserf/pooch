@@ -78,6 +78,16 @@ fn random_scenarios_converge() {
     }
 }
 
+/// Frames were lost while the two sides differed for a while. Once they
+/// arrive again, the next rounds make up for it: nobody waits longer because
+/// it took long before.
+#[test]
+fn what_was_lost_for_a_while_arrives_soon_after() {
+    let run = random_run(0xbfc3_f3f9_bf98_1754, 60);
+    run.quiet.unwrap();
+    run.sim.check_converged().unwrap();
+}
+
 #[test]
 fn same_seed_same_run() {
     let a = random_run(0xDE7E, 60);

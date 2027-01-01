@@ -367,7 +367,7 @@ impl Town {
     }
 
     /// Bytes on the network in 100 ticks in which nobody does anything.
-    fn idle(&mut self) -> u64 {
+    pub(super) fn idle(&mut self) -> u64 {
         self.steps_of(200);
         let before = self.c.net.stats().bytes_sent;
         self.steps_of(100);
@@ -388,6 +388,45 @@ fn j7_ends_spread_over_devices_and_dms_stay_few() {
     let idle = t.idle();
     println!("{ends} loose ends, 3 people, 100 ticks: {idle} bytes");
     assert!(idle < 3 * 10_000, "{idle} bytes with nobody writing");
+}
+
+/// Nor do many people get a long list together, with one message each in
+/// every thread. All of them write on.
+#[test]
+fn j7_ends_spread_over_people_and_threads_stay_few() {
+    let mut t = town(4021);
+    t.c.host.time_is(1_000_000);
+    let link = t.c.invite(None).unwrap();
+    let who: Vec<String> = (0..5).map(|n| format!("m{n}")).collect();
+    for w in &who {
+        t.c.join(w, &link, None).unwrap();
+    }
+    t.settle();
+    assert_eq!(t.threads("carl", 300), 300);
+    let logs = t.c.host.store().content_logs();
+    let threads = logs.iter().filter_map(|l| match l {
+        pooch_log::LogRef::Thread { thread, .. } => Some(*thread),
+        _ => None,
+    });
+    let threads: Vec<LogId> = threads.collect();
+    for w in &who {
+        let (real, key) = (t.stencil(w), t.device_of(w));
+        for (n, log) in threads.iter().enumerate() {
+            let e = Entry {
+                log: *log,
+                seq: 80_000 + n as u64,
+                parents: Vec::new(),
+                ..real.clone()
+            };
+            let _ = t.c.host.take_in(e.sign(&key).bytes());
+        }
+    }
+    let ends = t.all_ends();
+    println!("5 people with a message in each of 300 threads: {ends} ends");
+    assert!(ends < 300 + 5 * pooch_sync::LOOSE_ENDS + 20, "{ends}");
+    for w in ["m0", "carl", "owner"] {
+        assert_eq!(t.writes(w, &format!("{w} again")), Ok(()));
+    }
 }
 
 /// The server's list of all ends takes more frames than the transport takes

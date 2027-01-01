@@ -285,6 +285,14 @@ pub enum Control {
         /// The level.
         level: u32,
     },
+    /// Host → client: whether this person may start another thread or DM
+    /// ([`pooch_log::LogLimits`]). Said after signing in if there is no
+    /// room, and whenever it changes. The app can't work it out by itself:
+    /// it doesn't know who came in by the same link.
+    Room {
+        /// Whether there is any.
+        left: bool,
+    },
 }
 
 /// Bytes of the report in one [`Control::RecoverReport`].
@@ -629,6 +637,9 @@ impl Control {
             Control::Level { level } => {
                 e.array(2).u64(17).u64(u64::from(*level));
             }
+            Control::Room { left } => {
+                e.array(2).u64(21).bool(*left);
+            }
         }
         e.into_bytes()
     }
@@ -644,7 +655,7 @@ impl Control {
                     0 | 2 | 14 => 4,
                     1 | 3 | 13 => 5,
                     4 | 5 => 3,
-                    6..=8 | 10 | 12 | 15..=20 => 2,
+                    6..=8 | 10 | 12 | 15..=21 => 2,
                     9 => 1,
                     11 => 6,
                     _ => return Err(WireError::Shape(format!("unknown control message {tag}"))),
@@ -723,6 +734,7 @@ impl Control {
                     },
                     16 => Control::CodeSaved { key: d.key()? },
                     17 => Control::Level { level: d.u32()? },
+                    21 => Control::Room { left: d.bool()? },
                     REMOVE_DEVICE => Control::RemoveDevice {
                         entry: short(d, MAX_RECOVER_ENTRY)?,
                     },
@@ -918,6 +930,7 @@ mod tests {
                 format!("82105820{}", b(9, 32)),
             ),
             (Control::Level { level: 1 }, "821101".into()),
+            (Control::Room { left: false }, "8215f4".into()),
             (Control::RemoveDevice { entry: vec![8] }, "82134108".into()),
             (Control::ReplaceCode { entry: vec![8] }, "82144108".into()),
         ];

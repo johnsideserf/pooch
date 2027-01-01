@@ -64,6 +64,11 @@ pub struct Limits {
     /// What a server that is getting its lost history back takes from each
     /// person and each device beside what they may add anyway.
     pub given_back: GivenBack,
+    /// How many threads and DMs people can start, as a server sees it.
+    pub logs: pooch_log::LogLimits,
+    /// The most bytes in what the community's server sends in parts, and in
+    /// one of its lists.
+    pub from_server: usize,
 }
 
 /// How much of each kind of log somebody can give back, in points: one per
@@ -121,6 +126,8 @@ impl Default for Limits {
             max_proofs: 16,
             max_pending_proofs: 16,
             given_back: GivenBack::default(),
+            logs: pooch_log::LogLimits::default(),
+            from_server: crate::parts::FROM_THE_SERVER,
         }
     }
 }
@@ -155,9 +162,12 @@ pub struct NodeConfig {
     /// a sequencer and has had no server session for
     /// [`Limits::admin_statement_after`] ticks.
     pub signer: Option<Signer>,
-    /// The lowest statement sequence number to use next (an honest signer
-    /// never reuses one; the store's own latest statement also counts).
-    pub first_statement_seq: u64,
+    /// If this is more than the number of its last statement in the store,
+    /// this signer has lost statements, and may have used every number up to
+    /// this one. It goes on above it then, because a number used twice makes
+    /// it a liar, and if it has none at all it waits until somebody brings
+    /// one back. Otherwise its numbers have no gap ([`pooch_log::anchor`]).
+    pub stated: u64,
     /// The frame budget: the smallest `max_frame` of the transports in use.
     pub max_frame: usize,
     /// Resource limits.
@@ -174,7 +184,7 @@ impl NodeConfig {
             server_peer: Some(server),
             server_key: Some(server_key),
             signer: None,
-            first_statement_seq: 0,
+            stated: 0,
             max_frame: MAX_FRAME,
             limits: Limits::default(),
         }
@@ -189,7 +199,7 @@ impl NodeConfig {
             server_peer: None,
             server_key: None,
             signer: None,
-            first_statement_seq: 0,
+            stated: 0,
             max_frame: MAX_FRAME,
             limits: Limits::default(),
         }
@@ -204,7 +214,7 @@ impl NodeConfig {
             server_peer: None,
             server_key: Some(key.public()),
             signer: Some(Signer { identity, key }),
-            first_statement_seq: 0,
+            stated: 0,
             max_frame: MAX_FRAME,
             limits: Limits::default(),
         }
