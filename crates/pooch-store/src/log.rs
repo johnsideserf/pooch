@@ -102,11 +102,12 @@ pub(crate) fn frame_max(record: &[u8], max: usize, out: &mut Vec<u8>) -> Result<
 /// Parses records from `data` (after the header). Returns the records, the
 /// byte length of the good prefix, and why parsing stopped early, if it did.
 fn parse(data: &[u8]) -> (Vec<Vec<u8>>, usize, Option<&'static str>) {
-    parse_max(data, MAX_RECORD)
+    let (records, good, why) = parse_max(data, MAX_RECORD);
+    (records.into_iter().map(<[u8]>::to_vec).collect(), good, why)
 }
 
 /// [`parse`] with a given record size limit.
-pub(crate) fn parse_max(data: &[u8], max: usize) -> (Vec<Vec<u8>>, usize, Option<&'static str>) {
+pub(crate) fn parse_max(data: &[u8], max: usize) -> (Vec<&[u8]>, usize, Option<&'static str>) {
     let mut records = Vec::new();
     let mut at = 0usize;
     while at < data.len() {
@@ -128,7 +129,7 @@ pub(crate) fn parse_max(data: &[u8], max: usize) -> (Vec<Vec<u8>>, usize, Option
         if rest[4..RECORD_HEADER] != check(len32, body) {
             return (records, at, Some("checksum mismatch"));
         }
-        records.push(body.to_vec());
+        records.push(body);
         at += RECORD_HEADER + len;
     }
     (records, at, None)
@@ -256,12 +257,16 @@ impl EntryLog for FileLog {
                 what: what.into(),
             })?;
         }
-        self.file
-            .write_all(&buf)
-            .map_err(|e| StoreError::io(&self.path, "write", e))?;
-        self.file
-            .sync_data()
-            .map_err(|e| StoreError::io(&self.path, "flush", e))?;
+        // A half-written record would take everything after it away at the
+        // next start.
+        let end = |e| StoreError::io(&self.path, "seek in", e);
+        let at = self.file.stream_position().map_err(end)?;
+        let written = self.file.write_all(&buf);
+        if let Err(e) = written.and_then(|()| self.file.sync_data()) {
+            let _ = self.file.set_len(at);
+            let _ = self.file.seek(SeekFrom::Start(at));
+            return Err(StoreError::io(&self.path, "write", e));
+        }
         self.count += records.len();
         Ok(())
     }

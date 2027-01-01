@@ -1330,6 +1330,7 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
                     name,
                     device,
                 }) => println!("{}", ui::at_limit(&identity, name.as_deref(), &device.0)),
+                Some(HostEvent::NoRoom { most }) => println!("{}", ui::no_room(&most)),
                 Some(HostEvent::OwnerCodeSaved) => {
                     println!("The recovery code is saved.\n");
                     first_link(&running.create_invite(7 * 86_400, None).await?);

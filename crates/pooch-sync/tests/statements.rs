@@ -7,7 +7,8 @@ use pooch_crypto::SigningKey;
 use pooch_sync::{LOOSE_ENDS, Message as Msg, NodeConfig, Output, SyncNode, WRITE_BURST};
 use pooch_transport::PeerId;
 use pooch_wire::body::{Body, ChannelCreate, CommunityGenesis, CommunityKind, Message};
-use pooch_wire::{Entry, EntryId, LogId, SignedEntry};
+use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
+use pooch_wire::{Entry, EntryId, Hash, LogId, SignedEntry};
 
 const SERVER: PeerId = PeerId([1; 32]);
 const MEMBER: PeerId = PeerId([2; 32]);
@@ -192,6 +193,105 @@ fn a_statement_with_any_number_of_logs_arrives() {
         let bytes = t.take_stated();
         assert!((1..500).contains(&bytes), "{bytes} bytes");
     }
+}
+
+/// The server's statement is longer than any that is kept. It still says
+/// that nothing is missing here, or nobody could write any more.
+#[test]
+fn a_statement_that_is_too_long_to_keep_still_confirms() {
+    let mut t = Two::new();
+    let logs = t.wide();
+    let key = t.member.config().server_key.unwrap();
+    t.member.limit_statements(pooch_log::StatementLimits {
+        longest: 10_000,
+        ..Default::default()
+    });
+    t.run(5);
+    t.connect();
+    t.run(60);
+    let last = t.server.last_statement().unwrap().clone();
+    assert!(!t.member.store().has_statement(&last.id()));
+    let missed = t.member.store().missed_statement(&(t.c, key));
+    assert_eq!(missed, Some(last.seq), "it is known that there is one");
+    assert!(t.member.caught_up_with(&SERVER));
+    // And so with every other one.
+    let at = t.server.store().heads(&logs[1]);
+    let e = t.message(logs[1], at);
+    t.server.add_local(e.bytes()).unwrap();
+    t.run(10);
+    assert!(t.up_to_date() && t.member.caught_up_with(&SERVER));
+}
+
+/// A server that isn't honest makes its list longer and longer, each time by
+/// less than fits one message. No app holds more than so much of it.
+#[test]
+fn a_list_that_grows_without_end_isnt_held() {
+    let mut t = Two::new();
+    let key = t.member.config().server_key.unwrap();
+    let mut cfg = NodeConfig::member(SERVER, key);
+    cfg.max_frame = 30 * 1024;
+    cfg.limits.from_server = 100_000;
+    t.member = SyncNode::from_store(cfg, t.member.store().clone());
+    t.connect();
+    t.run(10);
+    let signer = SigningKey::from_seed([3; 32]);
+    assert_eq!(signer.public(), key);
+    let made_up = |n: u32| {
+        let mut b = [9; 32];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        Hash(b)
+    };
+    let mut last = t.server.last_statement().unwrap().clone();
+    for n in 1..6 {
+        let mut logs: Vec<LogHeads> = last.logs.iter().map(|l| (**l).clone()).collect();
+        logs.extend((0..500).map(|k| LogHeads {
+            log: made_up(1000 * n + k),
+            heads: vec![made_up(k)],
+        }));
+        let (seq, prev) = (last.seq + 1, Some(last.id()));
+        let s = HeadsStatement::sign(&signer, t.c, last.signer, seq, prev, logs);
+        let d = StatementDelta::new(&s, Some(&last));
+        assert!(d.encode().len() < 50_000);
+        let whole = Msg::Statement(Box::new(d)).encode();
+        for part in whole.chunks(20_000).enumerate() {
+            let m = Msg::Part {
+                of: pooch_crypto::hash_blake3(&whole),
+                at: part.0 as u32,
+                count: whole.chunks(20_000).count() as u32,
+                bytes: part.1.to_vec(),
+            };
+            t.member.handle_frame(SERVER, &m.encode());
+        }
+        last = s;
+    }
+    let held: Vec<usize> = t.member.statements().map(|s| s.list_bytes()).collect();
+    assert!(held.iter().any(|n| *n > 60_000), "{held:?}");
+    assert!(held.iter().all(|n| *n <= 100_000), "{held:?}");
+}
+
+/// Many are connected and take nothing for a while. What waits for them is
+/// there once, not once for each.
+#[test]
+fn what_waits_for_many_is_there_once() {
+    let mut t = Two::new();
+    t.wide();
+    t.run(5);
+    let community = t.c;
+    for n in 0..30 {
+        let peer = PeerId([100 + n; 32]);
+        t.server.peer_up(peer);
+        t.server.room(&peer, 0);
+        let hello = Msg::Hello {
+            community,
+            role: pooch_sync::Role::Member,
+            direct: false,
+        };
+        t.server.handle_frame(peer, &hello.encode());
+    }
+    let one = t.server.last_statement().unwrap().encode().len();
+    let (waiting, there) = t.server.waiting_bytes();
+    assert!(waiting > 30 * one, "{waiting}");
+    assert!(there < 3 * one, "{there} for {one}");
 }
 
 /// A statement that was lost, whole or in part, is missed when the next one

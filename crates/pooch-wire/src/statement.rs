@@ -26,6 +26,10 @@
 //! delta  = [head, base / null, logs that differ from those of base]
 //! ```
 //!
+//! `seq` starts at 1 for every device and has no gaps. `prev` is the
+//! statement right before; for the first one of a device, the last that it
+//! knows of another device of the same signer, if there is one
+//! ([`HeadsStatement::follows`]).
 //! Logs are strictly ascending by ID and each log's heads are a sorted
 //! set. The signature is Ed25519 by `device` over `signed`. Entries sign
 //! a CBOR map, statements an array that starts with a context string, so
@@ -70,10 +74,10 @@ pub struct HeadsStatement {
     /// The signing device: a device of `signer`. The signature is by this
     /// key.
     pub device: PublicKey,
-    /// Increases with every statement of this chain.
+    /// Counts the statements of this chain, from 1.
     pub seq: u64,
-    /// The ID of this chain's previous statement (`None` for the first one,
-    /// or after the signer lost its chain).
+    /// The ID of the statement right before this one ([`Self::follows`]).
+    /// `None` only for the first one of a signer.
     pub prev: Option<Hash>,
     /// The hash of `logs`, which the signature covers.
     pub list: Hash,
@@ -98,7 +102,8 @@ pub fn read_logs(d: &mut Dec<'_>) -> Result<Vec<LogHeads>, WireError> {
     let logs = d.list(|d| {
         d.array_of(2)?;
         let log = d.hash()?;
-        let heads = d.hash_set()?;
+        let mut heads = d.hash_set()?;
+        heads.shrink_to_fit();
         Ok(LogHeads { log, heads })
     })?;
     if logs.windows(2).all(|w| w[0].log < w[1].log) {
@@ -125,6 +130,11 @@ fn list_hash(logs: &[Arc<LogHeads>]) -> Hash {
     e.array(2).str(HEADS_LIST_CONTEXT);
     write_logs(&mut e, logs);
     hash_blake3(&e.into_bytes())
+}
+
+/// About how many bytes `logs` takes in an encoding.
+fn written(logs: &[Arc<LogHeads>]) -> usize {
+    logs.iter().map(|l| 40 + 34 * l.heads.len()).sum()
 }
 
 /// The heads that `logs` names for `log`.
@@ -189,6 +199,18 @@ impl HeadsStatement {
             .is_ok()
     }
 
+    /// Whether this one comes right after `before`, which is its `prev`: the
+    /// next number of the same device, or number 1 of another device of the
+    /// same signer.
+    pub fn follows(&self, before: &HeadsStatement) -> bool {
+        self.signer == before.signer
+            && if self.device == before.device {
+                before.seq.checked_add(1) == Some(self.seq)
+            } else {
+                self.seq == 1
+            }
+    }
+
     /// The chain this statement belongs to: `(signer, device)`.
     pub fn chain(&self) -> (IdentityId, PublicKey) {
         (self.signer, self.device)
@@ -197,6 +219,11 @@ impl HeadsStatement {
     /// The heads listed for `log` (empty if the log is not listed).
     pub fn heads_of(&self, log: &LogId) -> &[EntryId] {
         find(&self.logs, log).map_or(&[], |l| l.heads.as_slice())
+    }
+
+    /// About how many bytes its list takes, sent whole.
+    pub fn list_bytes(&self) -> usize {
+        written(&self.logs)
     }
 
     /// A content hash identifying this statement: BLAKE3 of everything but
@@ -294,6 +321,16 @@ impl StatementDelta {
         self.base
     }
 
+    /// Who signed it.
+    pub fn signer(&self) -> IdentityId {
+        self.statement.signer
+    }
+
+    /// About how many bytes the list takes that it is sent and stored with.
+    pub fn list_bytes(&self) -> usize {
+        written(&self.statement.logs)
+    }
+
     /// Its place in its chain.
     pub fn seq(&self) -> u64 {
         self.statement.seq
@@ -318,6 +355,7 @@ impl StatementDelta {
             s.logs = b.logs.iter().filter(same).cloned().collect();
             s.logs.extend(new);
             s.logs.sort_by_key(|l| l.log);
+            s.logs.shrink_to_fit();
         }
         (list_hash(&s.logs) == s.list).then_some(s)
     }

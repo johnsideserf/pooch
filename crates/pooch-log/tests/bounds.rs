@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use pooch_auth::MembershipView;
-use pooch_log::CommunityStore;
+use pooch_log::{CommunityStore, StatementLimits};
 use pooch_wire::body::*;
 use pooch_wire::statement::{HeadsStatement, LogHeads};
 use pooch_wire::{Hash, LogId, SignedEntry};
@@ -32,9 +32,15 @@ fn next(
     HeadsStatement::sign(&by.key, c, by.id, seq, prev.map(HeadsStatement::id), logs)
 }
 
-/// `logs` logs that don't exist, then `many` statements that each name
-/// another head for the membership log that nobody has.
-fn junk_statements(by: &Person, c: Hash, real: Hash, logs: u32, many: u32) -> Vec<HeadsStatement> {
+/// `logs` logs that don't exist, then a statement for each of `changes`,
+/// which it names for the membership log.
+fn junk_statements(
+    by: &Person,
+    c: Hash,
+    real: Hash,
+    logs: u32,
+    changes: impl Iterator<Item = Hash>,
+) -> Vec<HeadsStatement> {
     let list = |head: Hash| {
         let one = |n| LogHeads {
             log: made_up(0, n),
@@ -48,8 +54,8 @@ fn junk_statements(by: &Person, c: Hash, real: Hash, logs: u32, many: u32) -> Ve
         all
     };
     let mut out = vec![next(by, c, None, list(real))];
-    for n in 0..many {
-        let s = next(by, c, out.last(), list(made_up(1, n)));
+    for change in changes {
+        let s = next(by, c, out.last(), list(change));
         out.push(s);
     }
     out
@@ -65,7 +71,8 @@ fn listed(s: &CommunityStore) -> usize {
 fn an_admins_statements_cost_little() {
     let (mut w, _owner, alice, _bob, carol, ch) = community();
     let c = w.community;
-    for s in junk_statements(&alice, c, ch, 20_000, 200) {
+    let nobodys = (0..200).map(|n| made_up(1, n));
+    for s in junk_statements(&alice, c, ch, 20_000, nobodys) {
         w.store.add_statement(s);
     }
     let on = w.store.heads(&c);
@@ -108,8 +115,21 @@ fn many_short_statements_stay_within_bounds() {
     let bad = next(&owner, c, Some(&second), vec![row(c, vec![on])]);
     w.store.add_statement(first.clone());
     w.store.add_statement(second.clone());
+    let mut changes = Vec::new();
+    let mut last = on;
+    for n in 0..1_500 {
+        let body = Body::ProfileSet(ProfileSet {
+            name: format!("Alice {n}"),
+            avatar: None,
+        });
+        last = w.mem(&alice, body, &[last]);
+        changes.push(last);
+    }
     let start = Instant::now();
-    for s in junk_statements(&alice, c, on, 1_000, 3_000) {
+    // As many again name something that nobody has: few of those are kept.
+    let nobodys = (0..1_500).map(|n| made_up(1, n));
+    let all = changes.into_iter().chain(nobodys);
+    for s in junk_statements(&alice, c, on, 1_000, all) {
         w.store.add_statement(s);
     }
     println!("3,000 short ones: {:?}", start.elapsed());
@@ -159,7 +179,8 @@ fn whoever_is_new_takes_the_servers_long_list() {
     };
     for (who, many, taken) in [
         (&owner, 3_000, true),
-        (&owner, 20_000, false),
+        (&owner, 24_000, true),
+        (&owner, 30_000, false),
         (&alice, 900, true),
         (&alice, 3_000, false),
     ] {
@@ -251,6 +272,91 @@ fn tablet(history: u32) -> (World, Person, LogId, Hash) {
     let x = w.add_device(&phone, &tablet, &[on]);
     w.remove_device(&carol, &phone, &[on]);
     (w, tablet, ch, x)
+}
+
+/// 100 channels, and something was written in each of them between two
+/// changes of the membership. In three years 200 people make some 4,000 of
+/// those (joining, leaving, devices, names). There is room for all that a
+/// server states about them.
+#[test]
+fn what_an_honest_server_states_in_three_years_fits() {
+    let (mut w, owner, .., ch) = community();
+    let c = w.community;
+    let server = w.identity(90, &[ch]);
+    let mut on = w.add(&owner, &server, &[server.id]);
+    let servers = vec![server.id];
+    on = w.mem(&owner, Body::ServerList(ServerList { servers }), &[on]);
+    let mut channels = Vec::new();
+    for n in 0..100 {
+        on = w.channel(&owner, &format!("room {n}"), &[on]);
+        channels.push((on, on));
+    }
+    let mut last: Option<HeadsStatement> = None;
+    let mut before = 0;
+    for n in 0..30 {
+        for (log, head) in &mut channels {
+            let after: Vec<Hash> = [*head].into_iter().filter(|h| h != log).collect();
+            *head = w.say(&owner, *log, "hello", &after, &[on]);
+        }
+        let old = on;
+        let name = format!("Ana {n}");
+        on = w.mem(
+            &owner,
+            Body::ProfileSet(ProfileSet { name, avatar: None }),
+            &[on],
+        );
+        for at in [old, on] {
+            let row = |(log, head): (LogId, Hash)| LogHeads {
+                log,
+                heads: vec![head],
+            };
+            let all = channels.iter().map(|c| row(*c)).chain([row((c, at))]);
+            let s = next(&server, c, last.as_ref(), all.collect());
+            w.store.add_statement(s.clone());
+            last = Some(s);
+        }
+        if n == 9 {
+            before = w.store.statement_cost(&server.id).0;
+        }
+    }
+    let one = (w.store.statement_cost(&server.id).0 - before) / 20;
+    println!("{one} bytes for each change");
+    assert_eq!(w.store.statement_forks(), []);
+    assert!(4_000 * one < StatementLimits::default().server, "{one}");
+}
+
+/// The owner has used their recovery code. Whether a device was theirs has to
+/// be worked out for their statements then: once for all that list the same
+/// membership heads.
+#[test]
+fn whose_a_device_was_is_worked_out_once() {
+    let (mut w, owner, .., ch) = community();
+    let c = w.community;
+    let body = Body::IdentityRecover(IdentityRecover {
+        next: key(253).public(),
+        devices: Some(vec![owner.key.public()]),
+    });
+    let code = key(255);
+    let back = w.sign(&code, owner.id, c, &body, &[ch], &[], None, None);
+    let mut on = w.deliver(&back);
+    let mut last: Option<HeadsStatement> = None;
+    for n in 0..200 {
+        if n % 50 == 0 {
+            let name = format!("Ana {n}");
+            let body = Body::ProfileSet(ProfileSet { name, avatar: None });
+            on = w.mem(&owner, body, &[on]);
+        }
+        let row = |log, head| LogHeads {
+            log,
+            heads: vec![head],
+        };
+        let logs = vec![row(c, on), row(made_up(3, 0), made_up(4, n))];
+        let s = next(&owner, c, last.as_ref(), logs);
+        w.store.add_statement(s.clone());
+        assert!(w.store.has_statement(&s.id()));
+        last = Some(s);
+    }
+    assert_eq!(w.store.statement_cost(&owner.id).1, 4);
 }
 
 /// 200 messages that need the same old state need it once.

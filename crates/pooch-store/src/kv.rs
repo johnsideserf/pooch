@@ -303,10 +303,19 @@ impl KvStore {
         self.file_len += buf.len() as u64;
         apply(&mut self.map, ops);
         self.live = self.map.iter().map(|(k, v)| size(k, v)).sum();
-        if self.file_len > COMPACT_MIN && self.file_len > 4 * self.live {
-            // (`ops` are on the disk, whatever becomes of this. If it can't
-            // be done now, a later commit tries again.)
-            let _ = self.compact();
+        // (`ops` are on the disk, whatever becomes of this. If it can't be
+        // done now, a later commit tries again.)
+        let _ = self.compact_over(4);
+        Ok(())
+    }
+
+    /// Writes the file anew if it is more than `times` as long as what is
+    /// live. That happens by itself at four times. A file that is large is
+    /// read as a whole when it is opened, so a smaller number saves memory.
+    /// If it fails, nothing is lost: everything committed is on the disk.
+    pub fn compact_over(&mut self, times: u64) -> Result<(), StoreError> {
+        if self.file_len > COMPACT_MIN && self.file_len > times * self.live {
+            self.compact()?;
         }
         Ok(())
     }
@@ -412,6 +421,24 @@ pub fn apply_ops(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asked to, it keeps the file closer to what is live, and loses nothing.
+    #[test]
+    fn a_file_is_written_anew_when_asked() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        let value = |n: u8| vec![n; 1 << 20];
+        for n in 0..3 {
+            kv.commit(vec![KvOp::Put(b"a".to_vec(), value(n))]).unwrap();
+        }
+        assert!(kv.file_len() > 3 << 20);
+        kv.compact_over(2).unwrap();
+        assert!(kv.file_len() < 2 << 20);
+        drop(kv);
+        let (kv, repair) = KvStore::open(&p).unwrap();
+        assert!(repair.is_none());
+        assert_eq!(kv.map()[&b"a"[..]], value(2));
+    }
 
     fn put(k: &str, v: &str) -> KvOp {
         KvOp::Put(k.as_bytes().to_vec(), v.as_bytes().to_vec())
@@ -576,7 +603,7 @@ mod tests {
     /// later must go into it, and not into the old one, which is deleted.
     #[test]
     fn a_failure_after_the_file_was_replaced_loses_nothing_later() {
-        for way in 0..3 {
+        for way in 0..4 {
             let (_d, p) = scratch();
             let (mut kv, _) = KvStore::open(&p).unwrap();
             kv.commit(vec![put("a", "1")]).unwrap();
@@ -584,6 +611,15 @@ mod tests {
             match way {
                 0 => assert!(kv.compact().is_err()),
                 1 => assert!(kv.commit_and_compact(vec![put("a", "2")]).is_err()),
+                // When asked to keep the file short.
+                2 => {
+                    for _ in 0..3 {
+                        let big = vec![7; COMPACT_MIN as usize / 2];
+                        kv.commit(vec![KvOp::Put(b"big".to_vec(), big)]).unwrap();
+                    }
+                    assert!(kv.compact_over(2).is_err());
+                    kv.commit(vec![KvOp::Delete(b"big".to_vec())]).unwrap();
+                }
                 // It compacts by itself. What was committed is there, so
                 // that isn't a failure.
                 _ => {
