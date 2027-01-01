@@ -3,6 +3,7 @@
 // A channel seen for the first time counts as read up to its newest
 // message (joining doesn't make the whole history "unread").
 
+import { cameAt } from './outbox';
 import type { MessageItem } from './types';
 
 export interface Unread {
@@ -17,9 +18,9 @@ export interface Unread {
 export const NONE: Unread = { count: 0, mentions: 0, more: false };
 
 /** The newest message time in a list (0 if empty). */
-export function newestTs(messages: Pick<MessageItem, 'ts'>[]): number {
+export function newestTs(messages: Pick<MessageItem, 'ts' | 'private'>[]): number {
   let t = 0;
-  for (const m of messages) if (m.ts > t) t = m.ts;
+  for (const m of messages) t = Math.max(t, cameAt(m));
   return t;
 }
 
@@ -33,12 +34,12 @@ export function unreadOf(
   let mentions = 0;
   for (const m of messages) {
     // A pending one may still turn out not to count (spike 8).
-    if (m.mine || m.deleted || m.pending || m.ts <= readUpTo) continue;
+    if (m.mine || m.deleted || m.pending || cameAt(m) <= readUpTo) continue;
     count++;
     if (opts.dm || m.mentions_you) mentions++;
   }
   const oldest = messages[0];
-  const more = count > 0 && opts.moreBefore && !!oldest && oldest.ts > readUpTo;
+  const more = count > 0 && opts.moreBefore && !!oldest && cameAt(oldest) > readUpTo;
   return { count, mentions, more };
 }
 

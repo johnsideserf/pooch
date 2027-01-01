@@ -68,13 +68,19 @@
   const suggesting = $derived(options.length > 0);
 
   const placeholder = $derived(
-    channel?.kind === 'thread'
+    app.privately && channel?.kind === 'dm'
+      ? `Message ${app.withWhom(cid, channel)}`
+      : channel?.kind === 'thread'
       ? `Reply in “${channel.label}”`
       : channel?.kind === 'dm'
         ? `Message @${channel.label}`
         : `Message ${channel?.label ?? ''}`,
   );
   const over = $derived(text.length > MAX);
+  /** A private conversation, and why nothing can be written in it now. What
+   * was being written stays, to be copied or sent later. */
+  const secret = $derived(home?.private ?? null);
+  const shut = $derived(secret?.cant_write ?? null);
 
   function size() {
     if (!box) return;
@@ -125,7 +131,7 @@
   }
 
   async function send() {
-    if (sending || (!text.trim() && !files.length) || over) return;
+    if (sending || shut || (!text.trim() && !files.length) || over) return;
     if (files.some((f) => f.state === 'reading')) {
       app.toast('Wait until your files are ready, then send.');
       return;
@@ -232,16 +238,20 @@
 
   {#if files.length}<Attachments {cid} {chid} busy={sending} />{/if}
 
-  <div class={['box', { 'with-reply': !!reply || files.length > 0 }]}>
+  {#if !shut || text}
+  <div class={['box', { 'with-reply': !!reply || files.length > 0, plain: !!secret, shut: !!shut }]}>
     <input class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true" bind:this={picker} onchange={onpick} />
-    <button type="button" class="icon-btn attach" aria-label="Attach files" title="Attach files" onclick={() => picker?.click()}>
-      <Icon name="clip" />
-    </button>
+    {#if !secret}
+      <button type="button" class="icon-btn attach" aria-label="Attach files" title="Attach files" onclick={() => picker?.click()}>
+        <Icon name="clip" />
+      </button>
+    {/if}
     <label class="sr-only" for={box_id}>{placeholder}</label>
     <textarea
       id={box_id}
       rows="1"
-      {placeholder}
+      placeholder={shut ? '' : placeholder}
+      readonly={!!shut}
       bind:value={text}
       bind:this={box}
       {oninput}
@@ -259,11 +269,16 @@
       <span class={['count', { over }]} aria-live="polite">{MAX - text.length}</span>
     {/if}
   </div>
+  {/if}
   {#if sending && files.length}<p class="preparing" role="status">Getting your files ready…</p>{/if}
   <p id={`${box_id}-help`} class="sr-only">
     Enter to send, Shift+Enter for a new line, Up arrow to edit your last message. Type @ to mention someone.
   </p>
-  {#if waiting}<p class="offline-note" role="status">{waiting}</p>{/if}
+  {#if shut}<p class="offline-note" role="status">{shut}</p>
+  {:else}
+    {#each secret?.notes ?? [] as note (note)}<p class="offline-note" role="status">{note}</p>{/each}
+    {#if waiting}<p class="offline-note" role="status">{waiting}</p>{/if}
+  {/if}
 </form>
 
 <style>
@@ -279,6 +294,14 @@
     background: var(--bg-input);
     border-radius: 8px;
     padding: 0 12px 0 6px;
+  }
+
+  .box.plain {
+    padding-left: 14px;
+  }
+
+  .box.shut {
+    opacity: 0.7;
   }
 
   .attach {

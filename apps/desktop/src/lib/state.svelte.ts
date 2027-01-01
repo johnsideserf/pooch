@@ -17,7 +17,7 @@ import { MAX_FILES, messageLine } from './files';
 import { aRole, canModerate, cleanUpWords, endedWords, linksWords } from './moderation';
 import { Notices } from './notices.svelte';
 import { REMIND_AFTER } from './recovery';
-import { upsertEntry } from './outbox';
+import { upsertEntry, type ViewMessage } from './outbox';
 import { directory, NOBODY, showPerson, type Shown } from './people';
 import { changeWords, threadUnread } from './threads';
 import { NONE, newestTs, total, unreadOf, type Unread } from './unread';
@@ -62,6 +62,8 @@ import type {
   ThreadInfo,
   UiError,
   UiEvent,
+  PrivateDo,
+  PrivateNotes,
 } from './types';
 
 /** Messages fetched per page. */
@@ -143,6 +145,8 @@ export interface CommunityState {
   /** Where you stand with your recovery code (spike 17); never the code
    * itself. Null until that is known. */
   code: CodeInfo | null;
+  /** What happened to private messages that isn't in any conversation. */
+  private: PrivateNotes | null;
 }
 
 /** What comes after the screen that shows a new code. */
@@ -173,6 +177,10 @@ export type Modal =
       /** Its author, when that's someone else (you're a moderator). */
       author?: Person;
     }
+  /** The same in a private conversation, where there are two ways. */
+  | { kind: 'delete-private'; channel: string; m: ViewMessage }
+  | { kind: 'message-details'; m: ViewMessage }
+  | { kind: 'private-notes' }
   | { kind: 'person'; act: PersonAct; member: string }
   | { kind: 'role'; member: string }
   | { kind: 'compare'; member: string }
@@ -458,10 +466,25 @@ export class AppState {
     return w.tag ? `${w.name} (${w.tag})` : w.name;
   }
 
+  /** The others in a direct message: "Sam", "Sam and Ana". */
+  withWhom(cid: string, ch: ChannelInfo): string {
+    const all = ch.members.filter((p) => p.name !== 'you').map((p) => this.who(cid, p).name);
+    return all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all[all.length - 1]}` : (all[0] ?? 'yourself');
+  }
+
   /** Who a mention in a text is ("member-3fa2c1"), by their name. */
   mentioned(cid: string, token: string): string | null {
     const m = this.communities[cid]?.members.find((x) => mentionToken(x) === token);
     return m ? this.who(cid, m.person).name : null;
+  }
+
+  /** People's direct messages are private conversations. Off for now: then
+   * everything is as it always was. */
+  privately = $state(false);
+
+  /** A private conversation, not a channel (or a DM with an agent). */
+  private isPrivate(cid: string, chid: string): boolean {
+    return !!this.communities[cid]?.channels.find((x) => x.id === chid)?.private;
   }
 
   /** Channels (open, then restricted) and DMs, in sidebar order. */
@@ -532,6 +555,7 @@ export class AppState {
       const info = await api.appInfo();
       this.version = info.version;
       this.tray = !!info.tray;
+      this.privately = !!info.private_messages;
       this.dataDir = info.data_dir;
       this.prefs = info.prefs ?? {};
       const un = await onEvent((e) => this.handle(e));
@@ -619,6 +643,7 @@ export class AppState {
       cleanUps: old?.cleanUps ?? [],
       devices: old?.devices ?? null,
       code: old?.code ?? null,
+      private: old?.private ?? null,
     };
     this.setConnection(id, s.connection);
     if (!this.order.includes(id)) this.order = [...this.order, id];
@@ -651,8 +676,9 @@ export class AppState {
     void this.refreshModeration(cid);
     void this.refreshDevices(cid);
     void this.refreshCode(cid);
+    if (this.privately) void this.refreshPrivate(cid);
     this.refreshPeople(cid);
-    await Promise.all(s.channels.map((ch) => this.loadNewest(cid, ch.id)));
+    await Promise.all(s.channels.map((ch) => (ch.private ? this.freshen(cid, ch.id) : this.loadNewest(cid, ch.id))));
     await this.loadThreads(cid);
     // (An event that said so may have been lost.)
     if (this.communities[cid]?.catchingUp === false) this.notices.caughtUp(cid);
@@ -861,6 +887,114 @@ export class AppState {
     }
   }
 
+  // ---- Private conversations ----
+  //
+  // An event only says where something happened; what it is, the window then
+  // gets anew. So it doesn't matter if events come late, twice or in another
+  // order: what is shown is always one answer, whole.
+
+  private freshening = new Map<string, { again: boolean; done: Promise<void> }>();
+  /** Messages an event spoke of that nobody was told of yet, and those
+   * somebody was. */
+  private news = new Map<string, Set<string>>();
+  private told = new Set<string>();
+
+  private freshen(cid: string, chid: string): Promise<void> {
+    const k = `${cid}/${chid}`;
+    const going = this.freshening.get(k);
+    if (going) {
+      going.again = true;
+      return going.done;
+    }
+    const run = { again: false, done: Promise.resolve() };
+    this.freshening.set(k, run);
+    run.done = (async () => {
+      try {
+        do {
+          run.again = false;
+          await this.freshenOnce(cid, chid);
+        } while (run.again);
+      } finally {
+        this.freshening.delete(k);
+      }
+      this.tellNews(cid, chid);
+    })();
+    return run.done;
+  }
+
+  private async freshenOnce(cid: string, chid: string) {
+    const c = this.communities[cid];
+    if (!c) return;
+    const cm = ensure(c.messages, chid, emptyMessages);
+    const first = !cm.loaded;
+    try {
+      const page = await api.messages(cid, chid, null, Math.min(200, Math.max(PAGE, cm.items.length)));
+      const now = this.communities[cid]?.messages[chid];
+      if (!now) return;
+      // Older ones that were loaded stay above it.
+      const at = now.items.findIndex((x) => x.id === page.messages[0]?.id);
+      if (at > 0) {
+        now.items = [...now.items.slice(0, at), ...page.messages];
+      } else {
+        now.items = page.messages;
+        now.moreBefore = page.more_before;
+      }
+      now.loaded = true;
+      now.error = null;
+      const all = this.communities[cid];
+      all.outbox = [...all.outbox.filter((e) => e.channel !== chid), ...page.pending];
+      const ch = all.channels.findIndex((x) => x.id === chid);
+      if (ch >= 0) all.channels[ch] = page.channel;
+      if (first) this.firstSight(cid, chid, page.messages);
+      // Old ones that somebody went to show what was changed as well.
+      const past = this.past[`${cid}/${chid}`];
+      if (past) {
+        const by = new Map(now.items.map((m) => [m.id, m]));
+        past.items = past.items.map((m) => by.get(m.id) ?? m);
+        this.joinPast(cid, chid);
+      }
+    } catch (e) {
+      const now = this.communities[cid]?.messages[chid];
+      if (now && !now.loaded) now.error = toUiError(e);
+    }
+  }
+
+  /** Says what came, once, as it reads now. */
+  private tellNews(cid: string, chid: string) {
+    const k = `${cid}/${chid}`;
+    const ids = this.news.get(k);
+    this.news.delete(k);
+    const items = this.communities[cid]?.messages[chid]?.items ?? [];
+    for (const m of items) {
+      if (!ids?.has(m.id) || m.deleted || this.told.has(m.id)) continue;
+      this.told.add(m.id);
+      this.onNewMessage(cid, chid, m);
+    }
+  }
+
+  async refreshPrivate(cid: string) {
+    try {
+      const notes = await api.privateNotes(cid);
+      const c = this.communities[cid];
+      if (c) c.private = notes;
+    } catch {
+      // The next event about it brings it.
+    }
+  }
+
+  /** Does what only private conversations have. */
+  async privateDo(cid: string, what: PrivateDo): Promise<boolean> {
+    try {
+      await api.privateDo(cid, what);
+      if ('channel' in what && what.channel) await this.freshen(cid, what.channel);
+      else await this.refreshPrivate(cid);
+      return true;
+    } catch (e) {
+      this.error(e);
+      return false;
+    }
+  }
+
   /** Infinite scroll: the page before the oldest loaded message. */
   async loadOlder(cid: string, chid: string): Promise<boolean> {
     const m = this.shown(cid, chid);
@@ -1029,7 +1163,7 @@ export class AppState {
   async loadThreads(cid: string, chids?: string[]) {
     const ids = chids ?? this.communities[cid]?.channels.map((x) => x.id) ?? [];
     await Promise.all(
-      ids.map(async (chid) => {
+      ids.filter((chid) => !this.isPrivate(cid, chid)).map(async (chid) => {
         try {
           const list = await api.threads(cid, chid);
           const c = this.communities[cid];
@@ -1102,6 +1236,8 @@ export class AppState {
     const c = this.communities[cid];
     if (!c) return;
     for (const t of this.threadsIn(cid, chid)) this.dropThread(cid, t.id);
+    // (A private one is gone only if none can be opened: the sidebar says so.)
+    const secret = this.isPrivate(cid, chid);
     c.channels = c.channels.filter((x) => x.id !== chid);
     this.notices.forget(cid, chid);
     delete this.past[`${cid}/${chid}`];
@@ -1112,7 +1248,7 @@ export class AppState {
       return;
     }
     if (first) this.selectChannel(cid, first.id);
-    this.toast('You were taken out of that channel.', 'info');
+    if (!secret) this.toast('You were taken out of that channel.', 'info');
   }
 
   /** Opens a thread beside its channel (over it in a narrow window). */
@@ -1345,7 +1481,7 @@ export class AppState {
       const rest = (this.attached[k] ?? []).filter((f) => !sent.has(f.key));
       if (rest.length) this.attached[k] = rest;
       else delete this.attached[k];
-      this.applyEntry(cid, e);
+      void this.applied(cid, chid, e);
       delete this.replies[`${cid}/${chid}`];
       this.leavePast(cid, chid);
       this.markRead(cid, chid);
@@ -1360,6 +1496,10 @@ export class AppState {
 
   /** Adds files to the message being written in a channel. */
   attach(cid: string, chid: string, files: File[]) {
+    if (this.isPrivate(cid, chid)) {
+      this.toast("Files can't go into a private conversation yet. Send the text alone, or use a channel for the file.", 'error');
+      return;
+    }
     const k = `${cid}/${chid}`;
     const list = ensure(this.attached, k, () => []);
     const room = Math.max(0, MAX_FILES - list.length);
@@ -1476,7 +1616,7 @@ export class AppState {
 
   async edit(cid: string, chid: string, target: MessageRef, text: string): Promise<boolean> {
     try {
-      this.applyEntry(cid, await api.edit(cid, chid, target, text));
+      await this.applied(cid, chid, await api.edit(cid, chid, target, text));
       return true;
     } catch (e) {
       this.error(e);
@@ -1486,7 +1626,7 @@ export class AppState {
 
   async remove(cid: string, chid: string, target: MessageRef) {
     try {
-      this.applyEntry(cid, await api.deleteMessage(cid, chid, target));
+      await this.applied(cid, chid, await api.deleteMessage(cid, chid, target));
     } catch (e) {
       this.error(e);
     }
@@ -1494,7 +1634,7 @@ export class AppState {
 
   async react(cid: string, chid: string, target: MessageRef, emoji: string, on: boolean) {
     try {
-      this.applyEntry(cid, await api.react(cid, chid, target, emoji, on));
+      await this.applied(cid, chid, await api.react(cid, chid, target, emoji, on));
     } catch (e) {
       this.error(e);
     }
@@ -1503,6 +1643,8 @@ export class AppState {
   async retry(cid: string, item: number) {
     try {
       await api.retry(cid, item);
+      const at = this.communities[cid]?.outbox.find((x) => x.item === item)?.channel;
+      if (at && this.isPrivate(cid, at)) await this.freshen(cid, at);
     } catch (e) {
       this.error(e);
     }
@@ -1511,7 +1653,9 @@ export class AppState {
   async discard(cid: string, item: number) {
     try {
       await api.discard(cid, item);
-      this.finish(cid, item);
+      const at = this.communities[cid]?.outbox.find((x) => x.item === item)?.channel;
+      if (at && this.isPrivate(cid, at)) await this.freshen(cid, at);
+      else this.finish(cid, item);
     } catch (e) {
       this.error(e);
     }
@@ -1523,6 +1667,11 @@ export class AppState {
     s.add(item);
     const c = this.communities[cid];
     if (c) c.outbox = c.outbox.filter((e) => e.item !== item);
+  }
+
+  private async applied(cid: string, chid: string, e: OutboxEntry) {
+    if (this.isPrivate(cid, chid)) await this.freshen(cid, chid);
+    else this.applyEntry(cid, e);
   }
 
   /** A command's answer about an outbox item; events stay in charge. */
@@ -1578,7 +1727,7 @@ export class AppState {
       c.channels[at] = ch;
     } else {
       c.channels.push(ch);
-      void this.loadNewest(cid, ch.id);
+      void (ch.private ? this.freshen(cid, ch.id) : this.loadNewest(cid, ch.id));
     }
   }
 
@@ -2060,10 +2209,48 @@ export class AppState {
     return true;
   }
 
+  /** An event about a private conversation. True: that is all there is to
+   * do about it. */
+  private onPrivate(cid: string, ev: PoochEvent): boolean {
+    const look = (chid: string) => {
+      if (!this.isPrivate(cid, chid)) return false;
+      void this.freshen(cid, chid);
+      return true;
+    };
+    switch (ev.type) {
+      case 'message': {
+        if (!this.isPrivate(cid, ev.channel)) return false;
+        const k = `${cid}/${ev.channel}`;
+        this.news.set(k, (this.news.get(k) ?? new Set()).add(ev.message.id));
+        return look(ev.channel);
+      }
+      case 'edited':
+      case 'reaction':
+        if (!this.isPrivate(cid, ev.channel)) return false;
+        this.notices.changed(cid, ev.channel, ev.message);
+        return look(ev.channel);
+      case 'outbox': {
+        const s = ev.item.status;
+        const ours = look(ev.item.channel);
+        if (ours && s.state === 'not_sent' && ev.item.kind === 'message') this.announce(`A message wasn't sent: ${s.reason}`);
+        return ours;
+      }
+      case 'private_changed':
+        for (const chid of ev.channels) look(chid);
+        return true;
+      case 'private_notes':
+        void this.refreshPrivate(cid);
+        return true;
+      default:
+        return false;
+    }
+  }
+
   private onEvent(cid: string, ev: PoochEvent) {
     this.heard.set(cid, (this.heard.get(cid) ?? 0) + 1);
     const c = this.communities[cid];
     if (!c) return;
+    if (this.privately && this.onPrivate(cid, ev)) return;
     if (!['file', 'presence', 'connection', 'reaction'].includes(ev.type)) this.changed[cid] = (this.changed[cid] ?? 0) + 1;
     if (['member_changed', 'channel_changed', 'reviews', 'caught_up'].includes(ev.type)) this.refreshPeople(cid);
     switch (ev.type) {
@@ -2124,11 +2311,13 @@ export class AppState {
         const at = c.channels.findIndex((x) => x.id === ev.channel.id);
         if (at >= 0) {
           c.channels[at] = ev.channel;
+          if (ev.channel.private) void this.freshen(cid, ev.channel.id);
         } else {
           this.freshChannels.add(`${cid}/${ev.channel.id}`);
           c.channels.push(ev.channel);
           // Someone who just joined can be here before the channels are.
           if (this.current === cid && !this.channel) this.selectCommunity(cid);
+          if (ev.channel.private) return void this.freshen(cid, ev.channel.id);
           void this.loadNewest(cid, ev.channel.id).then(() => this.loadThreads(cid, [ev.channel.id]));
         }
         return;

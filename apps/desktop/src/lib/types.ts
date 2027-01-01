@@ -277,7 +277,55 @@ export interface ChannelInfo {
   can_moderate?: boolean;
   /** For a thread: the channel or DM it is in (spike 12). */
   parent?: string | null;
+  /** A private conversation between people: what there is to say about it.
+   * A DM without this has an agent in it (or private ones are off). */
+  private?: PrivateInfo | null;
 }
+
+/** In plain words. Nothing, if all is well. */
+export interface PrivateInfo {
+  /** Why nothing can be written here now. */
+  cant_write: string | null;
+  /** Who gets nothing, or gets it later. */
+  notes: string[];
+  /** So many messages never came here. */
+  missing: string | null;
+}
+
+/** Where your private message stands, or your change to it. */
+export type Standing = { state: 'sending'; waiting: string } | { state: 'sent' } | { state: 'not_sent'; reason: string };
+
+/** What a private message has that others don't. */
+export interface PrivateMark {
+  taken_back: boolean;
+  /** When it came to this device: what is unread goes by this. */
+  arrived: number;
+  /** Null if this device didn't write it. */
+  state: Standing | null;
+  change: Standing | null;
+  /** Instead of the text, or under it: why it isn't all there. */
+  note: string | null;
+  /** Somebody isn't honest. */
+  warning: string | null;
+  details: string[];
+}
+
+/** What happened to private messages that isn't in any conversation. */
+export interface PrivateNotes {
+  lines: string[];
+  /** They can't be opened on this device. */
+  trouble: { message: string; action: string; can_start_anew: boolean } | null;
+}
+
+/** What deleting a private message on this device only would mean. */
+export type DeleteHere = 'never_sent' | 'on_its_way' | 'on_its_way_to_yours' | 'only_here';
+
+/** What only private conversations have. */
+export type PrivateDo =
+  | { do: 'delete_here' | 'retry' | 'drop_change'; channel: string; message: string }
+  /** You have read what was lost, in a conversation or in general. */
+  | { do: 'read'; channel: string | null }
+  | { do: 'start_anew' };
 
 export interface Reaction {
   emoji: string;
@@ -377,6 +425,7 @@ export interface MessageItem {
   files?: FileInfo[];
   /** It has files that can't be opened yet: why (`files` is empty). */
   files_note?: string | null;
+  private?: PrivateMark | null;
 }
 
 export type OutboxKind = 'message' | 'edit' | 'delete' | 'reaction' | 'task' | 'thread' | 'approval' | 'other';
@@ -494,6 +543,8 @@ export interface DoctorFinding {
 }
 
 export type PoochEvent =
+  | { type: 'private_notes'; notes: PrivateNotes }
+  | { type: 'private_changed'; channels: string[] }
   | { type: 'message'; channel: string; message: MessageItem }
   | { type: 'edited'; channel: string; message: MessageItem }
   | { type: 'reaction'; channel: string; message: MessageItem }
@@ -877,4 +928,6 @@ export interface AppInfo {
   version: string;
   data_dir: string;
   prefs: Prefs;
+  /** People's direct messages are private conversations. */
+  private_messages?: boolean;
 }

@@ -51,7 +51,7 @@ export function buildRows(messages: ViewMessage[], opts: RowOptions = {}): Row[]
       opts.readUpTo !== null &&
       !m.mine &&
       !m.removedBy &&
-      m.ts > opts.readUpTo
+      (m.mark?.arrived ?? m.ts) > opts.readUpTo
     ) {
       rows.push({ kind: 'new', key: `new-${m.key}` });
       newShown = true;

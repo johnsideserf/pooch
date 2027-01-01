@@ -92,6 +92,11 @@ import type {
   ForYou,
   Prefs,
   Presence,
+  PrivateDo,
+  PrivateInfo,
+  PrivateMark,
+  PrivateNotes,
+  DeleteHere,
   Recovering,
   Review,
   Role,
@@ -106,6 +111,10 @@ import type {
 } from '../types';
 
 export type Emit = (e: UiEvent) => void;
+
+/** The order in which the window hears of what happened: as it happened,
+ * everything twice, late, each bunch backwards, or all mixed up. */
+export type Muddle = 'straight' | 'twice' | 'late' | 'backwards' | 'shuffled';
 
 interface Community {
   info: CommunityInfo;
@@ -230,6 +239,17 @@ export class MockBackend {
   notifications: { title: string; body: string; to: Place }[] = [];
   /** Every command the window called, in order (for tests). */
   calls: { cmd: string; args: Record<string, unknown> }[] = [];
+  /** People's direct messages are private conversations. */
+  privately = false;
+  muddle: Muddle = 'straight';
+  /** So many of the next writes find the disk full. */
+  failWrites = 0;
+  /** Why the next private message isn't sent after all. */
+  private wontGo: string | null = null;
+  private privateNotes: PrivateNotes = { lines: [], trouble: null };
+  /** Events that haven't arrived yet. */
+  private underway = 0;
+  private bunch: (() => void)[] = [];
   /** Coming back online stays at "getting what was missed" while this is
    * on (spike 13); `caughtUp` ends it. */
   holdCatchUp = false;
@@ -625,6 +645,11 @@ export class MockBackend {
       can_manage: (c.me.role === 'owner' || c.me.role === 'admin') && (kind === 'open' || kind === 'restricted'),
       can_moderate: this.isMod(c) && (kind === 'open' || kind === 'restricted'),
     };
+    if (kind === 'dm' && this.goesPrivate(c, people.map((p) => p.id))) {
+      // (The core's names for them have the @.)
+      ch.label = people.filter((p) => p.name !== 'you').map((p) => `@${p.name}`).join(', ');
+      ch.private = { cant_write: null, notes: [], missing: null };
+    }
     c.channels.push(ch);
     c.messages.set(id, []);
     return ch;
@@ -651,6 +676,10 @@ export class MockBackend {
     const tokens = [...text.matchAll(/@((?:member|owner|agent)-[0-9a-f]{6})/g)].map((x) => x[1]);
     m.mentions = c.members.filter((x) => tokens.includes(this.token(x))).map((x) => this.person(x, c.me));
     m.mentions_you = !m.mine && tokens.includes(this.token(c.me));
+    if (c.channels.find((x) => x.id === chid)?.private) {
+      m.trust = [];
+      m.private = this.mark(m.mine, { arrived: extra.ts === undefined ? ts : Date.now(), ...extra.private });
+    }
     c.messages.get(chid)?.push(m);
     return m;
   }
@@ -700,7 +729,7 @@ export class MockBackend {
       info: { ...c.info },
       me: c.me,
       members: c.members,
-      channels: c.channels,
+      channels: this.seen(c),
       connection: c.connection,
       catching_up: c.connection.state !== 'online' || this.holdCatchUp,
     };
@@ -708,7 +737,202 @@ export class MockBackend {
 
   private send(c: Community, ev: Extract<UiEvent, { kind: 'community' }>['event']) {
     const copy = JSON.parse(JSON.stringify(ev));
-    queueMicrotask(() => this.emit({ kind: 'community', community: c.info.id, event: copy }));
+    const go = () => this.emit({ kind: 'community', community: c.info.id, event: copy });
+    const mixed = ['message', 'edited', 'reaction', 'outbox', 'channel_changed', 'private_changed', 'private_notes'].includes(ev.type);
+    if (this.muddle === 'straight' || !mixed) {
+      queueMicrotask(go);
+      return;
+    }
+    const later = this.later.bind(this);
+    switch (this.muddle) {
+      case 'twice':
+        queueMicrotask(go);
+        later(go, 25);
+        return;
+      case 'late':
+        later(go, 60);
+        return;
+      case 'backwards':
+        this.bunch.push(go);
+        if (this.bunch.length > 1) return;
+        later(() => {
+          const all = this.bunch.reverse();
+          this.bunch = [];
+          for (const f of all) f();
+        }, 30);
+        return;
+      case 'shuffled':
+        later(go, (this.calls.length * 37 + this.underway * 53) % 80);
+    }
+  }
+
+  private later(f: () => void, ms: number) {
+    this.underway++;
+    setTimeout(() => {
+      this.underway--;
+      f();
+    }, ms);
+  }
+
+  /** Waits until every event has arrived. */
+  async quiet() {
+    do await new Promise((r) => setTimeout(r, 40));
+    while (this.underway > 0);
+  }
+
+  // ---- Private conversations ----
+
+  /** Nobody in it is an agent. */
+  private goesPrivate(c: Community, people: string[]): boolean {
+    return this.privately && !c.members.some((m) => m.is_agent && people.includes(m.person.id));
+  }
+
+  private privateInfo(c: Community, ch: ChannelInfo): PrivateInfo {
+    const others = ch.members.filter((p) => p.id !== c.me.person.id).map((p) => c.members.find((m) => m.person.id === p.id)!);
+    const gone = others.filter((m) => m.role === 'removed').map((m) => this.person(m, c.me).name);
+    const names = gone.length > 1 ? `${gone.slice(0, -1).join(', ')} and ${gone[gone.length - 1]}` : (gone[0] ?? '');
+    const info: PrivateInfo = { cant_write: null, notes: [], missing: ch.private?.missing ?? null };
+    if (gone.length === others.length) {
+      info.cant_write =
+        others.length > 1
+          ? "Nobody else here is in this community any more, so you can't write."
+          : `${names} isn't in this community any more, so you can't write here.`;
+    } else if (gone.length) {
+      info.notes.push(gone.length > 1 ? `${names} aren't in this community any more and get nothing.` : `${names} isn't in this community any more and gets nothing.`);
+    }
+    if (!info.cant_write) for (const name of this.notYet) info.notes.push(`Your messages wait until ${name} opens Pooch.`);
+    return info;
+  }
+
+  /** People (by name) who have to open Pooch first. */
+  notYet: string[] = [];
+
+  /** Somebody came, went or is back: what the conversations say. */
+  privateChanged(c: Community = this.c(this.order[0])) {
+    for (const ch of c.channels) {
+      if (!ch.private) continue;
+      const now = this.privateInfo(c, ch);
+      if (JSON.stringify(now) === JSON.stringify(ch.private)) continue;
+      ch.private = now;
+      this.send(c, { type: 'channel_changed', channel: ch });
+    }
+  }
+
+  private mark(mine: boolean, over: Partial<PrivateMark> = {}): PrivateMark {
+    return { taken_back: false, arrived: Date.now(), state: mine ? { state: 'sent' } : null, change: null, note: null, warning: null, details: [], ...over };
+  }
+
+  private whole(c: Community, id: string): { ch: ChannelInfo; m: MessageItem } {
+    for (const ch of c.channels) {
+      const m = c.messages.get(ch.id)?.find((x) => x.id === id);
+      if (m) return { ch, m };
+    }
+    throw fail('not_found', "There's no such message here.", '');
+  }
+
+  /** Its author (by the message's ID) changes it, or takes it back. */
+  theyChange(id: string, text: string) {
+    const c = this.c(this.order[0]);
+    const { ch, m } = this.whole(c, id);
+    Object.assign(m, { text, edited: true });
+    this.send(c, { type: 'edited', channel: ch.id, message: m });
+  }
+
+  theyDelete(id: string) {
+    const c = this.c(this.order[0]);
+    const { ch, m } = this.whole(c, id);
+    Object.assign(m, { text: '', deleted: true });
+    if (m.private) m.private.taken_back = true;
+    this.send(c, { type: 'edited', channel: ch.id, message: m });
+  }
+
+  /** What a message (by ID) carries from now on. */
+  marked(id: string, over: Partial<PrivateMark>, text?: string) {
+    const c = this.c(this.order[0]);
+    const { ch, m } = this.whole(c, id);
+    m.private = this.mark(m.mine, { ...m.private, ...over });
+    if (text !== undefined) m.text = text;
+    this.send(c, { type: 'edited', channel: ch.id, message: m });
+  }
+
+  missing(chid: string, words: string | null) {
+    const c = this.c(this.order[0]);
+    const ch = this.ch(c, chid);
+    if (ch.private) ch.private = { ...ch.private, missing: words };
+    this.send(c, { type: 'channel_changed', channel: ch });
+  }
+
+  banBy(id: string) {
+    const c = this.c(this.order[0]);
+    this.putOut(c, this.member(c, id), true, c.me);
+  }
+
+  unbanBy(id: string) {
+    const c = this.c(this.order[0]);
+    const m = this.member(c, id);
+    Object.assign(m, { role: 'member', banned: false });
+    this.memberChanged(c, m);
+    this.privateChanged(c);
+  }
+
+  /** The next private message is taken, and then not sent after all. */
+  sendFails(why: string) {
+    this.wontGo = why;
+  }
+
+  privateNews(notes: PrivateNotes) {
+    this.privateNotes = notes;
+    this.send(this.c(this.order[0]), { type: 'private_notes', notes });
+  }
+
+  /** The private messages on this device can't be read any more. */
+  damage() {
+    const c = this.c(this.order[0]);
+    this.privateNews({
+      lines: [],
+      trouble: {
+        message: 'The private messages on this device are damaged. Nothing was deleted.',
+        action:
+          "If you have a copy of Pooch's folder from today, put it back. Otherwise start anew: Pooch keeps what can still be read, and the damaged files stay beside it.",
+        can_start_anew: true,
+      },
+    });
+    for (const ch of c.channels) if (ch.private) this.send(c, { type: 'channel_gone', channel: ch.id });
+  }
+
+  /** The conversations the window may see. */
+  private seen(c: Community): ChannelInfo[] {
+    return this.privateNotes.trouble ? c.channels.filter((ch) => !ch.private) : c.channels;
+  }
+
+  private privateDo(c: Community, what: PrivateDo) {
+    if (what.do === 'start_anew') {
+      this.privateNews({ lines: [], trouble: null });
+      for (const ch of c.channels) if (ch.private) this.send(c, { type: 'channel_changed', channel: ch });
+      return;
+    }
+    if (what.do === 'read') {
+      if (what.channel) this.missing(what.channel, null);
+      else this.privateNews({ ...this.privateNotes, lines: [] });
+      return;
+    }
+    const { ch, m } = this.whole(c, what.message);
+    const p = m.private ?? this.mark(m.mine);
+    if (what.do === 'delete_here') Object.assign(m, { text: '', deleted: true });
+    if (what.do === 'drop_change') m.private = { ...p, change: null };
+    if (what.do === 'retry') m.private = { ...p, state: m.mine ? { state: 'sent' } : null, change: null };
+    this.send(c, { type: 'edited', channel: ch.id, message: m });
+  }
+
+  /** Somebody new, by name. */
+  somebodyJoins(name: string) {
+    const c = this.c(this.order[0]);
+    const m = this.newMember('member');
+    m.profile_name = name;
+    c.members.push(m);
+    this.rename(c);
+    this.memberChanged(c, m);
+    return m;
   }
 
   // ---- Seed data, for screenshots and tests ----
@@ -770,6 +994,13 @@ export class MockBackend {
     this.addMessage(pack, games.id, ana, 'New expansion is out ||it has dragons||', now - 3 * DAY);
     this.addMessage(pack, plans.id, sam, 'Surprise for Ana: cake on Saturday?', now - 2 * DAY);
     this.addMessage(pack, dm.id, sam, 'Do you still have my copy of Azul?', now - 5 * MINUTE);
+    if (this.privately) {
+      const all = this.addChannel(pack, '', 'dm', [sam, ana]);
+      this.addMessage(pack, all.id, ana, 'Kit turns 30 on Saturday. Cake?', now - 3 * 60 * MINUTE);
+      this.addMessage(pack, all.id, pack.me, 'Yes! I can bake one.', now - 170 * MINUTE);
+      const bot = this.addChannel(pack, '', 'dm', [helper]);
+      this.addMessage(pack, bot.id, helper, 'I put the game list into #plans.', now - 26 * 60 * MINUTE);
+    }
 
     const club = this.newCommunity('Book club', false);
     club.me.role = 'member';
@@ -814,7 +1045,7 @@ export class MockBackend {
     this.calls.push({ cmd, args: secret.length ? { ...a, ...Object.fromEntries(secret.map((k) => [k, '(a code)'])) } : a });
     switch (cmd) {
       case 'app_info':
-        return { version: '0.1.0', data_dir: '/home/you/.local/share/pooch', prefs: this.prefs, tray: this.tray };
+        return { version: '0.1.0', data_dir: '/home/you/.local/share/pooch', prefs: this.prefs, tray: this.tray, private_messages: this.privately };
       case 'get_prefs':
         return this.prefs;
       case 'set_prefs':
@@ -890,7 +1121,16 @@ export class MockBackend {
       case 'members':
         return this.c(a.community).members;
       case 'channels':
-        return this.c(a.community).channels;
+        return this.seen(this.c(a.community));
+      case 'private_notes':
+        return this.privateNotes;
+      case 'private_ask': {
+        const { m } = this.whole(this.c(a.community), String(a.message));
+        return (m.private?.state?.state === 'sending' ? 'on_its_way' : 'only_here') satisfies DeleteHere;
+      }
+      case 'private_do':
+        this.privateDo(this.c(a.community), a.what as PrivateDo);
+        return null;
       case 'connection':
         return this.c(a.community).connection;
       case 'messages':
@@ -1512,6 +1752,7 @@ export class MockBackend {
     this.memberChanged(c, m);
     for (const x of agents) this.send(c, { type: 'member_changed', member: x });
     this.sendPresence(c);
+    this.privateChanged(c);
   }
 
   private giveRole(c: Community, m: MemberInfo, role: GivenRole, by: MemberInfo) {
@@ -1674,7 +1915,7 @@ export class MockBackend {
     // Names as they are now (people may have renamed since).
     const named = (m: MessageItem): MessageItem => {
       const who = c.members.find((x) => x.person.id === m.author.id);
-      return who ? { ...m, author: this.person(who, c.me), trust: this.trust(c, who) } : m;
+      return who ? { ...m, author: this.person(who, c.me), trust: m.private ? [] : this.trust(c, who) } : m;
     };
     const all = (c.messages.get(ch.id) ?? []).map(named);
     const t = c.threads.get(ch.id);
@@ -1852,6 +2093,11 @@ export class MockBackend {
     if (!text.trim() && !files.length) throw fail('input.cannot', "There's nothing to send.", '');
     if (text.length > 4000) throw fail('app.too_long', 'That message is too long.', 'Split it into a few messages.');
     if (c.connection.state === 'ended') throw fail('member.removed', c.connection.message, '');
+    if (ch.private?.cant_write) throw fail('auth.not_allowed', ch.private.cant_write, '');
+    if (this.failWrites > 0) {
+      this.failWrites--;
+      throw fail('private.disk', "Pooch can't open or save the private messages on this device at the moment.", "Pooch keeps trying. Check that the disk isn't full.");
+    }
     for (const id of msg.mentions ?? []) {
       if (!c.members.some((m) => m.person.id === id && m.role !== 'removed')) {
         throw fail('input.not_found', "Someone mentioned there isn't a member any more.", '');
@@ -1867,6 +2113,16 @@ export class MockBackend {
       // Its thread may have been sent just before it.
       const to = e.channel;
       const m = this.addMessage(c, to, c.me, e.text ?? '', Date.now(), { reply_to: reply, files });
+      if (m.private) {
+        // It is signed, and on its way by itself from here on.
+        const why = this.wontGo;
+        this.wontGo = null;
+        m.private.state = { state: 'sending', waiting: '' };
+        this.later(() => {
+          if (m.private) m.private.state = why ? { state: 'not_sent', reason: why } : { state: 'sent' };
+          this.send(c, { type: 'edited', channel: to, message: m });
+        }, this.delay);
+      }
       e.status = { state: 'sent', message_id: m.id };
       this.send(c, { type: 'message', channel: to, message: m });
       this.threadChanged(c, to);
@@ -1901,6 +2157,16 @@ export class MockBackend {
         '',
       );
     }
+    // Nobody ever hears of a private one that hasn't gone out.
+    if ('pending' in target && kind === 'delete' && ch.private) {
+      const q = c.outbox.find((x) => x.item === target.pending);
+      if (!q) throw fail('input.not_found', 'That message has already gone out. You can still delete it for everybody.', '');
+      q.status = { state: 'discarded' };
+      c.outbox = c.outbox.filter((x) => x !== q);
+      c.actions.delete(q.item);
+      this.send(c, { type: 'outbox', item: q });
+      return q;
+    }
     // Changing a post that hasn't gone out yet rewrites it in place.
     if ('pending' in target && kind === 'edit') {
       const q = c.outbox.find((x) => x.item === target.pending && x.status.state === 'sending');
@@ -1926,6 +2192,7 @@ export class MockBackend {
           m.deleted = true;
           m.text = '';
           m.files = [];
+          if (m.private) m.private.taken_back = true;
           this.send(c, { type: 'edited', channel: at, message: m });
           this.threadChanged(c, at);
         } else if (kind === 'reaction' && text) {
@@ -2035,6 +2302,11 @@ export class MockBackend {
   clickNotification(at = this.notifications.length - 1) {
     const n = this.notifications[at];
     if (n) this.emit({ kind: 'open', place: n.to });
+  }
+
+  /** Somebody goes to a conversation, as from a notification. */
+  goTo(channel: string) {
+    this.emit({ kind: 'open', place: { community: this.order[0], channel, message: null } });
   }
 
   /** Everything still waiting runs out of time (as after 7 days). */

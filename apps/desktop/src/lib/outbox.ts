@@ -8,7 +8,7 @@
 // matches what you did; once sent, the real message takes over.
 
 import { percent } from './files';
-import type { AgentTrust, FileInfo, FileProgress, MessageItem, MessageRef, OutboxEntry, OutboxKind, Person } from './types';
+import type { AgentTrust, FileInfo, FileProgress, MessageItem, MessageRef, OutboxEntry, OutboxKind, Person, PrivateMark } from './types';
 
 export type Delivery = 'sent' | 'sending' | 'not_sent';
 
@@ -23,7 +23,9 @@ export interface ViewReaction {
 
 /** A change to a message that hasn't gone out. */
 export interface PendingChange {
-  item: number;
+  /** Null: it is on its way by itself (a private message), and goes by the
+   * message's ID. */
+  item: number | null;
   kind: OutboxKind;
   state: 'sending' | 'not_sent';
   reason: string | null;
@@ -65,7 +67,12 @@ export interface ViewMessage {
   filesNote: string | null;
   /** How far its files are, while they upload. */
   upload: FileProgress | null;
+  /** In a private conversation: what only those have. */
+  mark: PrivateMark | null;
 }
+
+/** What is unread goes by this: when it came here, if that is known. */
+export const cameAt = (m: Pick<MessageItem, 'ts' | 'private'>): number => m.private?.arrived ?? m.ts;
 
 /** How to refer to a shown message when changing or replying to it. */
 export function refOf(m: Pick<ViewMessage, 'id' | 'item'>): MessageRef | null {
@@ -75,6 +82,8 @@ export function refOf(m: Pick<ViewMessage, 'id' | 'item'>): MessageRef | null {
 }
 
 function fromItem(m: MessageItem): ViewMessage {
+  const mark = m.private ?? null;
+  const at = mark?.state;
   return {
     key: m.id,
     id: m.id,
@@ -97,14 +106,15 @@ function fromItem(m: MessageItem): ViewMessage {
       pending: false,
     })),
     mine: m.mine,
-    delivery: 'sent',
-    waiting: null,
-    reason: null,
+    delivery: at?.state ?? 'sent',
+    waiting: at?.state === 'sending' ? at.waiting || null : null,
+    reason: at?.state === 'not_sent' ? at.reason : null,
     changes: [],
     trust: m.trust ?? [],
     files: m.files ?? [],
     filesNote: m.files_note ?? null,
     upload: null,
+    mark,
   };
 }
 
@@ -119,7 +129,9 @@ export function isWaiting(e: OutboxEntry): boolean {
  * moderator removed leave a mark (spike 10).
  */
 export function applyOutbox(messages: MessageItem[], pending: OutboxEntry[], me: Person): ViewMessage[] {
-  const views = messages.filter((m) => !m.deleted || m.removed_by).map(fromItem);
+  // (One you took back, and that couldn't be told to the others.)
+  const untold = (m: MessageItem) => !!m.private?.taken_back && m.private.change?.state === 'not_sent';
+  const views = messages.filter((m) => !m.deleted || m.removed_by || untold(m)).map(fromItem);
   const byId = new Map<string, ViewMessage>();
   for (const v of views) if (v.id) byId.set(v.id, v);
   const byItem = new Map<number, ViewMessage>();
@@ -162,6 +174,7 @@ export function applyOutbox(messages: MessageItem[], pending: OutboxEntry[], me:
       files: e.files ?? [],
       filesNote: null,
       upload: s.state === 'sending' && e.upload && !e.upload.complete ? e.upload : null,
+      mark: null,
     };
     views.push(v);
     byItem.set(e.item, v);
@@ -198,6 +211,12 @@ export function applyOutbox(messages: MessageItem[], pending: OutboxEntry[], me:
     } else if (e.kind === 'reaction' && e.text) {
       toggle(v, e.text, e.reaction_on ?? true, me);
     }
+  }
+  for (const v of views) {
+    const ch = v.mark?.change;
+    if (!ch || ch.state === 'sent' || v.changes.length) continue;
+    const kind = v.mark?.taken_back ? 'delete' : 'other';
+    v.changes.push({ item: null, kind, state: ch.state, reason: ch.state === 'not_sent' ? ch.reason : null });
   }
   return views.filter((v) => !deleted.has(v));
 }

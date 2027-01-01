@@ -6,6 +6,7 @@
   // Rows are a list for screen readers; Up/Down move
   // between messages, and new messages are announced (App's live region).
   import { tick, untrack } from 'svelte';
+  import { agentsIn } from '../lib/agentsIn';
   import { placeApprovals } from '../lib/approvals';
   import { fullTime, stamp } from '../lib/format';
   import { buildRows } from '../lib/grouping';
@@ -233,7 +234,16 @@
   /** Nothing here yet (and nothing that's only waiting to be shown). */
   const empty = $derived(!views.length && !approvals.length && !cm?.hidden && !out && !!channel?.keys_ready);
 
-  const title = $derived(channel?.kind === 'dm' ? channel.label : channel?.label);
+  const title = $derived(channel?.label);
+  /** Who a direct message is with, by name alone: their marks are above. */
+  const withWhom = $derived(app.privately && channel?.kind === 'dm' ? app.withWhom(cid, channel) : title);
+  const secret = $derived(channel?.private ?? null);
+  /** Who can read along, where private conversations are the rule. */
+  const along = $derived(
+    app.privately && channel?.kind === 'dm' && !secret
+      ? agentsIn(c?.members ?? [], channel.members.map((p) => p.id), (p) => app.nameOf(cid, p))
+      : null,
+  );
 </script>
 
 {#snippet peopleLines(list: Lines[])}
@@ -277,10 +287,12 @@
       <div class="start">
         <PoochMark size={64} />
         <h2>
-          {#if channel?.kind === 'dm'}This is the start of your conversation with {title}.{:else}Welcome to {title}!{/if}
+          {#if channel?.kind === 'dm'}This is the start of your conversation with {withWhom}.{:else}Welcome to {title}!{/if}
         </h2>
         <p class="hint">
           {#if channel?.kind === 'restricted'}Only the people in this channel and whoever runs the server can read it.
+          {:else if along}{along}
+          {:else if secret}Only the people in this conversation can read it, and other members can't see that it exists.
           {:else if channel?.kind === 'dm'}Only the people in this conversation can read it.
           {:else}Everyone in {c?.info.name} can read this channel.{/if}
           Messages are end-to-end encrypted.
@@ -296,6 +308,12 @@
         {cm.hidden === 1 ? "1 earlier message can't" : `${cm.hidden} earlier messages can't`} be shown: this device has
         no key for {cm.hidden === 1 ? 'it' : 'them'}. That's so for what was written before you could read this channel or
         while you were out, and sometimes for what was written around then.
+      </p>
+    {/if}
+    {#if secret?.missing}
+      <p class="banner">
+        {secret.missing}
+        <button type="button" class="btn link" onclick={() => void app.privateDo(cid, { do: 'read', channel: chid })}>OK</button>
       </p>
     {/if}
     {#if channel && !channel.keys_ready && !out}

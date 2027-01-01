@@ -16,6 +16,9 @@
   import SaveCodeDialog from './components/SaveCodeDialog.svelte';
   import Composer from './components/Composer.svelte';
   import ConfirmDelete from './components/ConfirmDelete.svelte';
+  import DeletePrivate from './components/DeletePrivate.svelte';
+  import MessageDetails from './components/MessageDetails.svelte';
+  import PrivateNotes from './components/PrivateNotes.svelte';
   import ConnectionPanel from './components/ConnectionPanel.svelte';
   import DeviceNotice from './components/DeviceNotice.svelte';
   import EndedNotice from './components/EndedNotice.svelte';
@@ -299,6 +302,12 @@
       files={app.modal.files}
       author={app.modal.author}
     />
+  {:else if app.modal.kind === 'delete-private'}
+    <DeletePrivate {cid} channel={app.modal.channel} m={app.modal.m} />
+  {:else if app.modal.kind === 'message-details'}
+    <MessageDetails {cid} m={app.modal.m} />
+  {:else if app.modal.kind === 'private-notes'}
+    <PrivateNotes {cid} />
   {:else if app.modal.kind === 'person'}
     <PersonDialog {cid} act={app.modal.act} member={app.modal.member} />
   {:else if app.modal.kind === 'role'}

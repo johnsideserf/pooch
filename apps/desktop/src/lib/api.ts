@@ -15,6 +15,7 @@ import type {
   CommunityInfo,
   ConnectionStatus,
   Created,
+  DeleteHere,
   DeleteWindow,
   DeviceInfo,
   DeviceNews,
@@ -38,6 +39,8 @@ import type {
   PeopleLine,
   Place,
   Prefs,
+  PrivateDo,
+  PrivateNotes,
   Recovering,
   Review,
   Saved,
@@ -252,6 +255,11 @@ export const api = {
   /** What your devices changed, latest first. */
   myChanges: (community: string) => call<MyChange[]>('my_changes', { community }),
   undoChange: (community: string, change: string) => call<null>('undo_change', { community, change }),
+  // Private conversations: what only they have.
+  privateNotes: (community: string) => call<PrivateNotes>('private_notes', { community }),
+  /** What deleting a message on this device only would mean. */
+  privateAsk: (community: string, channel: string, message: string) => call<DeleteHere>('private_ask', { community, channel, message }),
+  privateDo: (community: string, what: PrivateDo) => call<null>('private_do', { community, what }),
   /** The address of a picture on a message (or its preview), for an
    * <img>. Rust checks the content before it answers. */
   pictureUrl: (community: string, message: MessageRef, index: number, version: 'full' | 'preview') => {

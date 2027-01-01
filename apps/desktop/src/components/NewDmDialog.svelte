@@ -1,5 +1,6 @@
 <script lang="ts">
   // Start a direct message with one or more people.
+  import { agentsIn } from '../lib/agentsIn';
   import { app } from '../lib/state.svelte';
   import Avatar from './Avatar.svelte';
   import Modal from './Modal.svelte';
@@ -22,9 +23,14 @@
       }),
   );
 
+  /** You and nine more. (With an agent in it there is no such limit.) */
+  const MOST = 9;
+  const along = $derived(app.privately ? agentsIn(c?.members ?? [], chosen, (p) => app.nameOf(cid, p)) : null);
+  const tooMany = $derived(app.privately && !along && chosen.length > MOST);
+
   async function start(e: SubmitEvent) {
     e.preventDefault();
-    if (!chosen.length || busy) return;
+    if (!chosen.length || busy || tooMany) return;
     busy = true;
     if (await app.openDm(cid, chosen)) app.modal = null;
     busy = false;
@@ -60,8 +66,12 @@
       {/each}
     </ul>
     <PickedWarning {cid} picked={chosen} />
+    <div role="status">
+      {#if tooMany}<p class="hint about">A group can have at most 10 people, you included.</p>
+      {:else if along}<p class="hint about">{along}</p>{/if}
+    </div>
     <div class="row">
-      <button type="submit" class="btn primary" disabled={!chosen.length || busy}>
+      <button type="submit" class="btn primary" disabled={!chosen.length || busy || tooMany}>
         {chosen.length > 1 ? 'Start group message' : 'Start message'}
       </button>
     </div>
@@ -93,6 +103,10 @@
     width: 18px;
     height: 18px;
     accent-color: var(--accent);
+  }
+
+  .about {
+    margin: 0 0 12px;
   }
 
   .tag {

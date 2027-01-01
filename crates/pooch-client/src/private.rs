@@ -137,8 +137,8 @@ fn channel(core: &MemberCore, talk: &Hash, people: &[IdentityId]) -> ChannelInfo
     }
 }
 
-/// A message. `after`: the one it follows here.
-fn message(core: &MemberCore, m: &PrivateMessage, after: Option<String>) -> MessageItem {
+/// A message.
+fn message(core: &MemberCore, m: &PrivateMessage) -> MessageItem {
     let me = core.identity();
     let author = person(core, &m.author);
     let mine = m.author == me;
@@ -213,7 +213,7 @@ fn message(core: &MemberCore, m: &PrivateMessage, after: Option<String>) -> Mess
         files: Vec::new(),
         files_note: None,
         private: Some(PrivateMark {
-            after,
+            taken_back: m.shown == Shown::Deleted,
             arrived: m.arrived,
             state: m.state.as_ref().map(standing),
             change: m.change.as_ref().map(standing),
@@ -446,8 +446,7 @@ impl Actor {
                 (n, (n + limit).min(all))
             }
         };
-        let after = |n: usize| n.checked_sub(1).map(|n| hex(&v.messages[n].id));
-        let messages = (start..end).map(|n| message(core, &v.messages[n], after(n)));
+        let messages = v.messages[start..end].iter().map(|m| message(core, m));
         let pending = v.unsent.iter().chain(&v.changes);
         Ok(MessagePage {
             channel: channel(core, talk, &v.people),
@@ -637,11 +636,10 @@ impl Actor {
             before: None,
         };
         let v = core.private_view_of(talk, all);
-        let Some(n) = v.messages.iter().position(|m| m.id == *id) else {
+        let Some(m) = v.messages.iter().find(|m| m.id == *id) else {
             return;
         };
-        let after = n.checked_sub(1).map(|n| hex(&v.messages[n].id));
-        let message = message(core, &v.messages[n], after);
+        let message = message(core, m);
         let channel = hex(talk);
         self.emit(if new && !message.deleted {
             Event::Message { channel, message }
@@ -705,6 +703,13 @@ impl Actor {
     pub(crate) fn private_refresh(&mut self, only: Option<Hash>) {
         if !switch::is_on() {
             return;
+        }
+        // (None of them is there while they can't be opened.)
+        let all: BTreeSet<Hash> = self.private_all().into_iter().map(|t| t.0).collect();
+        let gone = self.private.told.keys().filter(|t| !all.contains(*t));
+        for t in gone.copied().collect::<Vec<Hash>>() {
+            self.private.told.remove(&t);
+            self.emit(Event::ChannelGone { channel: hex(&t) });
         }
         let talks: Vec<Hash> = match only {
             Some(t) => vec![t],

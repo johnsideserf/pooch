@@ -128,6 +128,7 @@
         <Icon name={app.notices.quiet(cid, ch.id) ? 'bellOff' : 'bell'} />
       </button>
       {/if}
+      {#if !ch.private}
       <button
         type="button"
         class="icon-btn threads"
@@ -139,6 +140,7 @@
         <Icon name="thread" />
         {#if unreadThreads}<span class="dot" aria-hidden="true"></span>{/if}
       </button>
+      {/if}
       <button
         type="button"
         class="icon-btn"

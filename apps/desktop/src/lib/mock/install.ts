@@ -2,7 +2,7 @@
 // runs in a plain browser: `pnpm dev:mock`, Playwright and component
 // tests. `?fresh` in the URL starts with no communities (first run);
 // `?theme=light` starts in the light theme; `?long` gives #games a long
-// history to scroll back through.
+// history to scroll back through; `?private` turns private conversations on.
 
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC } from '@tauri-apps/api/mocks';
@@ -21,7 +21,7 @@ interface Internals {
   convertFileSrc: (path: string, scheme: string) => string;
 }
 
-export function installMock(opts: { fresh?: boolean; delay?: number } = {}): MockBackend {
+export function installMock(opts: { fresh?: boolean; delay?: number; privately?: boolean } = {}): MockBackend {
   const params = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
   const fresh = opts.fresh ?? params.has('fresh');
   const backend = new MockBackend((e: UiEvent) => {
@@ -29,6 +29,7 @@ export function installMock(opts: { fresh?: boolean; delay?: number } = {}): Moc
   });
   if (opts.delay !== undefined) backend.delay = opts.delay;
   backend.tray = params.has('tray');
+  backend.privately = opts.privately ?? params.has('private');
   if (!fresh) backend.seed({ long: params.has('long') });
   const theme = params.get('theme');
   if (theme === 'dark' || theme === 'light') backend.prefs.theme = theme;

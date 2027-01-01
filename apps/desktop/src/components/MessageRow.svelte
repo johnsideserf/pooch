@@ -76,13 +76,21 @@
   let picking = $state(false);
   /** The open menu: about the message, or about its author. */
   let menu: { items: MenuItem[]; label: string; at: MenuAt } | null = $state(null);
-  /** Removed or banned here (spike 10): there's only reading. */
-  const out = $derived(app.out(cid));
-  /** Yours, or you're a moderator in this channel. */
-  const canDelete = $derived(!out && (m.mine || !!app.place(cid, chid)?.can_moderate));
+  /** A private conversation: some things are different there. */
+  const secret = $derived(app.place(cid, chid)?.private ?? null);
+  /** Removed or banned here (spike 10), or nobody else is left in a private
+   * conversation: there's only reading. */
+  const out = $derived(app.out(cid) || !!secret?.cant_write);
+  /** Yours, or you're a moderator in this channel. In a private
+   * conversation anything, on this device. */
+  const canDelete = $derived(!app.out(cid) && (m.mine || !!secret || !!app.place(cid, chid)?.can_moderate));
+  /** There is something to answer or react to: in a private conversation
+   * only what has gone out. */
+  const canAnswer = $derived(!out && (!secret || !!m.id));
+  const canEdit = $derived(m.mine && !out && !(m.mark?.note && !m.text));
   /** Threads started on it, and whether another can be: not in a thread. */
   const threads = $derived(still ? [] : app.threadsOn(cid, m));
-  const canThread = $derived(!out && !still && !c?.threads[chid] && m.delivery !== 'not_sent');
+  const canThread = $derived(!out && !secret && !still && !c?.threads[chid] && m.delivery !== 'not_sent');
   let showFlagged = $state(false);
   let draft = $state('');
   let editor: HTMLTextAreaElement | undefined = $state();
@@ -106,7 +114,7 @@
   }
 
   function startEdit() {
-    if (!m.mine || out || m.delivery === 'not_sent') return;
+    if (!canEdit || m.delivery === 'not_sent') return;
     app.editing[editKey] = m.key;
   }
 
@@ -156,7 +164,7 @@
 
   function reply() {
     const ref = refOf(m);
-    if (!ref) return;
+    if (!ref || !canAnswer) return;
     app.setReply(cid, chid, { channel: chid, ref, author: m.author, text: messageLine(m) });
     document.getElementById(app.boxId(cid, chid))?.focus();
   }
@@ -171,6 +179,10 @@
   function askDelete() {
     const ref = refOf(m);
     if (!ref || !canDelete) return;
+    if (secret) {
+      app.modal = { kind: 'delete-private', channel: chid, m };
+      return;
+    }
     app.modal = {
       kind: 'confirm-delete',
       channel: chid,
@@ -189,6 +201,7 @@
     if (canThread) items.push({ label: 'Start a thread', run: startThread });
     if (m.text) items.push({ label: 'Copy text', run: () => copy(m.text, 'Text') });
     if (id) items.push({ label: 'Copy message ID', run: () => copy(id, 'Message ID') });
+    if (m.mark) items.push({ label: 'Details', run: () => app.show({ kind: 'message-details', m }) });
     if (canDelete) items.push({ label: 'Delete message', danger: true, run: askDelete });
     const person = m.mine ? [] : [...compareItems(app, cid, author), ...moderationItems(app, cid, author)];
     if (person.length) person[0].apart = true;
@@ -215,26 +228,26 @@
   function react(emoji: string) {
     picking = false;
     const ref = refOf(m);
-    if (!ref) return;
+    if (!ref || !canAnswer) return;
     const r = m.reactions.find((x) => x.emoji === emoji);
     void app.react(cid, chid, ref, emoji, !(r?.mine ?? false));
     row?.focus();
   }
 
   function rowKeys(e: KeyboardEvent) {
-    if (e.target !== row || editing || out || still) return;
+    if (e.target !== row || editing || app.out(cid) || still) return;
     // Not Ctrl+R and the like.
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 't' && canThread) {
       e.preventDefault();
       startThread();
-    } else if (e.key === 'e' && m.mine) {
+    } else if (e.key === 'e' && canEdit) {
       e.preventDefault();
       void startEdit();
-    } else if (e.key === 'r') {
+    } else if (e.key === 'r' && canAnswer) {
       e.preventDefault();
       reply();
-    } else if (e.key === '+' || e.key === '=') {
+    } else if ((e.key === '+' || e.key === '=') && canAnswer) {
       e.preventDefault();
       picking = true;
     } else if ((e.key === 'Delete' || e.key === 'Backspace') && canDelete) {
@@ -242,6 +255,21 @@
       askDelete();
     }
   }
+
+  /** Again, or never mind: what waits in the outbox goes by its number, and
+   * a private message that is on its way by itself. */
+  function again(item: number | null) {
+    if (item !== null) void app.retry(cid, item);
+    else if (m.id) void app.privateDo(cid, { do: 'retry', channel: chid, message: m.id });
+  }
+
+  function never(item: number | null) {
+    if (item !== null) void app.discard(cid, item);
+    else if (m.id) void app.privateDo(cid, { do: 'drop_change', channel: chid, message: m.id });
+  }
+
+  /** The server has it for everybody. All there is to say when all is well. */
+  const ticked = $derived(m.mine && m.mark?.state?.state === 'sent');
 
   const changeWords: Record<string, string> = {
     edit: 'Your edit',
@@ -253,7 +281,7 @@
   };
 
   const label = $derived(
-    `${who.name}${who.tag ? `, ${who.tag}` : ''}${spoken(who)}${who.agent ? ', agent' : ''}, ${stamp(m.ts)}${m.edited ? ', edited' : ''}${m.unconfirmed ? ', pending' : ''}${m.files.length ? `, ${filesWords(m.files)}` : ''}${words ? `, ${words}` : ''}`,
+    `${who.name}${who.tag ? `, ${who.tag}` : ''}${spoken(who)}${who.agent ? ', agent' : ''}, ${stamp(m.ts)}${m.edited ? ', edited' : ''}${m.unconfirmed ? ', pending' : ''}${m.files.length ? `, ${filesWords(m.files)}` : ''}${words ? `, ${words}` : ''}${ticked ? ', sent' : ''}`,
   );
 
   // Spike 8: why a message shows as pending, for its tooltip.
@@ -363,10 +391,12 @@
         </div>
       {:else if m.text || m.edited}
         <div class="text">
-          {#snippet edited()}<span class="edited" title="Edited"> (edited)</span>{/snippet}
-          <Markdown text={m.text} {resolve} {onlink} after={m.edited ? edited : undefined} />
+          {#snippet after()}{#if m.edited}<span class="edited" title="Edited"> (edited)</span>{/if}{#if ticked}<span class="tick" title="Sent"><Icon name="check" size={13} /></span>{/if}{/snippet}
+          <Markdown text={m.text} {resolve} {onlink} after={m.edited || ticked ? after : undefined} />
         </div>
       {/if}
+      {#if m.mark?.note}<p class="state note">{m.mark.note}</p>{/if}
+      {#if m.mark?.warning}<p class="state warning"><Icon name="alert" size={14} /> {m.mark.warning}</p>{/if}
       {#if m.files.length && !(m.flagged && !showFlagged)}
         <MessageFiles {cid} {m} />
       {/if}
@@ -377,23 +407,27 @@
       {/if}
       {#if m.delivery === 'sending'}
         <p class="state" role="status"><Icon name="retry" size={13} /> {words}</p>
-      {:else if m.delivery === 'not_sent' && m.item !== null}
+      {:else if m.delivery === 'not_sent'}
         <div class="state failed-box" role="alert">
           <Icon name="alert" size={14} />
           <span>{words}</span>
-          <button type="button" class="btn link" onclick={() => m.item !== null && void app.retry(cid, m.item)}>Retry</button>
-          <button type="button" class="btn link" onclick={() => m.item !== null && void app.discard(cid, m.item)}
-            >Discard</button
-          >
+          <button type="button" class="btn link" onclick={() => again(m.item)}>Retry</button>
+          {#if m.item !== null}
+            <button type="button" class="btn link" onclick={() => never(m.item)}>Discard</button>
+          {:else}
+            <button type="button" class="btn link" onclick={askDelete}>Delete</button>
+          {/if}
         </div>
       {/if}
-      {#each m.changes as ch (ch.item)}
+      {#each m.changes as ch (ch.item ?? 'own')}
         {#if ch.state === 'not_sent'}
           <div class="state failed-box" role="alert">
             <Icon name="alert" size={14} />
             <span>{changeWords[ch.kind] ?? 'Your change'} wasn't sent. {ch.reason ?? ''}</span>
-            <button type="button" class="btn link" onclick={() => void app.retry(cid, ch.item)}>Retry</button>
-            <button type="button" class="btn link" onclick={() => void app.discard(cid, ch.item)}>Discard</button>
+            <button type="button" class="btn link" onclick={() => again(ch.item)}>Retry</button>
+            {#if ch.item !== null || ch.kind !== 'delete'}
+              <button type="button" class="btn link" onclick={() => never(ch.item)}>Discard</button>
+            {/if}
           </div>
         {:else if ch.kind === 'edit'}
           <p class="state"><Icon name="retry" size={13} /> Saving your edit…</p>
@@ -426,7 +460,7 @@
               <span aria-hidden="true">{r.emoji}</span> <span class="count" aria-hidden="true">{r.count}</span>
             </button>
           {/each}
-          {#if !out && !still}
+          {#if canAnswer && !still}
             <button type="button" class="reaction add" aria-label="Add a reaction" onclick={() => (picking = true)}>
               <Icon name="smile" size={16} />
             </button>
@@ -438,7 +472,7 @@
 
   {#if !editing && !still && m.delivery !== 'not_sent'}
     <div class="actions" role="toolbar" aria-label="Message actions">
-      {#if !out}
+      {#if canAnswer}
         <button type="button" class="icon-btn" aria-label="Add a reaction" title="Add a reaction" onclick={() => (picking = !picking)}>
           <Icon name="smile" size={18} />
         </button>
@@ -451,7 +485,7 @@
           <Icon name="thread" size={18} />
         </button>
       {/if}
-      {#if m.mine && !out}
+      {#if canEdit}
         <button type="button" class="icon-btn" aria-label="Edit" title="Edit" onclick={() => void startEdit()}>
           <Icon name="pencil" size={18} />
         </button>
@@ -651,6 +685,21 @@
 
   .text {
     color: var(--text);
+  }
+
+  .tick {
+    margin-left: 5px;
+    vertical-align: -1px;
+    line-height: 0;
+    color: var(--text-faint);
+  }
+
+  .state.note {
+    font-style: italic;
+  }
+
+  .state.warning {
+    color: var(--danger);
   }
 
   .edited {

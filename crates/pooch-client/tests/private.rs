@@ -175,8 +175,6 @@ async fn two_people_write_to_each_other() {
     let now = all(ana, &dm.id).await;
     assert!(now[0].edited && now[0].mine);
     assert_eq!(now[1].reply_to.as_ref(), Some(&first.id));
-    let mark = now[1].private.as_ref().unwrap();
-    assert_eq!(mark.after.as_ref(), Some(&first.id), "where it belongs");
 
     // She takes it back: gone on both sides.
     ana.delete(&dm.id, target()).await.unwrap();

@@ -803,8 +803,9 @@ pub enum Standing {
 /// What a private message has that others don't.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateMark {
-    /// The message before this one: it can come after later ones.
-    pub after: Option<String>,
+    /// Its author took it back. (Otherwise, if it is deleted, it was deleted
+    /// on this device only.)
+    pub taken_back: bool,
     /// When it came to this device (ms): what is unread goes by this.
     pub arrived: u64,
     /// Where it stands. `None` if this device didn't write it.

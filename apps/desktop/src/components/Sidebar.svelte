@@ -275,6 +275,12 @@
         >
       {/if}
     </div>
+    {#if app.privately && (c?.private?.trouble || c?.private?.lines.length)}
+      <button type="button" class="private-news" onclick={() => app.show({ kind: 'private-notes' })}>
+        <Icon name="alert" size={16} />
+        {c.private.trouble ? "Private messages can't be opened" : 'Private messages: something was lost'}
+      </button>
+    {/if}
     <ul aria-labelledby="dms-heading">
       {#each lists.dms as ch (ch.id)}
         {@render item(ch, true)}
@@ -319,6 +325,25 @@
 </aside>
 
 <style>
+  .private-news {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: calc(100% - 16px);
+    margin: 2px 8px 4px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    font-size: 13px;
+    text-align: left;
+    color: var(--text);
+    background: var(--bg-elev);
+  }
+
+  .private-news:hover {
+    background: var(--bg-hover);
+  }
+
   .sidebar {
     flex: none;
     width: 240px;
