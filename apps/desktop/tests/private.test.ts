@@ -138,6 +138,36 @@ it('what was taken back before you heard of it is not announced', async () => {
   expect(told.mock.calls.map((c) => c[2].id)).toEqual([n.id]);
 });
 
+it('what happens while it looks is not missed', async () => {
+  const t = await start();
+  const { dm, list } = await openDm(t);
+  const real = t.api.messages;
+  let slow = true;
+  vi.spyOn(t.api, 'messages').mockImplementation(async (...a) => {
+    const page = await real(...a);
+    if (slow && a[1] === dm.id) {
+      // The answer is on its way, and meanwhile something else happens.
+      slow = false;
+      t.backend.incoming({ channel: dm.id, text: 'the second' });
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    return page;
+  });
+  t.backend.incoming({ channel: dm.id, text: 'the first' });
+  await t.waitFor(() => expect(rows(list).slice(-2)).toEqual(['the first', 'the second']));
+});
+
+it('told twice, said once', async () => {
+  const t = await start();
+  const dm = dmOf(t);
+  const told = vi.spyOn(t.app.notices, 'message');
+  t.backend.muddle = 'twice';
+  const m = t.backend.incoming({ channel: dm.id, text: 'hello' });
+  await t.backend.quiet();
+  await t.waitFor(() => expect(told).toHaveBeenCalled());
+  expect(told.mock.calls.map((c) => c[2].id)).toEqual([m.id]);
+});
+
 it('one that could not be sent can be tried again or deleted', async () => {
   const t = await start();
   const { list } = await openDm(t);
@@ -167,7 +197,7 @@ it('deleting says what it means, and both ways work', async () => {
   await t.app.send(t.cid, dm.id, 'two');
   await t.waitFor(() => expect(t.within(list).getAllByTitle('Sent')).toHaveLength(2));
   let box = await openDelete(t, list, 'one');
-  await t.within(box).findByText(/the others keep it/);
+  await t.within(box).findByText(/the others keep it, or still get it/);
   await t.fireEvent.click(t.within(box).getByRole('button', { name: 'For everybody' }));
   await t.waitFor(() => expect(rows(list)).not.toContain('one'));
   expect(t.backend.calls.filter((c) => c.cmd === 'delete_message')).toHaveLength(1);
@@ -250,6 +280,15 @@ it('a file goes nowhere, and says so', async () => {
   t.app.attach(t.cid, dm.id, [new File(['x'], 'x.txt')]);
   await t.screen.findByText(/Files can't go into a private conversation yet/);
   expect(t.app.attached[`${t.cid}/${dm.id}`]).toBeUndefined();
+});
+
+it('nobody asks for threads in a private conversation', async () => {
+  const t = await start();
+  const all = t.app.communities[t.cid].channels;
+  await t.app.loadThreads(t.cid);
+  const asked = new Set(t.backend.calls.filter((c) => c.cmd === 'threads').map((c) => c.args.channel));
+  expect(all.filter((c) => asked.has(c.id) && c.private)).toEqual([]);
+  expect(asked.has(all.find((c) => c.kind === 'open')!.id)).toBe(true);
 });
 
 it('with the switch off nothing of this is there', async () => {

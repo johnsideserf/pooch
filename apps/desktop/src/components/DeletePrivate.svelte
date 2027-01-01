@@ -32,7 +32,8 @@
     never_sent: "Nobody has this yet. It won't be sent.",
     on_its_way: 'the others may still get it, or a change to it.',
     on_its_way_to_yours: 'your other devices may still get it.',
-    only_here: 'the others keep it.',
+    // (Sent means that the server has it. Who has it already, nobody is told.)
+    only_here: 'the others keep it, or still get it.',
   };
 
   // Closing the dialog takes these with it, so they are read first.
