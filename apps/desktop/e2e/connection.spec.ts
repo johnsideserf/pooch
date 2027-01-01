@@ -95,6 +95,9 @@ test('a new link for a community you are in only brings its address', async ({ p
   });
   await page.getByRole('button', { name: 'Start or join a community' }).click();
   await page.getByRole('button', { name: /Join with a link/ }).click();
+  // Nobody who only needs the new address may be scared off.
+  await expect(page.getByText(/already in the community here, you stay who you are/)).toBeVisible();
+  await expect(page.getByText(/Were you in it on another computer\?/)).toBeVisible();
   await page.getByLabel('Invite link').fill('https://pooch.chat/join#abcdefgh12345678');
   await page.getByRole('button', { name: 'Join', exact: true }).click();
   await expect(page.getByText(/You're connected to Book club\. You were in already/)).toBeVisible();

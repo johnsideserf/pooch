@@ -1,7 +1,9 @@
 //! Where a member looks for the server.
 //!
 //! A home's address changes, and whoever only knows the old one is cut off.
-//! So three things are kept apart in the profile:
+//! Three things are kept apart in the profile, so that one address that
+//! still works is enough to learn the rest. (If the only known one stops at
+//! once, the server's news can't arrive any more, and a new link is needed.)
 //!
 //! - **The current place** ([`ProfileConfig::server`]). The server says it
 //!   itself after every sign-in and whenever it changes

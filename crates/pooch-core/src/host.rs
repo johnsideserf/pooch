@@ -150,7 +150,7 @@ enum Session {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
     /// This computer has another address now, or the router changed its
-    /// mind. Members who are connected were told.
+    /// mind. Members hear of it as long as their connection holds.
     Moved {
         /// How people reach it, in plain words.
         to: String,

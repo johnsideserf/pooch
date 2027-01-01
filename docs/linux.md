@@ -50,7 +50,9 @@ sudo ufw allow 22000/udp comment 'Pooch'
 
 **If the router won't do it by itself,** open both ports in its settings: each to the same port on your computer. Then enter the router's public address in the Connection panel, or start with `pooch host --public-address 81.2.3.4`. Pooch puts it into new invite links and tells everyone who is connected. It can't check that the address is right or that the ports are open. Ask a friend outside your home to try. When the address changes, you have to enter the new one. If the router shows an address that begins with 10, 100.64 to 100.127, 172.16 to 172.31 or 192.168, your provider has another router in front, and this can't work.
 
-**If your address changes:** whoever is connected at that moment, or comes back while the old address still works, learns the new one by itself. For everybody else, make a new invite link and send it to them. They paste it under **+** and **Join with a link**, or run `pooch join` with it. They stay who they are, and nothing is lost. It doesn't use up the invite.
+**If your address changes, somebody may need a new link.** Your home has two addresses: one on its own network, and a public one. Pooch tells people both, and every change, as long as it can still reach them. So whoever can use one of the addresses they know finds you again by themselves, also when an old address comes back.
+
+But if the only address they can use stops working, they are cut off. That happens to friends outside your home when your internet provider gives you a new public address. After about 40 seconds, they see that Pooch can't reach the community. Make a new invite link and send it to them. They paste it under **+** and **Join with a link**, or run `pooch join` with it. They stay who they are, and nothing is lost. It doesn't use up the invite.
 
 ## Update
 

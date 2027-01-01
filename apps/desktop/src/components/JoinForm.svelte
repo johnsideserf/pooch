@@ -76,7 +76,10 @@
   {/if}
   {#if onrecover && !busy}
     <p class="hint">
-      Were you in this community before? This makes you somebody new.
+      {#if app.order.length}
+        If you're already in the community here, you stay who you are: only the host's new address is taken from the link.
+      {/if}
+      Were you in it on another computer? Joining makes you somebody new.
       <button type="button" class="btn link" onclick={onrecover}>Get back in with your code</button>
     </p>
   {/if}

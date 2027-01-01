@@ -1386,7 +1386,7 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
                     "This server's data was put back to an earlier state, and entries are missing. Until they are back, removals of devices and recoveries aren't fully checked, and messages aren't confirmed. The entries come from members' devices as they connect."
                 ),
                 Some(HostEvent::Moved { to }) => println!(
-                    "This computer's address changed. {to} Everyone who is connected was told. Somebody who wasn't, and can't connect, needs a new link: `pooch invite`."
+                    "This computer's address changed. {to} Whoever is still connected was told. Somebody who can't connect any more needs a new link: `pooch invite`."
                 ),
                 Some(HostEvent::HistoryBack) => println!(
                     "The missing entries are back. Everything is checked again."
