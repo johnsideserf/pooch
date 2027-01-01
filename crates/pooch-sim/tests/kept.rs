@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use pooch_group::blob::MOST_BYTES;
 use pooch_group::chain::KeyLog;
 use pooch_group::kept::{Kept, difference};
 use pooch_group::roster::sequencers;
@@ -201,19 +202,95 @@ fn a_late_piece_completes_a_commit() {
         }
         t.changed_by(|t| t.says(piece_by, &Body::KeyBlob(blob(3))));
         let log = t.check();
-        assert_eq!(log.commits[&c].commit, [[1; 9], [2; 9]].concat());
+        let commit = log.commits[&c].commit.read(&t.store).unwrap();
+        assert_eq!(commit, [[1; 9], [2; 9]].concat());
+        let welcome = log.commits[&c].welcome.as_ref().unwrap();
+        assert_eq!(welcome.read(&t.store).unwrap(), [[3; 9], [1; 9]].concat());
         // Another with the same pieces needs nothing more.
         let other = t.says(ANN, &with(parts(&[3]), None));
         assert!(t.lists(other));
     }
 }
 
+/// A piece of 20 kB that is like no other.
+fn large(n: u64) -> KeyBlob {
+    let mut data = vec![7; 20_000];
+    data[..8].copy_from_slice(&n.to_le_bytes());
+    KeyBlob { data }
+}
+
+/// A Commit of a few kB can name one piece hundreds of times, and would
+/// have 16 MB once put together. Nobody does that before looking at it. One
+/// that is larger is none.
+#[test]
+fn a_piece_named_again_and_again_takes_no_room() {
+    let mut t = Town::new();
+    let one = large(1);
+    let size = one.data.len();
+    let names = |n: usize| Blob::Parts(vec![one.address(); n]);
+    let most = MOST_BYTES / size;
+    t.says(ANN, &Body::KeyBlob(one.clone()));
+    let mut fit = Vec::new();
+    for _ in 0..10 {
+        fit.push(t.says(ANN, &with(names(most), None)));
+    }
+    fit.push(t.says(ANN, &with(names(most - 9), Some(names(9)))));
+    let rest = vec![1; MOST_BYTES - most * size];
+    fit.push(t.says(ANN, &with(names(most), Some(Blob::Inline(rest.clone())))));
+    let more = [rest, vec![1]].concat();
+    let too_large = [
+        t.says(ANN, &with(names(most + 1), None)),
+        t.says(ANN, &with(names(most - 9), Some(names(10)))),
+        t.says(ANN, &with(names(most), Some(Blob::Inline(more)))),
+    ];
+    let log = t.check();
+    assert!(log.held() < 1_000_000, "{} bytes", log.held());
+    assert!(fit.iter().all(|c| log.commits.contains_key(c)));
+    assert!(too_large.iter().all(|c| !log.commits.contains_key(c)));
+    // And nobody waits for a piece of those.
+    let last = &log.commits[&fit[0]].commit;
+    assert_eq!(last.size(), most * size);
+    assert_eq!(last.read(&t.store).unwrap(), one.data.repeat(most));
+}
+
+/// Many Commits can name the same pieces. They aren't put together before
+/// somebody looks at one.
+#[test]
+fn commits_with_the_same_pieces_take_no_room() {
+    let mut t = Town::new();
+    let pieces: Vec<KeyBlob> = (0..100).map(large).collect();
+    let names = Blob::Parts(pieces.iter().map(KeyBlob::address).collect());
+    for p in &pieces {
+        t.says(ANN, &Body::KeyBlob(p.clone()));
+    }
+    let mut last = None;
+    for _ in 0..10 {
+        let c = t.says(ANN, &with(names.clone(), None));
+        assert!(t.lists(c));
+        last = Some(c);
+    }
+    let log = t.check();
+    assert!(log.held() < 1_000_000, "{} bytes", log.held());
+    // To compare one it isn't put together either.
+    let c = &log.commits[&last.unwrap()].commit;
+    let mut whole: Vec<u8> = pieces.into_iter().flat_map(|p| p.data).collect();
+    assert!(c.is(&t.store, &whole));
+    for at in [0, 20_000, whole.len() - 1] {
+        whole[at] ^= 1;
+        assert!(!c.is(&t.store, &whole), "{at}");
+        whole[at] ^= 1;
+    }
+    assert!(!c.is(&t.store, &whole[1..]));
+    whole.push(0);
+    assert!(!c.is(&t.store, &whole));
+}
+
 /// Commits that name many pieces, and the pieces come after them, in any
 /// order: each Commit is decoded when it comes and when it is complete, and
-/// each piece is fetched once for each Commit that names it. The same if
-/// all of it is read at once, as after every membership entry.
+/// each name is looked up twice (once more when it is waited for). The same
+/// if all of it is read at once, as after every membership entry.
 #[test]
-fn pieces_after_their_commits_are_fetched_once() {
+fn a_late_piece_costs_each_commit_one_look() {
     const COMMITS: u64 = 20;
     const PIECES: u64 = 100;
     let piece = |n: u64| KeyBlob {
@@ -231,28 +308,27 @@ fn pieces_after_their_commits_are_fetched_once() {
             if one_by_one {
                 t.check();
             }
-            let before = t.kept.work();
+            let before = t.kept.work().0;
             for n in 0..PIECES {
                 let n = if backwards { PIECES - 1 - n } else { n };
-                assert_eq!(t.kept.work(), before, "{case}: only the last completes");
+                let decoded = t.kept.work().0;
+                assert_eq!(decoded, before, "{case}: only the last completes");
                 t.says(ANN, &Body::KeyBlob(piece(n)));
                 if one_by_one {
                     t.check();
                 }
             }
             assert!(t.lists(last.unwrap()));
-            let (decoded, fetched) = t.kept.work();
+            let (decoded, looked) = t.kept.work();
+            let most = 3 * COMMITS * PIECES;
             assert!(decoded <= 2 * COMMITS, "{case}: {decoded} decoded");
-            assert!(fetched <= COMMITS * PIECES, "{case}: {fetched} fetched");
+            assert!(looked <= most, "{case}: {looked} names");
             t.role(BOB, Role::Mod);
             t.check();
             let again = t.kept.work();
-            let (decoded, fetched) = (again.0 - decoded, again.1 - fetched);
+            let (decoded, looked) = (again.0 - decoded, again.1 - looked);
             assert!(decoded <= COMMITS, "{case}, again: {decoded} decoded");
-            assert!(
-                fetched <= COMMITS * PIECES,
-                "{case}, again: {fetched} fetched"
-            );
+            assert!(looked <= COMMITS * PIECES, "{case}, again: {looked} names");
         }
     }
 }

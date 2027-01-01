@@ -16,7 +16,8 @@ use pooch_group::{Config, Engine, GroupKind};
 use pooch_log::CommunityStore;
 use pooch_sim::{Author, Sim, SimBuilder, T0};
 use pooch_wire::body::{
-    Blob, Body, ChannelSet, DeviceChange, KeyPackageBody, Message, MlsCommit, MlsOrder, Role,
+    Blob, Body, ChannelSet, DeviceChange, KeyBlob, KeyPackageBody, Message, MlsCommit, MlsOrder,
+    Role,
 };
 use pooch_wire::{EntryId, Kind, SignedEntry};
 
@@ -411,6 +412,63 @@ fn what_is_easily_seen_to_be_wrong_has_its_turn_too() {
         p.step(who, &mut e, &p.store);
         let general = GroupKind::Channel(p.sim.channel("general").unwrap());
         assert!(!e.chain(general).is_empty() && !e.chain(p.kind).is_empty());
+    }
+}
+
+/// Ten Commits of 12 MB each, all made of the same 20 kB. To see that they
+/// are wrong each has to be put together once, and that isn't all in one
+/// step. Nor is any put together again, also after a start.
+#[test]
+fn large_junk_has_its_turn_too() {
+    for who in ["dave", "server"] {
+        let mut p = pack(Junk::Channel, "bob", 1, 20);
+        let mut e = p.load(who);
+        let mut store = p.base.clone();
+        p.work_off(who, &mut e, &store);
+        let junk = p.junk[0].entry();
+        let Body::MlsCommit(template) = Body::decode(junk.kind, &junk.body).unwrap() else {
+            unreachable!()
+        };
+        let piece = KeyBlob {
+            data: vec![7; 20_000],
+        };
+        let names = Blob::Parts(vec![piece.address(); 600]);
+        let mut bodies = vec![Body::KeyBlob(piece)];
+        for n in 0..10 {
+            bodies.push(Body::MlsCommit(MlsCommit {
+                commit: names.clone(),
+                welcome: Some(Blob::Inline(vec![n])),
+                ..template.clone()
+            }));
+        }
+        for b in &bodies {
+            let alice = p.sim.author_mut("alice").unwrap();
+            let c = alice.key_entry(&store, b, T0);
+            store.insert_signed(c.clone()).unwrap();
+            if let Body::MlsCommit(b) = b {
+                let order = Body::MlsOrder(MlsOrder {
+                    group: b.group,
+                    epoch: b.epoch,
+                    commit: c.id(),
+                });
+                let bob = p.sim.author_mut("bob").unwrap();
+                let order = bob.key_entry(&store, &order, T0);
+                store.insert_signed(order).unwrap();
+            }
+        }
+        let start = e.commits_read();
+        for _ in 0..20 {
+            let before = e.commits_read();
+            p.step(who, &mut e, &store);
+            let now = e.commits_read() - before;
+            assert!(now <= 1, "{who}: {now} in one step");
+        }
+        assert_eq!(e.commits_read() - start, 10, "{who}");
+        let mut e = p.sim.load_engine(&e.encode().unwrap()).unwrap();
+        for _ in 0..5 {
+            p.step(who, &mut e, &store);
+        }
+        assert_eq!(e.commits_read(), 0, "{who}, after a start");
     }
 }
 

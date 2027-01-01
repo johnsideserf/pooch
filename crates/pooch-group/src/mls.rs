@@ -13,7 +13,7 @@ use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::storage::StorageProvider as _;
 use pooch_crypto::{PublicKey, SigningKey};
 use pooch_wire::body::GroupRef;
-use pooch_wire::{CommunityId, IdentityId};
+use pooch_wire::{CommunityId, Hash, IdentityId};
 
 use crate::GroupError;
 use crate::ids::{credential_identity, parse_credential};
@@ -267,20 +267,28 @@ pub(crate) fn parse_commit(
     Ok(pm)
 }
 
-/// The key package refs a Welcome carries secrets for.
-pub(crate) fn welcome_targets(bytes: &[u8]) -> Vec<Vec<u8>> {
+/// The key package refs a Welcome carries secrets for. None at all if there
+/// are more than [`MOST_NAMES`]: then no honest app has made it, and what is
+/// kept of a Welcome must not grow with what somebody writes into one.
+pub(crate) fn welcome_targets(bytes: &[u8]) -> Vec<Hash> {
     let Ok(msg) = MlsMessageIn::tls_deserialize_exact(bytes) else {
         return Vec::new();
     };
     match msg.extract() {
-        MlsMessageBodyIn::Welcome(w) => w
+        MlsMessageBodyIn::Welcome(w) if w.secrets().len() <= MOST_NAMES => w
             .secrets()
             .iter()
-            .map(|s| s.new_member().as_slice().to_vec())
+            .filter_map(|s| <[u8; 32]>::try_from(s.new_member().as_slice()).ok())
+            .map(Hash)
             .collect(),
         _ => Vec::new(),
     }
 }
+
+/// The most devices that a Welcome can be for. (Each that is let in takes
+/// over 5 kB in the Commit and the Welcome together, so within
+/// [`crate::blob::MOST_BYTES`] there is room for about 3,100.)
+const MOST_NAMES: usize = 4_096;
 
 /// Joins a group from a Welcome; `prov.storage` must hold the key package.
 pub(crate) fn join(prov: &Prov<'_>, bytes: &[u8]) -> Result<MlsGroup, GroupError> {
@@ -371,4 +379,84 @@ pub(crate) fn hpke_open(
     crypto
         .hpke_open(CIPHERSUITE.hpke_config(), &ct, private, info, aad)
         .map_err(mls_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Welcome for `n` devices is junk if that is more than any real one
+    /// can have: what is kept of it would be as large as somebody likes.
+    #[test]
+    fn a_welcome_names_no_more_devices_than_it_can_let_in() {
+        let size = |n: usize| u32::try_from(n).unwrap() | 1 << 31;
+        let welcome = |n: usize| {
+            let mut secrets = Vec::new();
+            for i in 0..n {
+                let mut name = [0; 32];
+                name[..8].copy_from_slice(&i.to_le_bytes());
+                secrets.push(32);
+                secrets.extend(name);
+                secrets.extend([1, 7, 1, 7]);
+            }
+            // (Version, kind of message, suite, then lengths and bytes.)
+            let suite = (CIPHERSUITE as u16).to_be_bytes();
+            let head = [0, 1, 0, 3, suite[0], suite[1]];
+            let size = size(secrets.len()).to_be_bytes();
+            [&head[..], &size, &secrets, &[1, 7]].concat()
+        };
+        assert_eq!(welcome_targets(&welcome(MOST_NAMES)).len(), MOST_NAMES);
+        assert!(welcome_targets(&welcome(MOST_NAMES + 1)).is_empty());
+    }
+
+    /// How large Commits and Welcomes get: everybody let in at once, one
+    /// more, and keys renewed while nobody else has ever made a Commit (the
+    /// worst case: the new ones are sealed to each member by itself).
+    #[test]
+    #[ignore = "a measurement, for a release build"]
+    fn what_the_largest_commits_take() {
+        let crypto = CryptoProvider::new().unwrap();
+        let (community, g) = (Hash([1; 32]), Hash([2; 32]));
+        let now = 1_800_000_000_000;
+        let package = |n: usize| {
+            let mut seed = [7; 32];
+            seed[..8].copy_from_slice(&n.to_le_bytes());
+            let storage = MlsStorage::new();
+            let key = SigningKey::from_seed(seed);
+            let me = Hash(seed);
+            let made = new_key_package(&crypto, &storage, &key, &community, &me, now);
+            let bytes = made.unwrap().0;
+            let size = bytes.len();
+            (parse_key_package(&crypto, &bytes, now).unwrap(), size)
+        };
+        for devices in [200, 1_000, 2_000] {
+            let storage = MlsStorage::new();
+            let prov = Prov {
+                crypto: &crypto,
+                storage: &storage,
+            };
+            let key = SigningKey::from_seed([9; 32]);
+            let me = Hash([9; 32]);
+            let mut group = create_group(&prov, &key, &community, &me, &g).unwrap();
+            let (all, sizes): (Vec<_>, Vec<_>) = (1..devices).map(package).unzip();
+            println!("{devices} devices, a key package {} bytes", sizes[0]);
+            let one = vec![package(devices).0];
+            for (what, adds) in [
+                ("all let in at once", all),
+                ("one more", one),
+                ("new keys", vec![]),
+            ] {
+                let t = std::time::Instant::now();
+                let (c, w) = commit(&mut group, &prov, &key, adds, vec![]).unwrap();
+                group.merge_pending_commit(&prov).unwrap();
+                let w = w.map_or(0, |w| w.len());
+                println!(
+                    "  {what}: Commit {} kB, Welcome {} kB, {:.1?}",
+                    c.len() / 1000,
+                    w / 1000,
+                    t.elapsed()
+                );
+            }
+        }
+    }
 }

@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pooch_crypto::{PublicKey, SigningKey};
+use pooch_group::blob::MOST_BYTES;
 use pooch_group::chain::KeyLog;
-use pooch_group::{Config, Engine, HistoryPolicy, Records, key_entry, key_entry_raw};
+use pooch_group::{Config, Engine, GroupKind, HistoryPolicy, Records, key_entry, key_entry_raw};
 use pooch_log::CommunityStore;
 use pooch_store::{KvOp, KvStore};
 use pooch_wire::body::{
@@ -274,6 +275,17 @@ fn costs_later(devices: usize, channels: usize, weeks: u64) {
         keys.len(),
         bytes >> 20,
     );
+    let mut kinds = BTreeMap::new();
+    for e in &keys {
+        let (n, size) = kinds
+            .entry(e.entry().kind.name().unwrap_or("?"))
+            .or_insert((0, 0));
+        *n += 1;
+        *size += e.bytes().len();
+    }
+    for (kind, (n, size)) in kinds {
+        println!("    {kind}: {n}, {:.1} MB", size as f64 / 1e6);
+    }
     // (What each step did before it was kept, and more.)
     let t = Instant::now();
     let log = KeyLog::read(&server.store);
@@ -283,12 +295,25 @@ fn costs_later(devices: usize, channels: usize, weeks: u64) {
         log.commits.len()
     );
     drop(log);
+    // (Of the whole process, on Linux.)
+    let resident = || {
+        let all = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = all.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+        let kb = line.and_then(|l| l.split_whitespace().next()?.parse::<i64>().ok());
+        kb.unwrap_or(0) / 1024
+    };
     let mut now = now + weeks * WEEK + 3_600_000;
     for (who, app) in [("owner", &mut owner), ("server", &mut server)] {
+        let before = resident();
         app.run(now);
         now += 3_600_000;
         app.run(now);
         now += 3_600_000;
+        println!(
+            "  {who}: keeps {:.1} MB besides the store, {} MB more in memory than before",
+            app.engine.held() as f64 / 1e6,
+            resident() - before,
+        );
         let t = Instant::now();
         for _ in 0..20 {
             now += 50;
@@ -338,6 +363,55 @@ fn a_server_opens_each_welcome_once() {
     server.run(now + 100_000);
     assert!(server.engine.steps_run() > steps);
     assert_eq!(server.engine.welcomes_opened(), opened);
+}
+
+/// Whoever joins gets their Welcome at once if it is small. A large one
+/// isn't even put together for that.
+#[test]
+fn only_a_small_welcome_is_handed_out_at_once() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    for (devices, small) in [(4, true), (20, false)] {
+        let [owner, mut server] = community(devices, 1, now);
+        server.run(now);
+        let mut all = server.store.key_entries().into_iter().map(|e| e.entry());
+        let body = all.find_map(|e| match Body::decode(e.kind, &e.body) {
+            Ok(Body::KeyPackage(b)) if e.author == owner.id => Some(b.key_package),
+            _ => None,
+        });
+        let welcome = server.engine.welcome_for(&server.store, &body.unwrap());
+        assert_eq!(welcome.is_some(), small, "{devices}");
+        assert!(welcome.is_none_or(|w| owner.engine.welcome_is_for_me(&w)));
+    }
+}
+
+/// An app that would make a Commit that is too large to count lets in fewer
+/// at once, and the rest with the next ones. (Here the limit is far below
+/// the real one, for the app that makes them only.)
+#[test]
+fn what_would_be_too_large_lets_in_fewer_at_once() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    for (most_bytes, fewest) in [(MOST_BYTES, 1), (50_000, 3)] {
+        let [_, mut server] = community(20, 1, now);
+        server.engine.set_config(Config {
+            most_bytes,
+            ..Config::default()
+        });
+        server.run(now);
+        let view = server.store.membership();
+        let channel = *view.state().channels.keys().next().unwrap();
+        let general = GroupKind::Channel(channel);
+        assert_eq!(server.engine.leaves(general).len(), 20, "{most_bytes}");
+        let log = KeyLog::read(&server.store);
+        let chain = server.engine.chain(general);
+        assert!(chain.len() >= fewest, "{most_bytes}: {}", chain.len());
+        for c in &chain {
+            let rec = &log.commits[c];
+            let whole = rec.commit.size() + rec.welcome.as_ref().map_or(0, |w| w.size());
+            assert!(whole <= most_bytes, "{whole} of {most_bytes}");
+        }
+    }
 }
 
 #[test]

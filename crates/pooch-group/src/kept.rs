@@ -4,7 +4,9 @@
 //! log and decoded. An honest community of twenty has thousands of entries
 //! after a year, and an app takes 20 steps a second. So [`Kept`] reads each
 //! entry once, when it comes in, and is always equal to what
-//! [`KeyLog::read_for`] says, which reads everything.
+//! [`KeyLog::read_for`] says, which reads everything. It holds where the
+//! bytes of Commits are and not the bytes: the store has those, and a few kB
+//! can name many MB.
 //!
 //! What that depends on, and what happens when it changes:
 //!
@@ -24,10 +26,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use pooch_crypto::PublicKey;
 use pooch_log::CommunityStore;
-use pooch_wire::body::{Blob, Body};
+use pooch_wire::body::Body;
 use pooch_wire::{EntryId, Hash, IdentityId, Kind, SignedEntry};
 
-use crate::blob::resolve;
+use crate::blob::{Pieces, names};
 use crate::chain::KeyLog;
 
 /// See the module's text.
@@ -36,9 +38,8 @@ pub struct Kept {
     log: KeyLog,
     /// How far the store had grown ([`CommunityStore::grown`]).
     grown: Option<(u64, usize, usize)>,
-    /// The `key_blob` entry with each piece. (Not the piece: the store has
-    /// it, and large groups have many.)
-    pieces: HashMap<Hash, EntryId>,
+    /// The pieces in it.
+    pieces: Pieces,
     /// Commits that lack a piece, by the first that they lack.
     waiting: HashMap<Hash, Vec<Waiting>>,
     /// What sequencers have ordered.
@@ -52,7 +53,8 @@ pub struct Kept {
     mixed: BTreeSet<PublicKey>,
     /// How many entries were read so far (tests).
     entries_read: u64,
-    /// How often a Commit was decoded, and a piece fetched (tests).
+    /// How often a Commit was decoded, and the name of a piece looked up
+    /// (tests).
     work: (u64, u64),
 }
 
@@ -96,7 +98,8 @@ impl Kept {
             new.iter().partition(|e| e.entry().kind == Kind::KEY_BLOB);
         let came: Vec<Hash> = pieces
             .into_iter()
-            .filter_map(|e| self.take_piece(e))
+            .inspect(|_| self.entries_read += 1)
+            .filter_map(|e| self.pieces.take(e))
             .collect();
         for piece in came {
             for w in self.waiting.remove(&piece).unwrap_or_default() {
@@ -135,41 +138,33 @@ impl Kept {
         self.entries_read
     }
 
-    /// How often a Commit was decoded, and how often a piece was fetched
-    /// (tests).
+    /// How many bytes of entries this holds besides the store (tests).
+    pub(crate) fn held(&self) -> usize {
+        self.log.held()
+    }
+
+    /// How often a Commit was decoded, and how often the name of a piece was
+    /// looked up (tests).
     #[doc(hidden)]
     pub fn work(&self) -> (u64, u64) {
         self.work
     }
 
-    /// Notes where a piece is. (Whoever it is by: it is found by the hash of
-    /// what is in it.)
-    fn take_piece(&mut self, e: &SignedEntry) -> Option<Hash> {
-        self.entries_read += 1;
-        let Ok(Body::KeyBlob(b)) = Body::decode(e.entry().kind, &e.entry().body) else {
-            return None;
-        };
-        let piece = b.address();
-        self.pieces.insert(piece, e.id());
-        Some(piece)
-    }
-
     /// Goes on with a Commit that waited for a piece, to the next that isn't
     /// there.
     fn go_on(&mut self, store: &CommunityStore, mut w: Waiting) {
-        let left = &w.names[w.at..];
-        match left.iter().position(|p| !self.pieces.contains_key(p)) {
-            Some(n) => {
-                w.at += n;
-                self.waiting.entry(w.names[w.at]).or_default().push(w);
+        while let Some(p) = w.names.get(w.at).copied() {
+            self.work.1 += 1;
+            if !self.pieces.has(&p) {
+                self.waiting.entry(p).or_default().push(w);
+                return;
             }
-            None => {
-                let c = &w.commit;
-                let counts = store.status(c).is_some_and(|s| s.is_accepted());
-                if counts || self.ordered.contains(c) || self.applied.contains(c) {
-                    self.list(store, c, counts);
-                }
-            }
+            w.at += 1;
+        }
+        let c = &w.commit;
+        let counts = store.status(c).is_some_and(|s| s.is_accepted());
+        if counts || self.ordered.contains(c) || self.applied.contains(c) {
+            self.list(store, c, counts);
         }
     }
 
@@ -218,45 +213,20 @@ impl Kept {
         let Ok(Body::MlsCommit(b)) = Body::decode(e.entry().kind, &e.entry().body) else {
             return;
         };
-        let names: Vec<Hash> = [Some(&b.commit), b.welcome.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|blob| match blob {
-                Blob::Parts(parts) => Some(parts),
-                Blob::Inline(_) => None,
-            })
-            .flatten()
-            .copied()
-            .collect();
-        if let Some(at) = names.iter().position(|p| !self.pieces.contains_key(p)) {
-            let first = names[at];
-            let w = Waiting {
-                commit: *id,
-                names,
-                at,
-            };
-            self.waiting.entry(first).or_default().push(w);
-            return;
-        }
-        let mut pieces = HashMap::new();
-        for p in names {
-            if let Some(piece) = self.piece(store, &p) {
-                pieces.insert(p, piece);
-            }
-        }
-        let Some(commit) = resolve(&b.commit, &pieces) else {
-            return;
-        };
-        let welcome = b.welcome.as_ref().and_then(|w| resolve(w, &pieces));
-        self.log.add_commit(e, &b, commit, welcome, counts);
-    }
-
-    fn piece(&mut self, store: &CommunityStore, hash: &Hash) -> Option<Vec<u8>> {
-        let e = store.get(self.pieces.get(hash)?)?.entry();
-        self.work.1 += 1;
-        match Body::decode(e.kind, &e.body) {
-            Ok(Body::KeyBlob(b)) => Some(b.data),
-            _ => None,
+        let names = names(&b);
+        if names.iter().all(|p| self.pieces.has(p)) {
+            self.work.1 += names.len() as u64;
+            self.log.add_commit(e, &b, &self.pieces, counts);
+        } else {
+            let commit = *id;
+            self.go_on(
+                store,
+                Waiting {
+                    commit,
+                    names,
+                    at: 0,
+                },
+            );
         }
     }
 

@@ -183,7 +183,26 @@ members already exceeds. MLS messages over 12 KiB are therefore split:
 
 - the pieces go into content-addressed `key_blob` entries of up to 20 KiB;
 - the `mls_commit` lists their hashes (`Blob::Parts`);
-- a Commit counts only once all its pieces are present.
+- a Commit counts only once all its pieces are present;
+- a Commit and its Welcome may have 16 MiB together once put together
+  (`MOST_BYTES`). A larger one is none, on every device alike. Without a
+  limit a few kB that name one piece again and again could have any size.
+
+Nobody puts one together before looking at it: what an app keeps of the key
+log says only where the bytes are, and putting 1 MB together counts as one
+of the few looks of a step. A piece may be named twice. To forbid it would
+help an attacker: with key packages filled in the right way an honest
+Welcome has the same 20 KiB twice, and nobody could be let in any more.
+
+| Devices | All let in at once: Commit, Welcome | One more | New keys |
+|---|---|---|---|
+| 200 | 0.54 MB, 0.53 MB | 2 kB, 0.29 MB | 0.25 MB |
+| 1,000 | 2.7 MB, 2.6 MB | 2 kB, 1.4 MB | 1.2 MB |
+| 2,000 | 5.5 MB, 5.3 MB | 2 kB, 2.9 MB | 2.4 MB |
+
+(New keys: the worst case, when nobody else in the group has made a Commit
+yet.) About 3,000 devices can be let in at once. If there are more, the app
+that lets them in takes several Commits.
 
 The test `large_welcome_is_split_into_blobs` covers this. The control
 channel's inline Welcome is sent only if it is 16 KiB or less; otherwise

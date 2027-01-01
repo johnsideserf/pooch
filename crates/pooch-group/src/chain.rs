@@ -17,14 +17,14 @@
 //! runs the same walk while applying Commits, because only a member at
 //! the right epoch can tell whether a Commit is valid.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use pooch_crypto::PublicKey;
 use pooch_log::CommunityStore;
 use pooch_wire::body::{Body, GroupRef, MlsCommit};
-use pooch_wire::{EntryId, Hash, IdentityId, Kind, SignedEntry};
+use pooch_wire::{EntryId, IdentityId, Kind, SignedEntry};
 
-use crate::blob::resolve;
+use crate::blob::{MlsBytes, Pieces, place};
 use crate::roster::sequencers;
 
 /// A published key package.
@@ -55,10 +55,10 @@ pub struct CommitRec {
     pub epoch: u64,
     /// The chain Commit before it (`None` for a group's first).
     pub prev: Option<EntryId>,
-    /// The MLS Commit message.
-    pub commit: Vec<u8>,
+    /// The MLS Commit message: where it is.
+    pub commit: MlsBytes,
     /// The MLS Welcome for added leaves.
-    pub welcome: Option<Vec<u8>>,
+    pub welcome: Option<MlsBytes>,
     /// Membership heads the author cited: membership checks use the state
     /// there, so a Commit's validity never changes later.
     pub auth_heads: Vec<EntryId>,
@@ -93,12 +93,15 @@ pub struct GrantRec {
     pub group: GroupRef,
     /// The device it is for.
     pub device: PublicKey,
-    /// The key package whose init key it is sealed to.
+    /// The key package whose init key it is sealed to. (What is sealed is in
+    /// the entry. Only one device ever opens it.)
     pub key_package: EntryId,
-    /// HPKE KEM output.
-    pub kem_output: Vec<u8>,
-    /// HPKE ciphertext.
-    pub ciphertext: Vec<u8>,
+}
+
+impl CommitRec {
+    fn held(&self) -> usize {
+        self.commit.held() + self.welcome.as_ref().map_or(0, MlsBytes::held)
+    }
 }
 
 /// A slot: group, epoch, previous chain Commit.
@@ -156,24 +159,24 @@ impl KeyLog {
         let mut k = KeyLog::default();
         let mut bodies = Vec::new();
         let mut out = Vec::new();
-        let mut pieces: HashMap<Hash, Vec<u8>> = HashMap::new();
+        // (Of two with the same bytes the one that came first, as in
+        // [`crate::kept`].)
+        let mut pieces = Pieces::default();
+        for e in store.entries_in(&store.key_log()) {
+            if e.entry().kind == Kind::KEY_BLOB {
+                pieces.take(e);
+            }
+        }
         for e in store.key_entries() {
             let f = e.entry();
+            if f.kind == Kind::KEY_BLOB {
+                continue;
+            }
             let accepted = store.status(&e.id()).is_some_and(|s| s.is_accepted());
             if !accepted && f.kind == Kind::MLS_COMMIT {
                 out.push(e);
             }
-            // Pieces are found by the hash of what is in them, so it doesn't
-            // matter whose they are.
-            if !accepted && f.kind != Kind::KEY_BLOB {
-                continue;
-            }
-            let Ok(body) = Body::decode(f.kind, &f.body) else {
-                continue;
-            };
-            if let Body::KeyBlob(b) = body {
-                pieces.insert(b.address(), b.data);
-            } else {
+            if accepted && let Ok(body) = Body::decode(f.kind, &f.body) {
                 bodies.push((e, body));
             }
         }
@@ -196,34 +199,24 @@ impl KeyLog {
         }
         for (i, (e, body)) in bodies.into_iter().enumerate() {
             match body {
-                Body::MlsCommit(b) => {
-                    // Not a candidate until every piece has arrived.
-                    let Some(commit) = resolve(&b.commit, &pieces) else {
-                        continue;
-                    };
-                    let welcome = match &b.welcome {
-                        None => None,
-                        Some(w) => match resolve(w, &pieces) {
-                            Some(w) => Some(w),
-                            None => continue,
-                        },
-                    };
-                    k.add_commit(e, &b, commit, welcome, i < counted);
-                }
+                Body::MlsCommit(b) => k.add_commit(e, &b, &pieces, i < counted),
                 other => k.add(e, other),
             }
         }
         k
     }
 
+    /// Adds a Commit, unless it is no candidate ([`place`]).
     pub(crate) fn add_commit(
         &mut self,
         e: &SignedEntry,
         b: &MlsCommit,
-        commit: Vec<u8>,
-        welcome: Option<Vec<u8>>,
+        pieces: &Pieces,
         counts: bool,
     ) {
+        let Some((commit, welcome)) = place(e, b, pieces) else {
+            return;
+        };
         let (id, f) = (e.id(), e.entry());
         let slot = self.slots.entry((b.group, b.epoch, b.prev)).or_default();
         if let Err(at) = slot.binary_search(&id) {
@@ -274,8 +267,6 @@ impl KeyLog {
                     group: b.group,
                     device: b.device,
                     key_package: b.key_package,
-                    kem_output: b.kem_output,
-                    ciphertext: b.ciphertext,
                 };
                 self.grants.insert(id, rec);
             }
@@ -309,6 +300,14 @@ impl KeyLog {
         }
         out.sort();
         out
+    }
+
+    /// How many bytes of entries this holds besides the store (tests).
+    #[doc(hidden)]
+    pub fn held(&self) -> usize {
+        let kps = self.kps.values().flatten().map(|k| k.bytes.len());
+        let commits = self.commits.values().map(CommitRec::held);
+        kps.chain(commits).sum()
     }
 
     /// The orders for a Commit.
@@ -358,7 +357,7 @@ mod tests {
             group: Hash([50; 32]),
             epoch,
             prev: prev.map(|p| Hash([p; 32])),
-            commit: vec![id],
+            commit: MlsBytes::inline(Hash([id; 32]), 1),
             welcome: None,
             auth_heads: Vec::new(),
             counts: true,
