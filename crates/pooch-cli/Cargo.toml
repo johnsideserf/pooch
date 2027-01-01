@@ -27,5 +27,8 @@ clap.workspace = true
 qrcode.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
