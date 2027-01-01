@@ -309,6 +309,27 @@ fn the_loop_limit_counts_agent_posts_in_a_row() {
     assert_eq!(w.status(&again), EntryStatus::Valid);
 }
 
+/// Rows that split and meet again at every step: sixty entries, each on top
+/// of all sixty before, five times. There are 700 million ways through
+/// them, and an agent's app asks at every try to send.
+#[test]
+fn counting_a_row_takes_each_entry_once() {
+    let (mut w, _owner, _alice, carol, bot, ch, head) = with_agent();
+    let mut before = vec![w.say(&carol, ch, "go", &[], &[head])];
+    for i in 0..AGENT_LOOP_LIMIT {
+        let mut now: Vec<EntryId> = (0..60)
+            .map(|k| w.say(&bot, ch, &format!("{i} {k}"), &before, &[head]))
+            .collect();
+        now.sort();
+        before = now;
+    }
+    assert_eq!(w.status(&before[0]), EntryStatus::Valid);
+    let row = w.store.agents_in_a_row(&ch, &carol.key.public());
+    assert_eq!(row, AGENT_LOOP_LIMIT);
+    let over = w.say(&bot, ch, "one too many", &before, &[head]);
+    assert_eq!(w.status(&over), EntryStatus::Invalid(Invalid::LoopLimit));
+}
+
 // ------------------------------------------------------------ approvals
 
 fn post_at(

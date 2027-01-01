@@ -49,7 +49,7 @@ fn settle(sim: &mut Sim) {
 
 fn days(sim: &mut Sim, n: u64) {
     for _ in 0..n {
-        sim.skip_clock(DAY);
+        sim.pass_time(DAY);
         sim.run(40);
     }
 }
@@ -218,7 +218,7 @@ fn what_was_written_alone_is_read_once() {
         settle(&mut sim);
         all_read_once(&sim, &texts);
         // And it stays that way when the losing branch's secrets are gone.
-        sim.skip_clock(FORK_WINDOW_MS + 3_600_000);
+        sim.pass_time(FORK_WINDOW_MS + 3_600_000);
         settle(&mut sim);
         for who in away {
             assert_eq!(sim.engine(who).unwrap().secret_count().1, 0, "{who}");
@@ -421,7 +421,7 @@ fn an_app_alone_for_forty_weeks_keeps_26_old_copies() {
     let (mut first, mut most) = (None, 0);
     for week in 1..=40 {
         // (Day by day it takes seven times as long and shows the same.)
-        sim.skip_clock(7 * DAY);
+        sim.pass_time(7 * DAY);
         sim.run(40);
         let now = T0 + sim.now() * 1000 + skipped + week * 7 * DAY;
         // (When each was made.)
