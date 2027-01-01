@@ -107,3 +107,29 @@ async fn an_app_connects_again_when_its_server_stops_and_starts() {
     app.close().await;
     running.stop().await.unwrap();
 }
+
+/// The ports are chosen when the community is made, and members know them
+/// from then on. If another program has one just when hosting starts, the
+/// server waits for it a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_waits_for_a_port_that_is_taken() {
+    let data = tempfile::tempdir().unwrap();
+    let (host_dir, _) = community(data.path());
+    let cfg = std::fs::read(host_dir.join("profile.json")).unwrap();
+    let cfg: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
+    let at = |name: &str| {
+        let port = cfg["host"][name].as_u64().unwrap();
+        (std::net::Ipv4Addr::LOCALHOST, u16::try_from(port).unwrap())
+    };
+    let tcp = std::net::TcpListener::bind(at("relay_port")).unwrap();
+    let udp = std::net::UdpSocket::bind(at("quic_port")).unwrap();
+    let others = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(tcp);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(udp);
+    });
+    let running = host(&host_dir).await;
+    assert!(others.is_finished());
+    running.stop().await.unwrap();
+}
