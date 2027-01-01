@@ -1192,6 +1192,23 @@ fn first_link(link: &str) {
     ui::print_qr(link);
 }
 
+/// What was asked for that an existing community can't take any more.
+fn only_for_a_new_one(a: &HostArgs) -> Vec<&'static str> {
+    [
+        (a.name.is_some(), "--name"),
+        (a.history.is_some(), "--history"),
+        (a.mode.is_some(), "--mode"),
+        (a.local, "--local"),
+        (a.backup_relay.is_some(), "--backup-relay"),
+        (a.your_name.is_some(), "--your-name"),
+        (a.relay_port != 0, "--relay-port"),
+        (a.quic_port != 0, "--quic-port"),
+    ]
+    .into_iter()
+    .filter_map(|(given, name)| given.then_some(name))
+    .collect()
+}
+
 async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
     let public_address = match a.public_address.as_deref() {
         None => None,
@@ -1199,7 +1216,16 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
         Some(t) => Some(Some(pooch_core::reach::public_address(t)?)),
     };
     let host_dir = match existing_host(ctx)? {
-        Some(d) => d,
+        Some(d) => {
+            let ignored = only_for_a_new_one(&a);
+            if !ignored.is_empty() {
+                println!(
+                    "Ignored: {}. This community exists already, and that can only be chosen when a community is started.",
+                    ignored.join(", ")
+                );
+            }
+            d
+        }
         None => {
             let (name, settings, owner_name) = setup_answers(&a)?;
             let bind_ip: IpAddr = if a.local {
