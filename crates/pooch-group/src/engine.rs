@@ -98,6 +98,10 @@ const WHOLE_AFTER_MS: u64 = 10_000;
 /// sends no larger one in its answer to somebody who joins.)
 const WELCOME_AT_ONCE: usize = 16 * 1024;
 
+/// How long an app waits before it tries again to let somebody in to a group
+/// that has no room for one more. (Each try can take seconds.)
+const NO_ROOM_MS: u64 = 3_600_000;
+
 /// Most copies of a group that are kept for longer than
 /// [`FORK_WINDOW_MS`]: half a year alone.
 const OLD_COPIES: usize = 26;
@@ -354,6 +358,9 @@ pub struct Engine {
     opened: u64,
     /// How often it has put a Commit together to look at it. Not persisted.
     put_together: u64,
+    /// Groups that nobody more could be let in to without a Commit that is
+    /// too large, and when that was tried. Not persisted.
+    no_room: BTreeMap<GroupRef, u64>,
     /// How often it has worked out an old state of the community. Not
     /// persisted.
     worked_out: u64,
@@ -546,6 +553,7 @@ impl Engine {
             welcomes: BTreeMap::new(),
             opened: 0,
             put_together: 0,
+            no_room: BTreeMap::new(),
             worked_out: 0,
             looks: BTreeMap::new(),
             new_looks: 0,
@@ -744,8 +752,8 @@ impl Engine {
 
     /// The newest proposed Welcome in the key log for the key package
     /// `key_package` (TLS bytes), if any: what a server hands a joiner at
-    /// once, before sync. Only one that fits into that answer
-    /// ([`WELCOME_AT_ONCE`]); the others come with the key log.
+    /// once, before sync. Only one that fits into that answer (16 KiB); the
+    /// others come with the key log.
     pub fn welcome_for(&self, store: &CommunityStore, key_package: &[u8]) -> Option<Vec<u8>> {
         let r = mls::kp_ref(&self.crypto, key_package)?;
         let log = KeyLog::read(store);
@@ -1941,6 +1949,10 @@ impl Engine {
             .filter(|(_, l)| !l.is_some_and(|l| spec.leaves.contains(&l)))
             .map(|(i, _)| *i)
             .collect();
+        let tried = self.no_room.get(&g);
+        if removes.is_empty() && tried.is_some_and(|t| at.saturating_sub(*t) < NO_ROOM_MS) {
+            adds.clear();
+        }
         let stale = !creating
             && self
                 .secrets
@@ -2007,9 +2019,10 @@ impl Engine {
             if commit.len() + welcome.as_ref().map_or(0, Vec::len) <= self.cfg.most_bytes {
                 break (commit, welcome);
             }
-            let _ = l.group.clear_pending_commit(&l.storage);
-            self.dirty = true;
             if adds.is_empty() || (adds.len() == 1 && removes.is_empty()) {
+                let _ = l.group.clear_pending_commit(&l.storage);
+                self.dirty = true;
+                self.no_room.insert(g, at);
                 return None;
             }
             adds.truncate(adds.len() / 2);

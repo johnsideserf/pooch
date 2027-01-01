@@ -797,6 +797,10 @@ impl CommunityStore {
         })
     }
 
+    /// Nothing but the membership log may decide here. What an engine keeps
+    /// of the key log is read anew when that log grows
+    /// ([`CommunityStore::grown`]), and not when a statement comes in: those
+    /// decide about messages only ([`CommunityStore::standing`]).
     fn key_status(&self, id: &EntryId) -> EntryStatus {
         let Some(e) = self.get(id) else {
             return EntryStatus::Invalid(Invalid::BadBody);

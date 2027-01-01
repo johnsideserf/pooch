@@ -40,6 +40,11 @@ pub(crate) const PACKAGE_KEPT_MS: u64 = 7 * DAY_MS;
 const DAY_MS: u64 = 24 * 3_600_000;
 /// For clocks that are behind.
 const MARGIN_S: u64 = 3600;
+/// The largest key package that an app lets anybody in with. A real one has
+/// 2.7 kB. What somebody fills it with is in the leaf, and so in each later
+/// Welcome of the group: with a few hundred such devices there would be no
+/// room for anybody else ([`crate::blob::MOST_BYTES`]).
+const MOST_PACKAGE: usize = 8_000;
 
 fn mls_err(e: impl std::fmt::Debug) -> GroupError {
     GroupError::Mls(format!("{e:?}"))
@@ -143,6 +148,9 @@ impl Package {
         community: &CommunityId,
         bytes: &[u8],
     ) -> Option<Package> {
+        if bytes.len() > MOST_PACKAGE {
+            return None;
+        }
         let kp = parse_under(crypto, bytes, LeafNodeLifetimePolicy::Skip).ok()?;
         let ln = kp.leaf_node();
         Some(Package {
@@ -384,6 +392,35 @@ pub(crate) fn hpke_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filled_key_package_lets_nobody_in() {
+        let crypto = CryptoProvider::new().unwrap();
+        let (community, me) = (Hash([1; 32]), Hash([2; 32]));
+        let key = SigningKey::from_seed([3; 32]);
+        for (filling, taken) in [(0, true), (1_000, true), (6_000, false)] {
+            let storage = MlsStorage::new();
+            let prov = Prov {
+                crypto: &crypto,
+                storage: &storage,
+            };
+            let filling = Extension::Unknown(0xff00, UnknownExtension(vec![0; filling]));
+            let made = KeyPackage::builder()
+                .key_package_extensions(Extensions::single(filling).unwrap())
+                .build(
+                    CIPHERSUITE,
+                    &prov,
+                    &DeviceSigner(&key),
+                    credential(&community, &me, &key.public()),
+                );
+            let bytes = made.unwrap().key_package().tls_serialize_detached();
+            let bytes = bytes.unwrap();
+            // (Nothing else is wrong with it.)
+            assert!(parse_under(&crypto, &bytes, LeafNodeLifetimePolicy::Skip).is_ok());
+            let p = Package::read(&crypto, &community, &bytes);
+            assert_eq!(p.is_some(), taken, "{} bytes", bytes.len());
+        }
+    }
 
     /// A Welcome for `n` devices is junk if that is more than any real one
     /// can have: what is kept of it would be as large as somebody likes.

@@ -202,7 +202,10 @@ Welcome has the same 20 KiB twice, and nobody could be let in any more.
 
 (New keys: the worst case, when nobody else in the group has made a Commit
 yet.) About 3,000 devices can be let in at once. If there are more, the app
-that lets them in takes several Commits.
+that lets them in takes several Commits. If there is no room for even one
+more, it tries again after an hour, and removals and new keys go on. An app
+lets nobody in with a key package of more than 8 kB (a real one has
+2.7 kB): what somebody fills it with would be in every later Welcome.
 
 The test `large_welcome_is_split_into_blobs` covers this. The control
 channel's inline Welcome is sent only if it is 16 KiB or less; otherwise
@@ -412,7 +415,7 @@ the answers are built:
 
 `pooch-sim/tests/prepared.rs`: an app that goes back past a Commit of its own, which then wins after all (one server, the owner's and an admin's app). It follows it, whether it had only proposed or already applied it; with restarts in between; when the app dies before going back or coming back is saved; when it had come in with the Commit before, and so has no snapshot. What is written meanwhile is read once by everybody. It makes no second Commit for the slot, and if there are two after a lost log, it can follow either. What is set aside is gone after 72 hours, and ten minutes after the start of an app that was closed; a clock that was behind, ahead or jumped to and fro doesn't delete it earlier, with restarts in between or not, nor keep it longer; it is never more than four per group and holds no private key of a key package. The same bytes, signed again for another slot or in a way that is wrong for everybody, don't bring it back. `pooch-core/tests/mls_storage.rs` checks that it is saved, and gone from the file.
 
-`pooch-sim/tests/ordered.rs`: junk Commits that the server or an admin has ordered, by a device that never counted or by a member. An app looks at a few in each step, and at none again after a start; a real Commit after them has its turn; the order of arrival changes nothing. When nothing happens, nothing is read, and a new entry is read alone; everything that counts as new ends the rest at once. `pooch-sim/tests/kept.rs`: what is kept of the key log against a fresh reading, one test for each thing that it depends on, and random logs. The simulator compares the two at every step of every test. `pooch-group/tests/large.rs`: an app that goes back in all its channels at once can save that.
+`pooch-sim/tests/ordered.rs`: junk Commits that the server or an admin has ordered, by a device that never counted or by a member. An app looks at a few in each step, and at none again after a start; a real Commit after them has its turn; the order of arrival changes nothing. When nothing happens, nothing is read, and a new entry is read alone; everything that counts as new ends the rest at once. `pooch-sim/tests/kept.rs`: what is kept of the key log against a fresh reading, one test for each thing that it depends on, and random logs. It also counts what pieces cost that come after their Commits, and what Commits take that name the same pieces. The simulator compares the two at every step of every test. `pooch-group/tests/large.rs`: an app that goes back in all its channels at once can save that.
 
 `pooch-core/tests/memnet.rs`:
 

@@ -414,6 +414,40 @@ fn what_would_be_too_large_lets_in_fewer_at_once() {
     }
 }
 
+/// If not even one more device fits, an app doesn't try again at every step
+/// (with thousands of devices each try takes long), and goes on renewing the
+/// keys without it.
+#[test]
+fn who_cannot_be_let_in_holds_up_nothing() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let [_, mut server] = community(20, 1, now);
+    server.engine.set_config(Config {
+        most_bytes: 30_000,
+        ..Config::default()
+    });
+    for i in 0..4 {
+        server.run(now + i * 80_000);
+    }
+    let view = server.store.membership();
+    let channel = *view.state().channels.keys().next().unwrap();
+    let general = GroupKind::Channel(channel);
+    let inside = server.engine.leaves(general).len();
+    assert!((2..20).contains(&inside), "{inside}");
+    let rests = |app: &mut App, now: u64| {
+        app.engine.step(&app.store, &app.key, now);
+        app.engine.step(&app.store, &app.key, now + 50);
+        app.engine.was_left_out()
+    };
+    assert!(rests(&mut server, now + 400_000), "{inside}");
+    let before = server.engine.chain(general).len();
+    for i in 0..3 {
+        server.run(now + WEEK + i * 20 * 60_000);
+    }
+    assert_eq!(server.engine.chain(general).len(), before + 1, "renewed");
+    assert_eq!(server.engine.leaves(general).len(), inside);
+}
+
 #[test]
 fn going_back_in_all_channels_is_one_save() {
     goes_back(4, 3, 3);
