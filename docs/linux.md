@@ -37,28 +37,20 @@ Pooch is now in your menu. In a terminal, `pooch --help` shows what the command 
 
 ## If you host a community
 
-**Your computer is the community.** People can only connect while Pooch is open on it. Closing the window closes Pooch, and it doesn't ask first, whether you use the X or a key of your window manager. To put it out of the way, minimise it or move it to another workspace. There is no icon in the tray on Linux.
+**Your computer is the community.** People can only connect while Pooch is open on it. Closing the window closes Pooch. While you host, it asks first, however you close the window. Without an answer it closes after eight seconds, so that logging out isn't held up. To put it out of the way, move it to another workspace, or minimise it if your desktop can. There is no icon in the tray on Linux.
 
-**A firewall keeps people out, and Pooch can't see that.** Omarchy switches one on by itself, and so do some other systems. Then your friends read that Pooch "couldn't reach the community", even in your own home. Each community has two ports of its own, which stay the same. This shows them:
-
-```sh
-grep -oE '"(relay|quic)_port": *[0-9]+' ~/.local/share/pooch/communities/*/host/profile.json
-```
-
-With `ufw` (Omarchy, Ubuntu), let both in. Put your own numbers in place of these:
+**A firewall on your computer may keep people out, and Pooch can't see whether it does.** Omarchy switches one on by itself, and so do some other systems. Then your friends read that Pooch "couldn't reach the community", even in your own home. Each community has two ports of its own, which stay the same. Open the community's menu and then **Connection**: it names both. If your system has `ufw` (Omarchy, Ubuntu), it also shows the lines to type, ready to copy. `pooch doctor` shows the same. They look like this, with your own numbers:
 
 ```sh
-sudo ufw allow 21000/tcp comment 'Pooch relay_port'
-sudo ufw allow 22000/udp comment 'Pooch quic_port'
+sudo ufw allow 21000/tcp comment 'Pooch'
+sudo ufw allow 22000/udp comment 'Pooch'
 ```
 
-People outside your home also need your router to let them in. Pooch asks it to, and the Connection panel says what came of it. With `ufw` on, the router's answer may not get through. This lets it in, with your router's address (`ip route` shows it after "default via"), and then switch hosting off and on:
+**People outside your home also need your router to let them in.** Pooch asks it to, and the Connection panel says what came of it. If the router gave no answer, it may not do such things, or the firewall kept its answer out. A third line in the panel lets the answer in. Then switch hosting off and on.
 
-```sh
-sudo ufw allow proto udp from 192.168.1.1 port 1900 comment 'Pooch asks the router'
-```
+**If the router won't do it by itself,** open both ports in its settings: each to the same port on your computer. Then enter the router's public address in the Connection panel, or start with `pooch host --public-address 81.2.3.4`. Pooch puts it into new invite links and tells everyone who is connected. It can't check that the address is right or that the ports are open. Ask a friend outside your home to try. When the address changes, you have to enter the new one. If the router shows an address that begins with 10, 100.64 to 100.127, 172.16 to 172.31 or 192.168, your provider has another router in front, and this can't work.
 
-**If your address changes, people lose the way.** Many internet providers give a home a new address now and then, and your router may give your computer a new one at home. Whoever has already joined then can't find your community any more, and a new invite link doesn't help them yet.
+**If your address changes:** whoever is connected at that moment, or comes back while the old address still works, learns the new one by itself. For everybody else, make a new invite link and send it to them. They paste it under **+** and **Join with a link**, or run `pooch join` with it. They stay who they are, and nothing is lost. It doesn't use up the invite.
 
 ## Update
 
