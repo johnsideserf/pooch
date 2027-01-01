@@ -1,13 +1,31 @@
 //! Sealing something to one device alone, for the mailbox in `pooch-core`.
 
 use openmls::prelude::LeafNodeLifetimePolicy;
+use pooch_log::CommunityStore;
 
 use crate::chain::KeyLog;
 use crate::engine::{Engine, MyKp};
+use crate::kept::Kept;
 use crate::mls;
-use crate::roster::Leaf;
+use crate::roster::{Leaf, sequencers};
 
 impl Engine {
+    /// The key log as it is now, without reading all of it. Give it back with
+    /// [`Engine::return_key_log`], or the next step has to.
+    pub fn lend_key_log(&mut self, store: &CommunityStore) -> Kept {
+        let mut kept = std::mem::take(&mut self.kept);
+        let view = store.membership();
+        let seqs = sequencers(view, &view.state());
+        let applied = self.groups.values().flat_map(|l| &l.applied);
+        kept.read(store, &seqs, applied);
+        kept
+    }
+
+    /// See [`Engine::lend_key_log`].
+    pub fn return_key_log(&mut self, kept: Kept) {
+        self.kept = kept;
+    }
+
     /// HPKE-seals `plain` to a device, with the newest of its key packages
     /// that is valid now. If none is, because it was away for months, with
     /// the newest: it still has the key for that one longest. Returns the

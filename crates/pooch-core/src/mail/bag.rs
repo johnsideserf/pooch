@@ -1919,14 +1919,20 @@ impl MemberCore {
         if self.private.run.is_some() && self.caught_up() && !self.is_removing() {
             let queued = self.private.items.values().any(|i| i.failed.is_none());
             if queued || !self.private.astray.is_empty() || self.private_due() {
-                let log = KeyLog::read(self.store());
-                self.private_sign(Some(&log))?;
-                self.private_astray(&log)?;
-                self.private_out(&log)?;
+                let kept = self.groups.engine_mut().lend_key_log(self.node.store());
+                let done = self.private_send(kept.log());
+                self.groups.engine_mut().return_key_log(kept);
+                done?;
             }
             return Ok(());
         }
         self.private_sign(None)
+    }
+
+    fn private_send(&mut self, log: &KeyLog) -> Result<(), CoreError> {
+        self.private_sign(Some(log))?;
+        self.private_astray(log)?;
+        self.private_out(log)
     }
 
     /// Asks a server that was started again whether it knows what it said

@@ -148,6 +148,12 @@ impl Groups {
         &self.engine
     }
 
+    /// The same, to borrow its key log
+    /// ([`Engine::lend_key_log`]).
+    pub(crate) fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
     /// Makes the next step stop at `k` as if the process died (tests).
     #[doc(hidden)]
     pub fn kill_at(&mut self, k: Option<Kill>) {
