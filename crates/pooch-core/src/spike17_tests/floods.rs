@@ -28,6 +28,11 @@ impl Town {
     /// `past`: the server has them already, whoever let them in.
     pub(super) fn scatter(&mut self, many: u64, past: bool) {
         let real = self.stencil("carl");
+        self.scatter_like(&real, many, past);
+    }
+
+    /// The same with messages like `real`, one of Carl's.
+    pub(super) fn scatter_like(&mut self, real: &Entry, many: u64, past: bool) {
         let key = self.device_of("carl");
         for n in 0..many {
             let seq = 50_000 + n;

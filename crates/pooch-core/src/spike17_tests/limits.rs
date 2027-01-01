@@ -684,8 +684,12 @@ fn j7_everything_at_once() {
     assert_eq!(t.put_out("tablet"), Ended::DeviceRemoved);
     t.settle();
     let start = std::time::Instant::now();
+    // (Before the flood: after it the server takes nothing of Carl's that
+    // leaves another loose end, and if a step takes some seconds, his app
+    // has such things. They wouldn't get to be the same again.)
+    let hi = t.stencil("carl");
     t.spread(100, 32, 2);
-    t.scatter(1000, false);
+    t.scatter_like(&hi, 1000, false);
     t.large(&tablet, &real, 700, "carl");
     let mut on = old;
     for n in 0..600 {
