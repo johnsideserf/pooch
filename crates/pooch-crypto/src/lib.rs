@@ -32,7 +32,7 @@ mod sig;
 pub mod aead;
 
 pub use alg::{AeadAlg, AlgIds, HashAlg, MlsSuite, SigAlg};
-pub use hash::{Hash, hash_blake3};
+pub use hash::{Hash, hash_blake3, hash_blake3_parts};
 pub use kdf::{Mac, derive_key, mac, verify_mac};
 pub use random::{RandomError, random_bytes, wipe};
 pub use sig::{PublicKey, Signature, SigningKey, VerifyError};

@@ -55,6 +55,51 @@ fn times(sim: &Sim, who: &str, channel: &str, text: &str) -> usize {
         .count()
 }
 
+/// An app keeps one copy of a group for all that it applies within an hour,
+/// and another for what comes later: each is kept for 72 hours from when it
+/// was made. Whoever was put out and let in again gets one of their own: what
+/// they had before can't lead to what comes now.
+#[test]
+fn a_copy_is_made_every_hour_and_after_coming_back() {
+    let mut sim = SimBuilder::new(4711)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .member("carl", Role::Member)
+        .member("dora", Role::Member)
+        .pending("carl")
+        .pending("dora")
+        .build();
+    settle(&mut sim);
+    let g = general(&sim);
+    let slot = |sim: &Sim| sim.engine("bob").unwrap().chain(g).len();
+    let copies = |sim: &Sim| sim.engine("bob").unwrap().copies(g);
+    sim.pass_time(FORK_WINDOW_MS + 3_600_000);
+    settle(&mut sim);
+    assert!(copies(&sim).is_empty());
+    let first = slot(&sim);
+    for name in ["carl", "dora"] {
+        sim.add_member("owner", name).unwrap();
+        settle(&mut sim);
+    }
+    assert!(slot(&sim) > first + 1);
+    assert_eq!(copies(&sim), [first]);
+    sim.pass_time(2 * 3_600_000);
+    let second = slot(&sim);
+    sim.remove("owner", "dora").unwrap();
+    settle(&mut sim);
+    assert_eq!(copies(&sim), [first, second]);
+    // Out and in again, all within the same hour.
+    sim.remove("owner", "bob").unwrap();
+    settle(&mut sim);
+    sim.add_member("owner", "bob").unwrap();
+    settle(&mut sim);
+    let back = slot(&sim);
+    sim.add_member("owner", "dora").unwrap();
+    settle(&mut sim);
+    assert_eq!(copies(&sim), [first, second, back]);
+}
+
 /// The group of the `general` channel (every channel has its own).
 fn general(sim: &Sim) -> GroupKind {
     GroupKind::Channel(sim.channel("general").unwrap())

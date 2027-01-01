@@ -550,22 +550,22 @@ impl Profile {
                     StatementChange::Keep(d) => {
                         let bytes = d.encode();
                         size += bytes.len();
-                        KvOp::Put(id.0.to_vec(), bytes)
+                        KvOp::Put(id.0.to_vec(), bytes.into())
                     }
                     StatementChange::Drop(_) => KvOp::Delete(id.0.to_vec()),
                     StatementChange::Forgotten(signer, about) => {
                         let key = [&[FORGOTTEN][..], &signer.0].concat();
                         let ids: Vec<u8> = about.iter().flatten().flat_map(|e| e.0).collect();
                         size += ids.len();
-                        KvOp::Put(key, ids)
+                        KvOp::Put(key, ids.into())
                     }
                     StatementChange::Missed((signer, device), seq) => {
                         let key = [&[MISSED][..], &signer.0, &device.0].concat();
-                        KvOp::Put(key, seq.to_le_bytes().to_vec())
+                        KvOp::Put(key, seq.to_le_bytes()[..].into())
                     }
                     StatementChange::Forked((signer, device)) => {
                         let key = [&[FORKED][..], &signer.0, &device.0].concat();
-                        KvOp::Put(key, Vec::new())
+                        KvOp::Put(key, [][..].into())
                     }
                 });
                 ids.push(*id);
