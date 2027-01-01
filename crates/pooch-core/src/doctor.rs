@@ -175,8 +175,12 @@ fn profile_facts(
     if let Some(n) = newest_from_others(&log_path, own) {
         *newest = Some(newest.map_or(n, |m: u64| m.max(n)));
     }
+    let old = matches!(
+        crate::profile::read_config(dir),
+        Err(crate::CoreError::OldFormat(_))
+    );
     let server = match &cfg {
-        Some(c) if opts.check_server && c.kind != ProfileKind::Host => probe_server(c),
+        Some(c) if opts.check_server && !old && c.kind != ProfileKind::Host => probe_server(c),
         _ => ServerCheck::NotTried,
     };
     let host = cfg.as_ref().and_then(|c| c.host.as_ref());
@@ -191,6 +195,7 @@ fn profile_facts(
         ProfileFacts {
             label,
             dir: dir.display().to_string(),
+            old,
             config_ok: cfg.is_some(),
             keys,
             log,
@@ -260,7 +265,9 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
             let (p, cfg) = profile_facts("the host".into(), &host_dir, opts, &mut newest);
             if let Some(c) = cfg {
                 name = c.community_name.clone();
-                host_cfg = Some(c);
+                if !p.old {
+                    host_cfg = Some(c);
+                }
             }
             profiles.push(p);
         }

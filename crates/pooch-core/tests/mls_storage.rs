@@ -405,6 +405,61 @@ fn half_a_state_file_is_gone_after_a_start() {
     say_and_check(&mut c, "bob", general, "after that");
 }
 
+/// `pooch doctor` says the same about such a community as opening it does,
+/// and looks for no other reason: not the network, and not a firewall.
+#[test]
+fn the_doctor_says_that_a_community_is_from_an_older_version() {
+    let (_d, c, _general) = community(105);
+    let host = c.host_dir.clone();
+    drop(c);
+    let data = tempfile::tempdir().unwrap();
+    let id = "ab".repeat(32);
+    for (from, to) in [
+        (host.clone(), pooch_store::paths::host_dir(data.path(), &id)),
+        (
+            host.parent().unwrap().join("me"),
+            pooch_store::paths::me_dir(data.path(), &id),
+        ),
+    ] {
+        std::fs::create_dir_all(&to).unwrap();
+        for e in std::fs::read_dir(&from).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+        let file = to.join("profile.json");
+        let now = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, now.replace("\"version\": 4", "\"version\": 3")).unwrap();
+    }
+    let facts = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(pooch_core::doctor::gather(
+            &pooch_core::doctor::DoctorOptions {
+                data: data.path().to_path_buf(),
+                source: pooch_store::paths::DataDirSource::Flag,
+                check_server: true,
+                port_mapping: false,
+                tunnel: false,
+                fix: false,
+                make_invite: false,
+            },
+        ));
+    assert!(facts.ports.is_none() && facts.reach.is_none());
+    let found = pooch_doctor::diagnose(&facts);
+    let codes: Vec<&str> = found.iter().map(|f| f.code).collect();
+    assert_eq!(
+        codes.iter().filter(|c| **c == "profile.old").count(),
+        1,
+        "once for the community: {codes:?}"
+    );
+    for no in ["store.ok", "server.unreachable", "keys.ok"] {
+        assert!(!codes.contains(&no), "{codes:?}");
+    }
+    assert!(!codes.iter().any(|c| c.starts_with("server.")), "{codes:?}");
+}
+
 /// A member's and a host's folder from another version: refused in plain
 /// words, and nothing in it is touched, not even by a recovery or a join.
 #[test]

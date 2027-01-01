@@ -166,6 +166,8 @@ pub struct ProfileFacts {
     pub label: String,
     /// The folder.
     pub dir: String,
+    /// Made by an older version, whose folders this one can't read.
+    pub old: bool,
     /// Settings file readable.
     pub config_ok: bool,
     /// Key files.
@@ -368,6 +370,25 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
     }
 
     for c in &facts.communities {
+        if let Some(p) = c.profiles.iter().find(|p| p.old) {
+            // Nothing else about it can be told, or matters.
+            out.push(
+                f(
+                    "profile.old",
+                    Level::Problem,
+                    format!(
+                        "{} was made by an older test version of Pooch. This version can't open it.",
+                        c.name
+                    ),
+                )
+                .act(
+                    ActionKind::StartOrJoin,
+                    "If you host it, start a new community and invite everybody again. If not, ask its host for a new invite link. Nothing in the old folder was changed.",
+                )
+                .det(format!("folder: {}", p.dir)),
+            );
+            continue;
+        }
         for p in &c.profiles {
             profile_findings(c, p, &mut out);
         }
@@ -856,6 +877,7 @@ mod tests {
                 profiles: vec![ProfileFacts {
                     label: "you".into(),
                     dir: "/d/me".into(),
+                    old: false,
                     config_ok: true,
                     keys: vec![
                         ("device.key".into(), KeyState::Private),
