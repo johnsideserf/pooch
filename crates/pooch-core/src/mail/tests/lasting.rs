@@ -41,28 +41,187 @@ fn ahead() -> u64 {
 // Deleting here
 // ---------------------------------------------------------------------
 
-/// Bob's mailbox is full. Alice deletes the message on her own device.
+/// There is room for one envelope and no more.
+const ONE: MailLimits = MailLimits {
+    slots: 20_000,
+    each: 200,
+    all_slots: 1,
+    ..NONE
+};
+
+fn forget(c: &mut MemCommunity, who: &str, id: &LetterId) -> Forgotten {
+    let core = &mut c.node(who).unwrap().core;
+    let would = core.private_would_forget(id);
+    assert_eq!(core.private_forget(id).unwrap(), would, "as it said");
+    would
+}
+
+fn on_disk(c: &MemCommunity, who: &str, text: &str) -> bool {
+    let kept = files(&c.nodes[who].dir).remove(bag::FILE).unwrap();
+    has(&kept, text.as_bytes())
+}
+
+/// Bob's mailbox is full, so nobody has the message. Alice deletes it on her
+/// own device: it is never sent, its text is gone from the disk at once, and
+/// nobody misses anything.
 #[test]
-fn deleted_here_it_still_reaches_the_others() {
+fn deleted_before_anybody_has_it_is_never_sent() {
     let (_d, mut c) = pack(200);
     c.host.set_mail_limits(NONE);
-    say(&mut c, "alice", "bob", "see you at eight");
+    say(&mut c, "alice", "bob", "a stupid idea");
     steps(&mut c, 60);
     let id = letters(&c, "alice", "bob")[0];
-    c.node("alice").unwrap().core.private_forget(&id).unwrap();
+    assert_eq!(forget(&mut c, "alice", &id), Forgotten::NeverSent);
+    assert!(!on_disk(&c, "alice", "stupid"));
+    assert_eq!(
+        texts(&c, "alice", "bob"),
+        [""; 0],
+        "as if it had never been"
+    );
+    c.restart("alice").unwrap();
+    assert!(!on_disk(&c, "alice", "stupid"));
+    c.host.set_mail_limits(MailLimits::default());
+    say(&mut c, "alice", "bob", "a good one");
+    c.run_until(6000, |c| c.nodes["alice"].core.private_all_done())
+        .unwrap();
+    steps(&mut c, 100);
+    let (alice, bob) = (c.identity("alice").unwrap(), c.identity("bob").unwrap());
+    for (who, with) in [("bob", alice), ("bob2", alice), ("alice2", bob)] {
+        let v = c.nodes[who].core.private_view(&with);
+        assert_eq!(v.missing, 0, "{who}");
+        let last = v.messages.last().unwrap();
+        assert_eq!(last.shown, Shown::Text("a good one".into()), "{who}");
+        if who != "alice2" {
+            assert_eq!(v.messages.len(), 1, "{who}");
+        }
+    }
+    let v = c.nodes["alice"].core.private_view(&bob);
+    assert_eq!((v.messages.len(), v.unsent.len()), (1, 0));
+}
+
+/// The same without a connection for weeks: it still isn't sent later.
+#[test]
+fn never_sent_holds_after_weeks_without_a_connection() {
+    let (_d, mut c) = pack(240);
+    c.host.set_mail_limits(NONE);
+    say(&mut c, "alice", "bob", "a stupid idea");
+    steps(&mut c, 60);
+    c.cut("alice").unwrap();
+    let id = letters(&c, "alice", "bob")[0];
+    assert_eq!(forget(&mut c, "alice", &id), Forgotten::NeverSent);
+    let core = &mut c.node("alice").unwrap().core;
+    core.set_clock(|| crate::entries::now_ms() + 30 * 86_400_000);
+    steps(&mut c, 60);
+    c.host.set_mail_limits(MailLimits::default());
+    c.reconnect("alice");
+    c.run_until(6000, |c| c.nodes["alice"].core.private_all_done())
+        .unwrap();
+    steps(&mut c, 100);
+    let alice = c.identity("alice").unwrap();
+    for who in ["bob", "bob2"] {
+        let v = c.nodes[who].core.private_view(&alice);
+        assert_eq!((v.messages.len(), v.missing), (0, 0), "{who}");
+    }
+}
+
+/// Alice's app handed it over and never heard whether the server has it. It
+/// says that it may be out. She can take it back afterwards, for everybody.
+#[test]
+fn what_may_be_out_can_be_taken_back_after_deleting_it_here() {
+    let (_d, mut c) = pack(241);
+    say(&mut c, "alice", "bob", "see you at eight");
+    steps(&mut c, 2);
+    c.cut("alice").unwrap();
+    steps(&mut c, 40);
+    assert_eq!(texts(&c, "bob", "alice"), ["see you at eight"]);
+    assert!(matches!(
+        states(&c, "alice", "bob")[0],
+        PrivateState::Sending(_)
+    ));
+    let id = letters(&c, "alice", "bob")[0];
+    let out = Forgotten::OnItsWay { to_others: true };
+    assert_eq!(forget(&mut c, "alice", &id), out);
+    assert_eq!(texts(&c, "alice", "bob"), ["DeletedHere"]);
+    c.restart("alice").unwrap();
+    let talk = c.nodes["alice"]
+        .core
+        .private_with(&c.identity("bob").unwrap());
+    c.node("alice")
+        .unwrap()
+        .core
+        .private_write(&talk, Content::Delete { target: id })
+        .unwrap();
+    c.reconnect("alice");
+    c.run_until(6000, |c| c.nodes["alice"].core.private_all_done())
+        .unwrap();
+    steps(&mut c, 100);
+    assert_eq!(texts(&c, "bob", "alice"), ["Deleted"]);
+    assert!(!on_disk(&c, "alice", "see you"));
+    // Once is enough.
+    let core = &mut c.node("alice").unwrap().core;
+    let again = core.private_write(&talk, Content::Delete { target: id });
+    assert!(again.is_err());
+}
+
+/// One of Bob's devices can get it and the other can't yet. It reaches that
+/// one too, although Alice deleted it on her own.
+#[test]
+fn deleted_here_it_still_reaches_the_others() {
+    let (_d, mut c) = pack(242);
+    c.go_offline("bob").unwrap();
+    c.go_offline("bob2").unwrap();
+    c.host.set_mail_limits(ONE);
+    say(&mut c, "alice", "bob", "see you at eight");
+    steps(&mut c, 60);
+    assert_eq!(slots(&c.host_dir).len(), 1);
+    let id = letters(&c, "alice", "bob")[0];
+    let out = Forgotten::OnItsWay { to_others: true };
+    assert_eq!(forget(&mut c, "alice", &id), out);
     c.restart("alice").unwrap();
     c.host.set_mail_limits(MailLimits::default());
+    c.come_back("bob").unwrap();
+    c.come_back("bob2").unwrap();
     c.run_until(6000, |c| c.nodes["alice"].core.private_all_done())
         .unwrap();
     steps(&mut c, 100);
     for who in ["bob", "bob2"] {
         assert_eq!(texts(&c, who, "alice"), ["see you at eight"], "{who}");
     }
-    assert_eq!(texts(&c, "alice2", "bob"), ["see you at eight"]);
-    assert_eq!(texts(&c, "alice", "bob"), ["Deleted"]);
+    assert_eq!(texts(&c, "alice", "bob"), ["DeletedHere"]);
     // Everybody has it: now it is gone here.
-    let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
-    assert!(!has(&kept, b"see you at eight"));
+    assert!(!on_disk(&c, "alice", "see you at eight"));
+}
+
+/// Whatever becomes of it, the text of what was deleted here is gone after
+/// 90 days, and at once if nobody is left who could get it.
+#[test]
+fn text_that_was_deleted_here_never_stays_for_good() {
+    for gone in [false, true] {
+        let (_d, mut c) = pack(243);
+        c.go_offline("bob").unwrap();
+        c.go_offline("bob2").unwrap();
+        c.host.set_mail_limits(ONE);
+        say(&mut c, "alice", "bob", "see you at eight");
+        steps(&mut c, 60);
+        let id = letters(&c, "alice", "bob")[0];
+        let out = Forgotten::OnItsWay { to_others: true };
+        assert_eq!(forget(&mut c, "alice", &id), out);
+        assert!(on_disk(&c, "alice", "see you"), "bob2 hasn't got it");
+        if gone {
+            let bob = c.identity("bob").unwrap();
+            let core = &mut c.node("owner").unwrap().core;
+            core.ban_member(bob, BanWith::default()).unwrap();
+            steps(&mut c, 1500);
+        } else {
+            c.cut("alice").unwrap();
+            c.restart("alice").unwrap();
+            let core = &mut c.node("alice").unwrap().core;
+            core.private.skip_days(92);
+            core.set_clock(|| crate::entries::now_ms() + 93 * 86_400_000);
+            steps(&mut c, 3);
+        }
+        assert!(!on_disk(&c, "alice", "see you"), "gone: {gone}");
+    }
 }
 
 /// Alice changes a message without a connection, and then deletes it on her
@@ -93,7 +252,7 @@ fn a_change_from_before_it_was_deleted_here_still_arrives() {
     for (who, with) in [("bob", "alice"), ("alice2", "bob")] {
         assert_eq!(texts(&c, who, with), ["see you at nine"], "{who}");
     }
-    assert_eq!(texts(&c, "alice", "bob"), ["Deleted"]);
+    assert_eq!(texts(&c, "alice", "bob"), ["DeletedHere"]);
     let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
     assert!(!has(&kept, b"see you at"));
 }

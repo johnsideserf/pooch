@@ -143,13 +143,32 @@ pub enum PrivateState {
 pub enum Shown {
     /// Its text.
     Text(String),
-    /// Its author took it back, or it was deleted here.
+    /// Its author took it back.
     Deleted,
+    /// It was deleted on this device only. If it is one of your own, it can
+    /// still be taken back for everybody.
+    DeletedHere,
     /// It came without what it said, and its author didn't take it back.
     NoText,
     /// It was written with a newer version of Pooch, and this one can't show
     /// it. It stays, and a newer version will.
     NeedsNewer,
+}
+
+/// What deleting a message only on this device means for the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forgotten {
+    /// Nobody has it, and nobody gets it: it is never sent. Your own other
+    /// devices let go of it too.
+    NeverSent,
+    /// It is out, or may be, and not everybody has it yet. They still get
+    /// it. It can be taken back for everybody, now or later.
+    OnItsWay {
+        /// False: only your own other devices don't have it yet.
+        to_others: bool,
+    },
+    /// It is gone here. Whoever has it keeps it.
+    OnlyHere,
 }
 
 /// A message in a conversation.
@@ -257,9 +276,11 @@ impl Kept {
         self.signed.letter()
     }
 
-    fn shown(&self) -> Shown {
+    /// `back`: its author took it back.
+    fn shown(&self, back: bool) -> Shown {
         match &self.letter().content {
-            _ if self.deleted => Shown::Deleted,
+            _ if self.deleted && back => Shown::Deleted,
+            _ if self.deleted => Shown::DeletedHere,
             _ if self.signed.is_bare() => Shown::NoText,
             Content::Message { text, .. } => Shown::Text(text.clone()),
             _ => Shown::NeedsNewer,
@@ -457,6 +478,10 @@ pub struct Private {
     todo: BTreeSet<For>,
     /// Which copy for a device of mine an envelope that the server has is.
     copies: BTreeMap<EnvelopeId, For>,
+    /// Letters of this device that somebody else may have, whatever the
+    /// server says now: it took one once, or never answered. After a start
+    /// that is every one.
+    out: BTreeSet<LetterId>,
     /// Letters for devices that are all gone.
     astray: BTreeSet<LetterId>,
     /// The last run of the server that knew every receipt.
@@ -616,6 +641,7 @@ impl Private {
             tally: (Hash::ZERO, 0),
             todo: BTreeSet::new(),
             copies: BTreeMap::new(),
+            out: BTreeSet::new(),
             astray: BTreeSet::new(),
             checked: kv.get(b"c").and_then(|b| Run::try_from(b).ok()),
             run: None,
@@ -721,6 +747,7 @@ impl Private {
         for (id, post) in posts {
             p.look_astray(&id, &post);
             p.put_post(id, post);
+            p.out.insert(id);
         }
         Ok(p)
     }
@@ -809,6 +836,73 @@ impl Private {
         any
     }
 
+    fn shown(&self, id: &LetterId, k: &Kept) -> Shown {
+        k.shown(self.is_taken_back(id, k.letter()))
+    }
+
+    /// Every letter with something of what `target` says: itself, and what
+    /// changed it.
+    fn says(&self, target: &LetterId) -> impl Iterator<Item = (&LetterId, &Kept)> {
+        let all = self.letters.iter();
+        all.filter(move |(id, k)| said_by(id, k.letter()) == Some(target) && !k.signed.is_bare())
+    }
+
+    /// Whether `device` is one of somebody else's that this letter is for.
+    fn is_for_others(&self, id: &LetterId, device: &PublicKey) -> bool {
+        let mut stops = self.posts.get(id).into_iter().flat_map(|p| &p.stops);
+        stops.any(|s| s.device == *device && s.whose != self.me)
+    }
+
+    /// Whether nobody else can have it: it was handed over for none of their
+    /// devices, or the server said no each time.
+    fn stayed_here(&self, id: &LetterId) -> bool {
+        let mut flying = self.flying.values();
+        self.posts.get(id).is_some_and(|p| !p.sent)
+            && !self.out.contains(id)
+            && !flying.any(|(l, d, _)| l == id && self.is_for_others(id, d))
+    }
+
+    /// What deleting `id` here would mean for the others.
+    fn would_forget(&self, id: &LetterId) -> Forgotten {
+        let post = |id| self.posts.get(id).filter(|p| p.is_open(&self.me));
+        if !self.says(id).any(|(of, _)| post(of).is_some()) {
+            return Forgotten::OnlyHere;
+        }
+        if self.says(id).all(|(of, _)| self.stayed_here(of)) {
+            return Forgotten::NeverSent;
+        }
+        let waits = |s: &Stop| s.taken.is_none() && s.whose != self.me;
+        let mut open = self.says(id).filter_map(|(of, _)| post(of));
+        Forgotten::OnItsWay {
+            to_others: open.any(|p| !p.sent || p.stops.iter().any(waits)),
+        }
+    }
+
+    /// Throws away what isn't signed yet and has to do with `target`.
+    fn drop_items(&mut self, target: &LetterId, ops: &mut Vec<KvOp>) -> bool {
+        let before = self.items.len();
+        self.items.retain(|n, i| {
+            let about = match &i.content {
+                Content::Edit { target, .. } | Content::React { target, .. } => Some(target),
+                _ => None,
+            };
+            if about == Some(target) {
+                ops.push(KvOp::Delete(key(b"q/", &n.to_be_bytes())));
+            }
+            about != Some(target)
+        });
+        self.items.len() < before
+    }
+
+    fn queue(&mut self, item: Item, ops: &mut Vec<KvOp>) -> u64 {
+        let n = self.next_item;
+        self.next_item += 1;
+        ops.push(KvOp::Put(b"i".to_vec(), (n + 1).to_be_bytes().to_vec()));
+        ops.push(KvOp::Put(key(b"q/", &n.to_be_bytes()), item.encode()));
+        self.items.insert(n, item);
+        n
+    }
+
     /// Keeps one of yours for those who don't have it yet.
     fn keep_whole(&mut self, id: LetterId, signed: Signed, ops: &mut Vec<KvOp>) {
         ops.push(KvOp::Put(key(b"o/", &id.0), signed.bytes()));
@@ -857,8 +951,22 @@ impl Private {
             self.unopened += u64::from(j.is_some_and(|j| j.newer.is_some()));
             ops.push(KvOp::Delete(key(b"x/", &id.0)));
         }
+        // What was deleted here isn't kept for others for longer either.
+        let old = self.whole.keys().filter(|id| {
+            let post = self.posts.get(id);
+            post.is_none_or(|p| late(p.day))
+        });
+        let old: Vec<LetterId> = old.copied().collect();
+        for id in &old {
+            let stops = self.posts.get(id).into_iter().flat_map(|p| &p.stops);
+            self.undelivered += u64::from(stops.into_iter().any(|s| s.whose == self.me));
+            self.whole.remove(id);
+            self.forget_post(id);
+            ops.push(KvOp::Delete(key(b"o/", &id.0)));
+            ops.push(KvOp::Delete(key(b"p/", &id.0)));
+        }
         ops.push(self.counts());
-        self.commit(ops, false)
+        self.commit(ops, !old.is_empty())
     }
 
     /// Doesn't keep a letter that doesn't count any longer.
@@ -989,11 +1097,21 @@ impl Private {
         self.asked = None;
         self.unchecked.clear();
         self.check_at = None;
-        self.flying.clear();
+        self.lose_flights(u64::MAX);
         self.not_before.clear();
         self.full.clear();
         self.heard.clear();
         self.came.clear();
+    }
+
+    /// Those handed over before `since` that nobody answered: nobody knows
+    /// what became of them.
+    fn lose_flights(&mut self, since: u64) {
+        let lost = self.flying.values().filter(|(_, _, at)| *at < since);
+        let lost = lost.filter(|(id, d, _)| self.is_for_others(id, d));
+        let lost: Vec<LetterId> = lost.map(|(id, _, _)| *id).collect();
+        self.out.extend(lost);
+        self.flying.retain(|_, (_, _, at)| *at >= since);
     }
 
     /// Something from the server.
@@ -1312,13 +1430,14 @@ impl MemberCore {
             failed: None,
         };
         let p = &mut self.private;
-        let n = p.next_item;
-        p.kv.commit(vec![
-            KvOp::Put(b"i".to_vec(), (n + 1).to_be_bytes().to_vec()),
-            KvOp::Put(key(b"q/", &n.to_be_bytes()), item.encode()),
-        ])?;
-        p.next_item = n + 1;
-        p.items.insert(n, item);
+        let mut ops = Vec::new();
+        let back = match &item.content {
+            Content::Delete { target } => Some(*target),
+            _ => None,
+        };
+        let any = back.is_some_and(|target| p.drop_items(&target, &mut ops));
+        let n = p.queue(item, &mut ops);
+        p.commit(ops, any)?;
         self.run_private()?;
         Ok(n)
     }
@@ -1350,7 +1469,17 @@ impl MemberCore {
         let there = self.private.letters.get(target).filter(|k| {
             let c = &k.letter().content;
             let shows = matches!(c, Content::Message { .. } | Content::Unknown { .. });
-            shows && k.shown() != Shown::Deleted && k.letter().talk == *talk
+            let there = match self.private.shown(target, k) {
+                Shown::Deleted => false,
+                Shown::DeletedHere => matches!(content, Content::Delete { .. }),
+                _ => true,
+            };
+            let twice = |i: &Item| {
+                let back = matches!(content, Content::Delete { .. });
+                back && i.content == *content
+            };
+            let twice = self.private.items.values().any(twice);
+            shows && there && !twice && k.letter().talk == *talk
         });
         let Some(k) = there else {
             return Err(CoreError::NotFound(
@@ -1468,7 +1597,7 @@ impl MemberCore {
                 author: l.author,
                 ts: l.ts,
                 arrived: k.arrived,
-                shown: edit.map_or_else(|| k.shown(), |t| Shown::Text(t.0.into())),
+                shown: edit.map_or_else(|| p.shown(id, k), |t| Shown::Text(t.0.into())),
                 more: edit.map_or_else(|| k.signed.has_more(), |t| t.1),
                 edited: edit.is_some(),
                 reply_to,
@@ -1531,22 +1660,31 @@ impl MemberCore {
         let k = self.private.letters.get(id)?;
         let c = &k.letter().content;
         let shows = matches!(c, Content::Message { .. } | Content::Unknown { .. });
-        shows.then(|| k.shown())
+        shows.then(|| self.private.shown(id, k))
     }
 
-    /// Deletes a letter on this device, and nowhere else. It doesn't come
-    /// back: its ID stays. If it is one of your own and not everybody has it
-    /// yet, its text stays in the file until they do. It doesn't show.
-    pub fn private_forget(&mut self, id: &LetterId) -> Result<(), CoreError> {
-        let mut ops = Vec::new();
+    /// Deletes a message on this device. It doesn't come back: its ID stays.
+    ///
+    /// Nobody else notices, with one exception: one of your own that nobody
+    /// else has yet is never sent. Otherwise, if it is one of your own and
+    /// not everybody has it yet, its text stays in the file until they do,
+    /// for 90 days at most. It doesn't show.
+    ///
+    /// Returns what that meant for the others. Say so, and if it is or may
+    /// be out, offer to take it back for everybody ([`Content::Delete`]).
+    pub fn private_forget(&mut self, id: &LetterId) -> Result<Forgotten, CoreError> {
+        let (now, others) = ((self.clock)(), {
+            let people = self.private.letters.get(id).map(|k| &k.letter().people);
+            let me = self.identity();
+            let mut others = people.into_iter().flatten().filter(|p| **p != me);
+            others.any(|p| self.is_person(p))
+        });
         let p = &mut self.private;
+        let would = p.would_forget(id);
+        let mut ops = Vec::new();
         let (me, mut keep) = (p.me, Vec::new());
-        for (of, k) in &p.letters {
-            let l = k.letter();
-            if said_by(of, l) == Some(id)
-                && !k.signed.is_bare()
-                && p.posts.get(of).is_some_and(|p| p.is_open(&me))
-            {
+        for (of, k) in p.says(id) {
+            if would != Forgotten::NeverSent && p.posts.get(of).is_some_and(|p| p.is_open(&me)) {
                 keep.push((*of, k.signed.clone()));
             }
         }
@@ -1554,12 +1692,38 @@ impl MemberCore {
             p.keep_whole(of, signed, &mut ops);
         }
         let Some(k) = p.letters.get_mut(id) else {
-            return Ok(());
+            return Ok(would);
         };
-        let talk = k.letter().talk;
+        let l = k.letter();
+        let (talk, start, people) = (l.talk, l.start, l.people.clone());
         let mut any = k.strip();
+        if would == Forgotten::NeverSent {
+            k.seen = false; // as if it had never been
+        }
         any |= p.strip(&talk, id, &mut ops); // and what changed it
-        p.commit(ops, any)
+        if would == Forgotten::NeverSent {
+            p.drop_items(id, &mut ops);
+            // It has its number. So that nobody misses it, it goes out
+            // without what it said, and with the word that it was taken back.
+            if others {
+                let item = Item {
+                    talk,
+                    start,
+                    people,
+                    content: Content::Delete { target: *id },
+                    queued_ms: now,
+                    failed: None,
+                };
+                p.queue(item, &mut ops);
+            }
+        }
+        p.commit(ops, any)?;
+        Ok(would)
+    }
+
+    /// What [`MemberCore::private_forget`] would mean for the others now.
+    pub fn private_would_forget(&self, id: &LetterId) -> Forgotten {
+        self.private.would_forget(id)
     }
 
     /// How many messages this device will never get: they waited more than
@@ -1776,6 +1940,9 @@ impl MemberCore {
                                 receipt,
                                 envelope,
                             });
+                        }
+                        if p.is_for_others(&letter, &device) {
+                            p.out.insert(letter);
                         }
                         p.full.remove(&device);
                     }
@@ -2089,7 +2256,9 @@ impl MemberCore {
                 continue;
             };
             let mut why = None;
-            if now.saturating_sub(item.queued_ms) >= self.outbox_limit_ms {
+            let back = matches!(item.content, Content::Delete { .. });
+            // (Taking something back is never too late.)
+            if !back && now.saturating_sub(item.queued_ms) >= self.outbox_limit_ms {
                 why = Some(self.private_waits().expired(self.outbox_limit_ms));
             } else if let Some(log) = log {
                 let mut others = item.people.iter().filter(|p| **p != me);
@@ -2153,6 +2322,18 @@ impl MemberCore {
                     compact |= p.keep(letter, now, &mut ops);
                     continue;
                 }
+            }
+            // Nobody is left to tell, or nobody here wants to know of a change
+            // to what was deleted here: then its text goes too.
+            let p = &mut self.private;
+            let gone = |id: &LetterId| p.letters.get(id).is_some_and(|k| k.deleted);
+            if why.is_some()
+                && (back || matches!(&item.content, Content::Edit { target, .. } if gone(target)))
+            {
+                p.items.remove(&n);
+                ops.push(KvOp::Delete(key(b"q/", &n.to_be_bytes())));
+                compact = true;
+                continue;
             }
             if let Some(i) = self.private.items.get_mut(&n)
                 && why.is_some()
@@ -2225,7 +2406,7 @@ impl MemberCore {
     fn private_due(&mut self) -> bool {
         let tick = self.ticks();
         let p = &mut self.private;
-        p.flying.retain(|_, (_, _, at)| tick < *at + AGAIN);
+        p.lose_flights((tick + 1).saturating_sub(AGAIN));
         !p.next(tick).is_empty()
     }
 

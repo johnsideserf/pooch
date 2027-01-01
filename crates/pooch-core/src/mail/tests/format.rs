@@ -80,5 +80,5 @@ fn a_deleted_letter_stays_deleted() {
         steps(&mut c, 100);
     }
     assert!(!on_disk(&c));
-    assert_eq!(texts(&c, "alice", "bob"), ["Deleted", "never mind"]);
+    assert_eq!(texts(&c, "alice", "bob"), ["DeletedHere", "never mind"]);
 }

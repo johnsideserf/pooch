@@ -6,8 +6,13 @@
 //! In the end every device has every message once, what one device wrote in
 //! its order, and everybody sees the same.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::kinds::message;
 use super::*;
+
+/// So many were deleted before anybody had them.
+static NEVER_SENT: AtomicUsize = AtomicUsize::new(0);
 
 const ALL: [&str; 5] = ["alice", "alice2", "bob", "bob2", "carl"];
 
@@ -24,9 +29,13 @@ fn nothing_lost_nothing_twice() {
                 .collect()
         }
     };
+    let many = seeds.len() >= 20;
     for seed in seeds {
         random_run(seed);
     }
+    let never = NEVER_SENT.load(Ordering::Relaxed);
+    println!("{never} deleted before they were out");
+    assert!(never > 0 || !many);
 }
 
 fn step_or_crash(c: &mut MemCommunity, seed: u64) {
@@ -89,7 +98,10 @@ fn away_with_one(
         if put_back && m.author == me {
             return;
         }
-        core.private_forget(&m.id).unwrap();
+        if core.private_forget(&m.id).unwrap() == Forgotten::NeverSent {
+            wrote.gone.insert(plain(t));
+            NEVER_SENT.fetch_add(1, Ordering::Relaxed);
+        }
         wrote.forgot.entry(who).or_default().insert(plain(t));
     }
 }
@@ -171,7 +183,15 @@ fn random_run(seed: u64) {
         } else {
             pair
         };
-        match rng.below(17) {
+        match rng.below(19) {
+            // Nobody else's mailbox has room, or it has again.
+            17 | 18 => {
+                let slots = [0, MailLimits::default().slots][rng.index(2)];
+                c.host.set_mail_limits(MailLimits {
+                    slots,
+                    ..MailLimits::default()
+                });
+            }
             16 => away_with_one(&mut c, who, &talk, put_back, &mut rng, &mut wrote),
             k @ 0..=7 => {
                 let text = format!("{who} {n}");
@@ -222,6 +242,7 @@ fn random_run(seed: u64) {
         }
     }
     c.net.set_faults(Faults::NONE);
+    c.host.set_mail_limits(MailLimits::default());
     // If the word that a copy was fetched got lost, its sender keeps the
     // copy until the server starts again. That does no harm.
     c.restart_host().unwrap();

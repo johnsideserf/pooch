@@ -77,7 +77,8 @@ pub(crate) mod shelf;
 mod tests;
 
 pub use bag::{
-    Private, PrivateMessage, PrivateState, PrivateTalk, PrivateView, Shown, Unreadable, Unsent,
+    Forgotten, Private, PrivateMessage, PrivateState, PrivateTalk, PrivateView, Shown, Unreadable,
+    Unsent,
 };
 pub use desk::MailLimits;
 
