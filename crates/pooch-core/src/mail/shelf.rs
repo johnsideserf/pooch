@@ -861,6 +861,39 @@ impl Shelf {
     }
 }
 
+/// One of everything that is in the file (`tests/golden.rs`).
+#[cfg(test)]
+pub(crate) fn samples() -> Vec<(&'static str, Vec<u8>)> {
+    let h = Head {
+        kind: ENVELOPE,
+        part: 0,
+        parts: 1,
+        to: PublicKey([3; 32]),
+        id: Hash([4; 32]),
+        day: 5,
+        n: 0,
+    };
+    let row = RunRow {
+        run: [1; 16],
+        last: 2,
+        day: 3,
+        since: 1,
+    };
+    let record = Record {
+        heads: Some(vec![Hash([1; 32])]),
+        trees: 2,
+        root: Some(Hash([3; 32])),
+        day: 4,
+        date: 20_000,
+        key: [5; 32],
+    };
+    vec![
+        ("server_slot", slot_bytes(&h, &[7; DATA])[..HEAD].to_vec()),
+        ("server_run", row.bytes()),
+        ("server_record", record.bytes()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

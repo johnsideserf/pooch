@@ -16,8 +16,9 @@
 //!                   not everybody has it yet
 //! w/<letter>        [arrived_ms, day, [head…], root / null, bytes]: one that
 //!                   doesn't count, or not yet
-//! x/<envelope>      [day, author / null, bytes / null]: one that couldn't be
-//!                   opened, or that needs a newer Pooch
+//! x/<envelope>      [day, author / null, bytes / null, [head…], root / null]:
+//!                   one that couldn't be opened, or that needs a newer
+//!                   Pooch: with what that one has to know to judge it
 //! t/<conversation>  [start, [person…]]: one that you started
 //! q/<item:u64be>    [conversation, start / null, [person…], kind,
 //!                    about / null, what it says, queued_ms, reason / null]:
@@ -204,7 +205,10 @@ pub struct PrivateMessage {
     pub told_otherwise: bool,
     /// Devices of people here that it wasn't written to, because they had
     /// never signed in.
+    /// Twelve at most.
     pub left_out: Vec<PublicKey>,
+    /// How many they are altogether.
+    pub left_out_all: u64,
     /// `None` for one that this device didn't write.
     pub state: Option<PrivateState>,
 }
@@ -242,6 +246,9 @@ pub struct PrivateTalk {
     pub id: Hash,
     /// Everybody in it, you too.
     pub people: Vec<IdentityId>,
+    /// When the last message came or was signed, by this device's clock (ms).
+    /// `None` if there is none.
+    pub last: Option<u64>,
 }
 
 /// What came and can't be shown in any conversation.
@@ -385,6 +392,18 @@ struct Junk {
     day: u64,
     /// Whose letter from a later version it is, and how long that is.
     newer: Option<(IdentityId, usize)>,
+    /// What is kept with it (tests).
+    #[cfg(test)]
+    proof: (bool, Vec<EntryId>),
+}
+
+/// A letter from a later version, and what it will be judged by: both can't
+/// be found out again later.
+struct Newer<'a> {
+    author: IdentityId,
+    bytes: &'a [u8],
+    had: &'a [EntryId],
+    root: Option<Hash>,
 }
 
 /// A conversation, as far as it is known here.
@@ -463,6 +482,8 @@ pub struct Private {
     unopened: u64,
     refused: u64,
     undelivered: u64,
+    /// Say so at the end of this step ([`CoreEvent::PrivateChanged`]).
+    changed: bool,
     /// Days counted, the date by the clock at the last one, and when that
     /// was in this run.
     day: u64,
@@ -607,7 +628,8 @@ impl Post {
     /// Whether this app has to hand it over yet, or may have to again.
     fn is_open(&self, me: &IdentityId) -> bool {
         let mut stops = self.stops.iter();
-        !self.sent || stops.any(|s| s.taken.is_none() || s.whose == *me)
+        let waits = !self.sent || stops.any(|s| s.taken.is_none() || s.whose == *me);
+        waits && self.failed.is_none()
     }
 }
 
@@ -631,6 +653,7 @@ impl Private {
             unopened: 0,
             refused: 0,
             undelivered: 0,
+            changed: false,
             day: 0,
             date: 0,
             day_at: None,
@@ -719,11 +742,16 @@ impl Private {
         for (k, v) in p.kv.scan(b"x/") {
             let mut d = Dec::new(v);
             let mut read = || {
-                d.array_of(3)?;
+                d.array_of(5)?;
                 let (day, by) = (d.u64()?, d.opt(|d| d.hash())?);
                 let len = d.opt(|d| d.bytes().map(<[u8]>::len))?;
-                let newer = by.zip(len);
-                Ok::<_, WireError>(Junk { day, newer })
+                let _proof = (d.list(|d| d.hash())?, d.opt(|d| d.hash())?);
+                Ok::<_, WireError>(Junk {
+                    day,
+                    newer: by.zip(len),
+                    #[cfg(test)]
+                    proof: (_proof.1.is_some(), _proof.0),
+                })
             };
             if let Ok(j) = read() {
                 p.junk.insert(id(k), j);
@@ -864,12 +892,13 @@ impl Private {
 
     /// What deleting `id` here would mean for the others.
     fn would_forget(&self, id: &LetterId) -> Forgotten {
-        let post = |id| self.posts.get(id).filter(|p| p.is_open(&self.me));
-        if !self.says(id).any(|(of, _)| post(of).is_some()) {
-            return Forgotten::OnlyHere;
-        }
-        if self.says(id).all(|(of, _)| self.stayed_here(of)) {
+        let all = || self.says(id).map(|(of, _)| of);
+        if all().next().is_some() && all().all(|of| self.stayed_here(of)) {
             return Forgotten::NeverSent;
+        }
+        let post = |id| self.posts.get(id).filter(|p| p.is_open(&self.me));
+        if !all().any(|of| post(of).is_some()) {
+            return Forgotten::OnlyHere;
         }
         let waits = |s: &Stop| s.taken.is_none() && s.whose != self.me;
         let mut open = self.says(id).filter_map(|(of, _)| post(of));
@@ -957,6 +986,7 @@ impl Private {
             post.is_none_or(|p| late(p.day))
         });
         let old: Vec<LetterId> = old.copied().collect();
+        self.changed |= !old.is_empty();
         for id in &old {
             let stops = self.posts.get(id).into_iter().flat_map(|p| &p.stops);
             self.undelivered += u64::from(stops.into_iter().any(|s| s.whose == self.me));
@@ -965,12 +995,36 @@ impl Private {
             ops.push(KvOp::Delete(key(b"o/", &id.0)));
             ops.push(KvOp::Delete(key(b"p/", &id.0)));
         }
+        // What nobody took in all that time says so. It can be tried again.
+        let open = |p: &&Post| !p.sent && p.failed.is_none() && late(p.day);
+        let given_up = self.posts.iter().filter(|(_, p)| open(p));
+        let given_up: Vec<(LetterId, Post)> = given_up.map(|(id, p)| (*id, p.clone())).collect();
+        for (id, mut post) in given_up {
+            post.failed = Some(format!("It couldn't be delivered in {KEEP_DAYS} days."));
+            self.changed = true;
+            ops.push(self.put_post(id, post));
+        }
         ops.push(self.counts());
         self.commit(ops, !old.is_empty())
     }
 
+    /// What says something of `target` and was given up goes out all the
+    /// same, now without that: or the others would miss it.
+    fn reopen(&mut self, target: &LetterId, ops: &mut Vec<KvOp>) {
+        let all: Vec<LetterId> = self.says(target).map(|(id, _)| *id).collect();
+        for id in all {
+            let failed = self.posts.get(&id).filter(|p| p.failed.is_some());
+            if let Some(mut post) = failed.cloned() {
+                (post.failed, post.day) = (None, self.day);
+                self.look_astray(&id, &post);
+                ops.push(self.put_post(id, post));
+            }
+        }
+    }
+
     /// Doesn't keep a letter that doesn't count any longer.
     fn let_go(&mut self, id: &LetterId, ops: &mut Vec<KvOp>) {
+        self.changed = true;
         self.judge.remove(id);
         match self.held.remove(id).map(|h| h.standing) {
             Some(Some(Standing::Refused | Standing::Never)) => self.refused += 1,
@@ -1051,6 +1105,20 @@ impl Private {
     #[cfg(test)]
     pub(crate) fn skip_days(&mut self, n: u64) {
         self.day += n;
+    }
+
+    /// The next step is another day (tests).
+    #[cfg(test)]
+    pub(crate) fn day_is_over(&mut self) {
+        self.day_at = None;
+    }
+
+    /// Of every letter from a newer version: whether there is a proof that
+    /// it waited, and the heads that were here when it came (tests).
+    #[cfg(test)]
+    pub(crate) fn newer_ones(&self) -> Vec<(bool, Vec<EntryId>)> {
+        let newer = self.junk.values().filter(|j| j.newer.is_some());
+        newer.map(|j| j.proof.clone()).collect()
     }
 
     /// The letters that came without what they said (tests).
@@ -1274,14 +1342,15 @@ impl Private {
     /// Something that can't be shown came. Each counts once. `newer`: who
     /// signed it with a later version. It is kept as long as that isn't too
     /// much from one person.
-    fn cant_read(&mut self, id: &EnvelopeId, newer: Option<(IdentityId, &[u8])>) -> Vec<KvOp> {
+    fn cant_read(&mut self, id: &EnvelopeId, newer: Option<Newer<'_>>) -> Vec<KvOp> {
         if self.junk.contains_key(id) {
             return Vec::new();
         }
-        let newer = newer.filter(|(who, b)| {
+        self.changed = true;
+        let newer = newer.filter(|l| {
             let theirs = self.junk.values().filter_map(|j| j.newer);
-            let theirs = theirs.filter(|(w, _)| w == who).map(|(_, n)| n);
-            theirs.sum::<usize>() + b.len() <= NEWER_EACH
+            let theirs = theirs.filter(|(w, _)| *w == l.author).map(|(_, n)| n);
+            theirs.sum::<usize>() + l.bytes.len() <= NEWER_EACH
         });
         let mut ops = Vec::new();
         if newer.is_none() {
@@ -1290,16 +1359,30 @@ impl Private {
         }
         let day = self.day;
         let mut e = Enc::new();
-        e.array(3).u64(day);
-        e.opt(&newer, |e, (who, _)| {
-            e.hash(who);
+        e.array(5).u64(day);
+        e.opt(&newer, |e, l| {
+            e.hash(&l.author);
         });
-        e.opt(&newer, |e, (_, b)| {
-            e.bytes(b);
+        e.opt(&newer, |e, l| {
+            e.bytes(l.bytes);
+        });
+        e.list(newer.as_ref().map_or(&[], |l| l.had), |e, h| {
+            e.hash(h);
+        });
+        e.opt(&newer.as_ref().and_then(|l| l.root), |e, r| {
+            e.hash(r);
         });
         ops.push(KvOp::Put(key(b"x/", &id.0), e.into_bytes()));
-        let newer = newer.map(|(who, b)| (who, b.len()));
-        self.junk.insert(*id, Junk { day, newer });
+        let junk = Junk {
+            day,
+            #[cfg(test)]
+            proof: newer
+                .as_ref()
+                .map(|l| (l.root.is_some(), l.had.to_vec()))
+                .unwrap_or_default(),
+            newer: newer.map(|l| (l.author, l.bytes.len())),
+        };
+        self.junk.insert(*id, junk);
         let small = || self.junk.iter().filter(|(_, j)| j.newer.is_none());
         if small().count() > MAX_JUNK
             && let Some(old) = small().min_by_key(|(_, j)| j.day).map(|(id, _)| *id)
@@ -1385,9 +1468,16 @@ impl MemberCore {
     /// Every conversation that this device knows.
     pub fn private_talks(&self) -> Vec<PrivateTalk> {
         let all = self.private.talks.iter();
+        let letters = &self.private.letters;
+        let said = |id: &LetterId| {
+            let k = letters.get(id)?;
+            let message = matches!(k.letter().content, Content::Message { .. });
+            (message && !k.is_silent()).then_some(k.arrived)
+        };
         all.map(|(id, t)| PrivateTalk {
             id: *id,
             people: t.people.clone(),
+            last: t.letters.iter().filter_map(said).max(),
         })
         .collect()
     }
@@ -1416,6 +1506,12 @@ impl MemberCore {
         let Some(t) = self.private.talks.get(talk) else {
             return Err(CoreError::NotFound("That conversation isn't here.".into()));
         };
+        // Taking something back twice is the same as once.
+        let mut queued = self.private.items.iter();
+        let back = matches!(content, Content::Delete { .. });
+        if let Some((n, _)) = queued.find(|(_, i)| back && i.content == content) {
+            return Ok(*n);
+        }
         if !t.people.iter().any(|p| *p != me && self.is_person(p)) {
             return Err(CoreError::NotAllowed(
                 "Nobody else in it is in this community any more.".into(),
@@ -1435,7 +1531,10 @@ impl MemberCore {
             Content::Delete { target } => Some(*target),
             _ => None,
         };
-        let any = back.is_some_and(|target| p.drop_items(&target, &mut ops));
+        let any = back.is_some_and(|target| {
+            p.reopen(&target, &mut ops);
+            p.drop_items(&target, &mut ops)
+        });
         let n = p.queue(item, &mut ops);
         p.commit(ops, any)?;
         self.run_private()?;
@@ -1474,12 +1573,7 @@ impl MemberCore {
                 Shown::DeletedHere => matches!(content, Content::Delete { .. }),
                 _ => true,
             };
-            let twice = |i: &Item| {
-                let back = matches!(content, Content::Delete { .. });
-                back && i.content == *content
-            };
-            let twice = self.private.items.values().any(twice);
-            shows && there && !twice && k.letter().talk == *talk
+            shows && there && k.letter().talk == *talk
         });
         let Some(k) = there else {
             return Err(CoreError::NotFound(
@@ -1523,8 +1617,9 @@ impl MemberCore {
     pub fn private_retry_letter(&mut self, id: &LetterId) -> Result<(), CoreError> {
         let p = &mut self.private;
         let failed = p.posts.get(id).filter(|p| p.failed.is_some());
-        if let Some(mut post) = failed.cloned() {
-            post.failed = None;
+        let deleted = p.letters.get(id).is_some_and(|k| k.deleted);
+        if let Some(mut post) = failed.filter(|_| !deleted).cloned() {
+            (post.failed, post.day) = (None, p.day);
             let me = p.me;
             post.stops.retain(|s| s.whose == me);
             p.look_astray(id, &post);
@@ -1608,6 +1703,7 @@ impl MemberCore {
                     .stated
                     .is_some_and(|s| self.store().told_otherwise(&s.device, s.n, &s.id)),
                 left_out: l.left_out.clone(),
+                left_out_all: l.left_out_all,
                 state: self.letter_state(id, l),
             });
         }
@@ -1690,6 +1786,9 @@ impl MemberCore {
         }
         for (of, signed) in keep {
             p.keep_whole(of, signed, &mut ops);
+        }
+        if would == Forgotten::NeverSent && others {
+            p.reopen(id, &mut ops);
         }
         let Some(k) = p.letters.get_mut(id) else {
             return Ok(would);
@@ -1791,6 +1890,14 @@ impl MemberCore {
 
     /// Everything there is to do, in and out.
     pub(crate) fn run_private(&mut self) -> Result<(), CoreError> {
+        let done = self.step_private();
+        if std::mem::take(&mut self.private.changed) {
+            self.emit(CoreEvent::PrivateChanged);
+        }
+        done
+    }
+
+    fn step_private(&mut self) -> Result<(), CoreError> {
         let tick = self.ticks();
         self.private.day_passes(tick, (self.clock)())?;
         if self.private.asked.is_some_and(|t| tick >= t + AGAIN) {
@@ -1964,7 +2071,7 @@ impl MemberCore {
                     }
                     let later = match why {
                         NotTaken::Full => {
-                            p.full.insert(device, tick + FULL_FOR);
+                            p.changed |= p.full.insert(device, tick + FULL_FOR).is_none();
                             0
                         }
                         NotTaken::Soon => SOON_FOR,
@@ -2023,6 +2130,7 @@ impl MemberCore {
             ops.push(KvOp::Delete(key(b"p/", &id.0)));
             if mine {
                 p.undelivered += 1;
+                p.changed = true;
                 ops.push(p.counts());
             }
         }
@@ -2040,13 +2148,13 @@ impl MemberCore {
         Ok(())
     }
 
-    /// Whether a member signed it, with one of their devices.
+    /// Whether it was signed with a device that is or was one of its
+    /// author's. Whether it counts is for whoever can read it.
     fn is_theirs(&self, by: &By) -> bool {
         let store = self.store();
-        let devices = store.membership().devices_of(&by.author);
-        by.community == store.community()
-            && self.state().is_member(&by.author)
-            && devices.iter().any(|(d, _)| *d == by.device)
+        let view = store.membership();
+        let all = view.graph().closure_of_ids(&view.heads());
+        by.community == store.community() && view.identities().names(&by.author, &by.device, &all)
     }
 
     /// Opens what came, writes it down, and only then lets the server
@@ -2077,7 +2185,12 @@ impl MemberCore {
             let letter = match read {
                 Some(Ok(l)) if l.letter().community == community => l,
                 Some(Err(Unread::Newer(by))) => {
-                    let newer = plain.filter(|_| from_member).map(|b| (by.author, b));
+                    let newer = plain.filter(|_| from_member).map(|bytes| Newer {
+                        author: by.author,
+                        bytes,
+                        had: &had,
+                        root,
+                    });
                     ops.extend(p.cant_read(&id, newer));
                     continue;
                 }
@@ -2185,6 +2298,7 @@ impl MemberCore {
             let Some(h) = p.held.get_mut(&id) else {
                 continue;
             };
+            p.changed |= standing != Standing::Counts && h.standing != Some(standing);
             h.standing = Some(standing);
             if standing == Standing::Never {
                 p.let_go(&id, &mut ops);
@@ -2273,6 +2387,7 @@ impl MemberCore {
                     if heads.len() > MAX_HEADS {
                         continue; // the server ties them together
                     }
+                    let left_out_all = left_out.len() as u64;
                     left_out.truncate(MAX_LEFT_OUT);
                     let stated = self.store().last_removal_stated().map(|s| Stated {
                         device: s.device,
@@ -2296,6 +2411,7 @@ impl MemberCore {
                         heads,
                         stated,
                         left_out,
+                        left_out_all,
                         ts: item.queued_ms,
                         // A reaction that an app can't show is no loss.
                         quiet: matches!(item.content, Content::React { .. }),
@@ -2339,6 +2455,7 @@ impl MemberCore {
                 && why.is_some()
             {
                 i.failed = why;
+                self.private.changed = true;
                 ops.push(KvOp::Put(key(b"q/", &n.to_be_bytes()), i.encode()));
             }
         }
@@ -2348,7 +2465,7 @@ impl MemberCore {
 
     /// The devices that something for `people` goes to: theirs, and mine but
     /// this one. A device without a key package never signed in; it starts
-    /// without earlier messages, and is returned as left out. Whoever isn't
+    /// without earlier messages. Those of others are returned as left out. Whoever isn't
     /// here any more gets nothing.
     fn private_stops(&self, log: &KeyLog, people: &[IdentityId]) -> (Vec<Stop>, Vec<PublicKey>) {
         let view = self.store().membership();
@@ -2366,7 +2483,7 @@ impl MemberCore {
                         whose: *who,
                         taken: None,
                     });
-                } else {
+                } else if *who != self.identity() {
                     left_out.push(device);
                 }
             }
@@ -2395,6 +2512,7 @@ impl MemberCore {
                 }
             } else {
                 post.failed = Some("They aren't in this community any more.".into());
+                self.private.changed = true;
             }
             let op = self.private.put_post(id, post);
             self.private.kv.commit(vec![op])?;
@@ -2440,4 +2558,71 @@ impl MemberCore {
         }
         Ok(())
     }
+}
+
+/// One of everything that this app writes down, with `signed` in it
+/// (`tests/golden.rs`).
+#[cfg(test)]
+pub(crate) fn samples(signed: &Signed) -> Vec<(&'static str, Vec<u8>)> {
+    let l = signed.letter();
+    let taken = Taken {
+        run: [1; 16],
+        receipt: [2; 64],
+        envelope: Hash([3; 32]),
+    };
+    let stop = |n: u8, taken| Stop {
+        device: PublicKey([n; 32]),
+        whose: Hash([n; 32]),
+        taken,
+    };
+    let post = Post {
+        sent: false,
+        day: 7,
+        failed: Some("why".into()),
+        stops: vec![stop(5, Some(taken)), stop(6, None)],
+    };
+    let item = Item {
+        talk: l.talk,
+        start: l.start,
+        people: l.people.clone(),
+        content: l.content.clone(),
+        queued_ms: 8,
+        failed: None,
+    };
+    let held = Held {
+        letter: signed.clone(),
+        arrived: 9,
+        day: 10,
+        had: vec![Hash([1; 32])],
+        root: Some(Hash([2; 32])),
+        standing: None,
+    };
+    let kept = Kept {
+        signed: signed.clone(),
+        arrived: 11,
+        deleted: false,
+        seen: true,
+    };
+    assert_eq!(
+        Post::decode(&post.encode()).map(|p| p.encode()),
+        Ok(post.encode())
+    );
+    assert_eq!(
+        Item::decode(&item.encode()).map(|i| i.encode()),
+        Ok(item.encode())
+    );
+    assert_eq!(
+        Held::decode(&held.encode()).map(|h| h.encode()),
+        Ok(held.encode())
+    );
+    assert_eq!(
+        Kept::decode(&kept.encode()).map(|k| k.encode()),
+        Ok(kept.encode())
+    );
+    vec![
+        ("app_letter", kept.encode()),
+        ("app_waits", held.encode()),
+        ("app_unsigned", item.encode()),
+        ("app_handing_over", post.encode()),
+    ]
 }

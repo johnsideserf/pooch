@@ -25,9 +25,11 @@ use crate::send::Draft;
 
 mod findings;
 mod format;
+mod golden;
 mod kinds;
 mod lasting;
 mod limits;
+mod months;
 mod random;
 
 const DEVICES: [&str; 4] = ["alice", "alice2", "bob", "bob2"];
@@ -198,6 +200,7 @@ fn letter(c: &MemCommunity, author: &str, people: [&str; 2], text: &str) -> Lett
         heads: store.membership().heads(),
         stated: None,
         left_out: Vec::new(),
+        left_out_all: 0,
         ts: 1,
         quiet: false,
         content: kinds::message(text),

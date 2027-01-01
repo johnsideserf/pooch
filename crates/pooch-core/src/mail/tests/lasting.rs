@@ -6,7 +6,7 @@ use pooch_wire::body::Body;
 use pooch_wire::codec::Enc;
 
 use super::format::give;
-use super::kinds::{group, message, odd, shown};
+use super::kinds::{group, message, odd, shown, write};
 use super::letter::Stated;
 use super::*;
 
@@ -54,6 +54,13 @@ fn forget(c: &mut MemCommunity, who: &str, id: &LetterId) -> Forgotten {
     let would = core.private_would_forget(id);
     assert_eq!(core.private_forget(id).unwrap(), would, "as it said");
     would
+}
+
+/// Whether `who`'s app was told to look again.
+fn hears(c: &mut MemCommunity, who: &str) -> bool {
+    let core = &mut c.node(who).unwrap().core;
+    let all: Vec<CoreEvent> = std::iter::from_fn(|| core.next_event()).collect();
+    all.contains(&CoreEvent::PrivateChanged)
 }
 
 fn on_disk(c: &MemCommunity, who: &str, text: &str) -> bool {
@@ -161,6 +168,41 @@ fn what_may_be_out_can_be_taken_back_after_deleting_it_here() {
     let core = &mut c.node("alice").unwrap().core;
     let again = core.private_write(&talk, Content::Delete { target: id });
     assert!(again.is_err());
+}
+
+/// The app was closed before it heard whether the server had it. After that
+/// it doesn't say that nobody can have it, and neither does the next no.
+#[test]
+fn after_a_start_it_may_be_out() {
+    let (_d, mut c) = pack(251);
+    say(&mut c, "alice", "bob", "see you at eight");
+    steps(&mut c, 2);
+    c.cut("alice").unwrap();
+    c.restart("alice").unwrap();
+    let id = letters(&c, "alice", "bob")[0];
+    let out = Forgotten::OnItsWay { to_others: true };
+    assert_eq!(c.nodes["alice"].core.private_would_forget(&id), out);
+    c.host.set_mail_limits(NONE);
+    c.reconnect("alice");
+    steps(&mut c, 300);
+    assert_eq!(texts(&c, "bob", "alice"), ["see you at eight"]);
+    assert_ne!(forget(&mut c, "alice", &id), Forgotten::NeverSent);
+}
+
+/// In a group one has it and for the others there is no room.
+#[test]
+fn what_one_of_them_has_is_out() {
+    let (_d, mut c, talk) = group(252);
+    for who in ["bob", "bob2", "carl"] {
+        c.go_offline(who).unwrap();
+    }
+    c.host.set_mail_limits(ONE);
+    write(&mut c, "alice", &talk, message("see you at eight"));
+    steps(&mut c, 60);
+    assert_eq!(slots(&c.host_dir).len(), 1);
+    let id = c.nodes["alice"].core.private_view_of(&talk).messages[1].id;
+    let out = Forgotten::OnItsWay { to_others: true };
+    assert_eq!(forget(&mut c, "alice", &id), out);
 }
 
 /// One of Bob's devices can get it and the other can't yet. It reaches that
@@ -381,6 +423,7 @@ fn junk_from_a_newer_pooch_isnt_kept_without_a_member_who_signed_it() {
         bring(&c, "bob", later(&c, alice, &by, n));
     }
     steps(&mut c, 40);
+    assert!(hears(&mut c, "bob"));
     let r = c.nodes["bob"].core.private_unreadable();
     assert_eq!((r.unopened, r.newer), (20, 0));
     assert!(kept_bytes(&c, "bob") < before + 20_000);
@@ -753,25 +796,291 @@ fn a_letter_shows_that_the_server_says_different_things() {
     assert_eq!(marks(&c), [false, true]);
 }
 
-/// Alice has an old phone in the community that never signed in.
+/// A change that never went out, to a message that is deleted here or taken
+/// back: its text doesn't stay either.
+#[test]
+fn an_unsent_change_goes_with_its_message() {
+    for back in [false, true] {
+        let (_d, mut c) = pack(250);
+        say(&mut c, "alice", "bob", "see you at eight");
+        steps(&mut c, 60);
+        c.cut("alice").unwrap();
+        steps(&mut c, 20);
+        let target = letters(&c, "alice", "bob")[0];
+        let talk = c.nodes["alice"]
+            .core
+            .private_with(&c.identity("bob").unwrap());
+        let text = "see you at nine".into();
+        write(&mut c, "alice", &talk, Content::Edit { target, text });
+        assert!(on_disk(&c, "alice", "at nine"));
+        if back {
+            write(&mut c, "alice", &talk, Content::Delete { target });
+            // Twice is the same as once.
+            write(&mut c, "alice", &talk, Content::Delete { target });
+            let bob = c.identity("bob").unwrap();
+            assert_eq!(c.nodes["alice"].core.private_view(&bob).unsent.len(), 1);
+        } else {
+            forget(&mut c, "alice", &target);
+            let core = &mut c.node("alice").unwrap().core;
+            core.set_clock(|| crate::entries::now_ms() + 60 * 86_400_000);
+            steps(&mut c, 3);
+        }
+        assert!(!on_disk(&c, "alice", "at nine"), "{back}");
+    }
+}
+
+/// Gives `who` devices that never sign in.
+fn links(c: &mut MemCommunity, who: &str, seeds: std::ops::Range<u8>) -> Vec<PublicKey> {
+    let id = c.identity(who).unwrap();
+    let mut out = Vec::new();
+    for (n, seed) in seeds.enumerate() {
+        let new = SigningKey::from_seed([seed; 32]).public();
+        let body = Body::DeviceAdd(pooch_wire::body::DeviceChange { device: new });
+        let store = c.nodes[who].core.store();
+        let (on, community) = (store.membership().heads(), store.community());
+        let (now, seq) = (crate::entries::now_ms(), 900 + n as u64);
+        let e = crate::entries::entry_on(on, community, &key(c, who), id, seq, &body, now);
+        c.node(who).unwrap().core.receive_unanchored(e.bytes());
+        out.push(new);
+    }
+    steps(c, 200);
+    out
+}
+
+/// Alice has an old phone in the community that never signed in. Bob has one
+/// too, which is nobody else's business.
 #[test]
 fn a_letter_says_who_was_left_out() {
     let (_d, mut c) = pack(225);
-    let new = SigningKey::from_seed([77; 32]).public();
-    let alice = c.identity("alice").unwrap();
-    let body = Body::DeviceAdd(pooch_wire::body::DeviceChange { device: new });
-    let store = c.nodes["alice"].core.store();
-    let (on, community) = (store.membership().heads(), store.community());
-    let now = crate::entries::now_ms();
-    let e = crate::entries::entry_on(on, community, &key(&c, "alice"), alice, 900, &body, now);
-    c.node("alice").unwrap().core.receive_unanchored(e.bytes());
-    steps(&mut c, 200);
+    let new = links(&mut c, "alice", 77..78);
+    links(&mut c, "bob", 78..79);
     say(&mut c, "bob", "alice", "hi");
     steps(&mut c, 60);
     for who in ["alice", "bob"] {
         let with = if who == "alice" { "bob" } else { "alice" };
         let v = c.nodes[who].core.private_view(&c.identity(with).unwrap());
-        assert_eq!(v.messages[0].left_out, [new], "{who}");
+        assert_eq!(v.messages[0].left_out, new, "{who}");
+        assert_eq!(v.messages[0].left_out_all, 1, "{who}");
+    }
+}
+
+/// Carl has so many of them that Alice's doesn't fit into the list. The
+/// letter says that there are more.
+#[test]
+fn nobody_hides_that_others_were_left_out() {
+    let (_d, mut c, talk) = group(244);
+    links(&mut c, "carl", 100..114);
+    links(&mut c, "alice", 77..78);
+    write(&mut c, "bob", &talk, message("hi"));
+    steps(&mut c, 60);
+    for who in ["alice", "carl"] {
+        let v = c.nodes[who].core.private_view_of(&talk);
+        let m = v.messages.last().unwrap();
+        assert_eq!((m.left_out.len(), m.left_out_all), (12, 15), "{who}");
+    }
+}
+
+/// A later version says more with a deletion and a reaction. They still do
+/// what they are for.
+#[test]
+fn a_deletion_works_whatever_comes_with_it() {
+    let (_d, mut c) = pack(245);
+    let alice = c.identity("alice").unwrap();
+    let mut l = letter(&c, "bob", ["alice", "bob"], "never mind");
+    let target = l.clone().sign(&key(&c, "bob"), &SALT).id();
+    give(&c, "bob", l.clone(), "alice");
+    let mut e = Enc::new();
+    e.array(3).str("🐶").bool(true).u64(5);
+    let react = (4, e.into_bytes());
+    let mut e = Enc::new();
+    e.array(1).str("because");
+    let about = Some(target);
+    for (n, (kind, body)) in [react, (3, e.into_bytes())].into_iter().enumerate() {
+        (l.n, l.ts) = (n as u64 + 2, n as u64 + 2);
+        l.content = Content::Unknown { kind, about, body };
+        give(&c, "bob", l.clone(), "alice");
+        steps(&mut c, 40);
+        c.restart("bob").unwrap();
+        steps(&mut c, 100);
+        let v = c.nodes["alice"]
+            .core
+            .private_view(&c.identity("bob").unwrap());
+        if n == 0 {
+            assert_eq!(v.messages[0].reactions["🐶"].len(), 1);
+        }
+    }
+    assert_eq!(texts(&c, "alice", "bob"), ["Deleted"]);
+    assert!(!on_disk(&c, "alice", "never mind"));
+    let _ = alice;
+}
+
+/// What may follow a deletion: nothing counts that is about a message which
+/// its author took back, and everything else does. Whatever comes first,
+/// everybody sees the same. Who never had the text isn't told that there
+/// was one.
+#[test]
+fn nothing_counts_that_is_about_a_deleted_message() {
+    let (_d, mut c, talk) = group(246);
+    let mut rng = SimRng::new(246);
+    for run in 0..30u64 {
+        let first = 100 * run + 1;
+        let who = |n: u64| ["alice", "bob", "carl"][(n % 3) as usize];
+        let of = |by: &str, n: u64, content: Content| {
+            let mut l = odd(&c, by, &talk, content);
+            (l.n, l.ts, l.parents) = (n, 1_000 + n, Vec::new());
+            l
+        };
+        let m = of("alice", first, message("my secret"));
+        let target = m.clone().sign(&key(&c, "alice"), &SALT).id();
+        let text = || "my other secret".to_string();
+        let edit = |n| {
+            of(
+                "alice",
+                first + n,
+                Content::Edit {
+                    target,
+                    text: text(),
+                },
+            )
+        };
+        let back = |n| of("alice", first + n, Content::Delete { target });
+        let (emoji, on) = ("🐶".to_string(), true);
+        let react = of("bob", first, Content::React { target, emoji, on });
+        let reply = Content::Message {
+            text: format!("what? {run}"),
+            reply_to: Some(target),
+        };
+        let reply = of("bob", first + 1, reply);
+        let all = [m, edit(1), back(2), edit(3), back(4), react, reply];
+        for to in ["alice2", "bob2", "carl"] {
+            let mut order: Vec<usize> = (0..all.len()).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, rng.index(i + 1));
+            }
+            for i in &order {
+                let by = if *i < 5 { "alice" } else { "bob" };
+                let s = all[*i].clone().sign(&key(&c, by), &SALT);
+                let e = seal_for(&c, by, &s, &device(&c, to));
+                hand_over(&c, by, device(&c, to), e);
+                steps(&mut c, 4);
+            }
+            steps(&mut c, 20);
+            let place = |i: usize| order.iter().position(|o| *o == i).unwrap();
+            let had = place(0) < place(2).min(place(4));
+            let v = c.nodes[to].core.private_view_of(&talk);
+            let m = v.messages.iter().find(|m| m.id == target);
+            assert_eq!(m.is_some(), had, "{order:?}");
+            if let Some(m) = m {
+                assert_eq!(m.shown, Shown::Deleted, "{order:?}");
+                assert!(m.reactions.is_empty() && !m.edited, "{order:?}");
+            }
+            let reply = v.messages.iter().find(|m| m.reply_to == Some(target));
+            let text = Shown::Text(format!("what? {run}"));
+            assert_eq!(reply.unwrap().shown, text, "{order:?}");
+            assert!(!on_disk(&c, to, "secret"), "{order:?}");
+        }
+        let _ = who;
+    }
+}
+
+/// Nobody took it for 90 days. Alice is told, and can try again.
+#[test]
+fn what_nobody_takes_for_ninety_days_says_so() {
+    let (_d, mut c) = pack(247);
+    c.host.set_mail_limits(NONE);
+    say(&mut c, "alice", "bob", "see you at eight");
+    steps(&mut c, 60);
+    let core = &mut c.node("alice").unwrap().core;
+    core.private.skip_days(91);
+    core.set_clock(|| crate::entries::now_ms() + 92 * 86_400_000);
+    c.restart("alice").unwrap(); // not a day for it yet
+    steps(&mut c, 60);
+    assert!(matches!(
+        states(&c, "alice", "bob")[0],
+        PrivateState::Sending(_)
+    ));
+    let core = &mut c.node("alice").unwrap().core;
+    core.enable_events();
+    core.private.skip_days(92);
+    core.set_clock(|| crate::entries::now_ms() + 93 * 86_400_000);
+    steps(&mut c, 3);
+    assert!(matches!(
+        states(&c, "alice", "bob")[0],
+        PrivateState::NotSent(_)
+    ));
+    assert!(hears(&mut c, "alice"));
+    assert_eq!(texts(&c, "alice", "bob"), ["see you at eight"]);
+    c.host.set_mail_limits(MailLimits::default());
+    let id = letters(&c, "alice", "bob")[0];
+    let core = &mut c.node("alice").unwrap().core;
+    core.private_retry_letter(&id).unwrap();
+    c.run_until(6000, |c| texts(c, "bob", "alice") == ["see you at eight"])
+        .unwrap();
+    assert_eq!(states(&c, "alice", "bob"), [PrivateState::Sent]);
+}
+
+/// The same, and she deletes it or takes it back instead. Nobody misses it.
+#[test]
+fn what_nobody_took_can_still_be_deleted() {
+    for back in [false, true] {
+        let (_d, mut c) = pack(248);
+        c.host.set_mail_limits(NONE);
+        say(&mut c, "alice", "bob", "see you at eight");
+        steps(&mut c, 60);
+        let core = &mut c.node("alice").unwrap().core;
+        core.private.skip_days(92);
+        core.set_clock(|| crate::entries::now_ms() + 93 * 86_400_000);
+        core.private.day_is_over();
+        steps(&mut c, 3);
+        assert!(matches!(
+            states(&c, "alice", "bob")[0],
+            PrivateState::NotSent(_)
+        ));
+        let id = letters(&c, "alice", "bob")[0];
+        if back {
+            let talk = c.nodes["alice"]
+                .core
+                .private_with(&c.identity("bob").unwrap());
+            write(&mut c, "alice", &talk, Content::Delete { target: id });
+        } else {
+            assert_eq!(forget(&mut c, "alice", &id), Forgotten::NeverSent);
+        }
+        steps(&mut c, 5);
+        assert!(!on_disk(&c, "alice", "see you"));
+        c.host.set_mail_limits(MailLimits::default());
+        say(&mut c, "alice", "bob", "hello");
+        c.run_until(6000, |c| c.nodes["alice"].core.private_all_done())
+            .unwrap();
+        steps(&mut c, 60);
+        assert_eq!(texts(&c, "bob", "alice"), ["hello"]);
+        let alice = c.identity("alice").unwrap();
+        assert_eq!(c.nodes["bob"].core.private_view(&alice).missing, 0);
+    }
+}
+
+/// A letter from a newer Pooch waited while its device was removed. It is
+/// kept with what shows that it waited: that can't be had again later.
+#[test]
+fn a_letter_from_a_newer_pooch_keeps_its_proof() {
+    let (_d, mut c) = pack(249);
+    c.go_offline("bob").unwrap();
+    let alice = c.identity("alice").unwrap();
+    let (old, bob) = (device(&c, "alice2"), device(&c, "bob"));
+    let letter = later(&c, alice, &key(&c, "alice2"), 1);
+    hand_over(&c, "alice2", bob, letter);
+    steps(&mut c, 20);
+    let core = &mut c.node("alice").unwrap().core;
+    core.remove_device(&old, OnPurpose::default()).unwrap();
+    steps(&mut c, 100);
+    c.come_back("bob").unwrap();
+    steps(&mut c, 300);
+    let r = c.nodes["bob"].core.private_unreadable();
+    assert_eq!((r.newer, r.unopened), (1, 0));
+    for _ in 0..2 {
+        let kept = c.nodes["bob"].core.private.newer_ones();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].0 && !kept[0].1.is_empty(), "root and heads");
+        c.restart("bob").unwrap();
     }
 }
 

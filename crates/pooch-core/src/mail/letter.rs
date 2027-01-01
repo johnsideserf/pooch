@@ -4,8 +4,8 @@
 //! letter = [fields, signature, body / null]         fields as a byte string
 //! fields = ["pooch private letter", version, community, author, device,
 //!           conversation, start / null, [person…], n, {parent…}, {head…},
-//!           stated / null, {left out…}, ts, kind, quiet, about / null,
-//!           BLAKE3(body)]
+//!           stated / null, {left out…}, how many left out, ts, kind, quiet,
+//!           about / null, BLAKE3(body)]
 //! start  = [random:16, conversation / null]
 //! stated = [device, n, statement]
 //! body   = salt:16  what it says
@@ -23,9 +23,12 @@
 //! if the letter is `quiet`.
 //!
 //! **What can be added later** without a new version: kinds, and more items
-//! behind the text of a message or an edit. An app that doesn't know those
-//! shows the text and says that there is more. Files belong there: their
-//! IDs and keys go when the text goes.
+//! behind the text of a message or an edit, and behind what a deletion or a
+//! reaction says. An app that doesn't know those shows the text and says
+//! that there is more; a deletion deletes and a reaction shows all the same.
+//! Files belong behind the text: their IDs and keys go when the text goes.
+//! More people in a conversation, or more of anything else that has a limit
+//! here, need a new version: this one takes such a letter for nonsense.
 //!
 //! The signature covers only a hash of the body. So what a letter said can
 //! go, and the rest still shows whose it was and that none is missing: one
@@ -213,34 +216,29 @@ impl Content {
 
     /// What isn't as this version writes it is kept as it came.
     pub(crate) fn decode(kind: u64, about: Option<LetterId>, body: &[u8]) -> Content {
-        let target = || about.ok_or(WireError::Shape("about what?".into()));
-        // Behind the text there can be more ([`has_more`]).
+        // Behind all of these there can be more ([`Signed::has_more`]).
         let text = first_text(body).map(|(text, _)| text);
         match (kind, text, about) {
             (MESSAGE, Some(text), reply_to) => return Content::Message { text, reply_to },
             (EDIT, Some(text), Some(target)) => return Content::Edit { target, text },
+            (DELETE, _, Some(target)) if first(body, 0, |_| Some(())).is_some() => {
+                return Content::Delete { target };
+            }
+            (REACTION, _, Some(target)) => {
+                let read = |d: &mut Dec<'_>| Some((d.str().ok()?, d.bool().ok()?));
+                let emoji = first(body, 2, read).map(|(said, _)| said);
+                let one = emoji.filter(|(e, _)| !e.is_empty() && e.len() <= MAX_EMOJI);
+                if let Some((emoji, on)) = one {
+                    return Content::React { target, emoji, on };
+                }
+            }
             _ => {}
         }
-        let read = |d: &mut Dec<'_>| match kind {
-            DELETE => {
-                d.array_of(0)?;
-                Ok(Content::Delete { target: target()? })
-            }
-            REACTION => {
-                d.array_of(2)?;
-                let (target, emoji, on) = (target()?, d.str()?, d.bool()?);
-                if emoji.is_empty() || emoji.len() > MAX_EMOJI {
-                    return Err(WireError::Shape("not one emoji".into()));
-                }
-                Ok(Content::React { target, emoji, on })
-            }
-            _ => Err(WireError::Shape("another kind".into())),
-        };
-        decode_canonical(body, read, Content::encode).unwrap_or_else(|_| Content::Unknown {
+        Content::Unknown {
             kind,
             about,
             body: body.to_vec(),
-        })
+        }
     }
 
     /// A bare letter. `None` for what can't be taken back.
@@ -262,10 +260,19 @@ impl Content {
 /// The text that a message or an edit begins with, and whether there is
 /// more behind it.
 fn first_text(body: &[u8]) -> Option<(String, bool)> {
+    first(body, 1, |d| d.str().ok())
+}
+
+/// The first `many` items of a list, and whether there is more behind them.
+fn first<T>(
+    body: &[u8],
+    many: u64,
+    read: impl FnOnce(&mut Dec<'_>) -> Option<T>,
+) -> Option<(T, bool)> {
     let mut d = Dec::new(body);
-    let n = d.array_any().ok().filter(|n| *n > 0)?;
-    let text = d.str().ok()?;
-    (n > 1 || d.finish().is_ok()).then_some((text, n > 1))
+    let n = d.array_any().ok().filter(|n| *n >= many)?;
+    let said = read(&mut d)?;
+    (n > many || d.finish().is_ok()).then_some((said, n > many))
 }
 
 /// A letter to everybody in a conversation.
@@ -295,8 +302,12 @@ pub struct Letter {
     /// What the server had told its author.
     pub stated: Option<Stated>,
     /// Devices of people in the conversation that it wasn't written to,
-    /// because they had never signed in: twelve of them at most.
+    /// because they had never signed in: twelve of them at most, and none
+    /// of the author's own.
     pub left_out: Vec<PublicKey>,
+    /// How many they are altogether. Or somebody with a dozen such devices
+    /// could hide that others were left out.
+    pub left_out_all: u64,
     /// The author's clock (ms), only for display.
     pub ts: u64,
     /// An app that doesn't know this kind doesn't mention it.
@@ -404,7 +415,7 @@ impl Letter {
     fn fields(&self, said: &Hash) -> Vec<u8> {
         let mut e = Enc::new();
         let left_out: Vec<Hash> = self.left_out.iter().map(|d| Hash(d.0)).collect();
-        e.array(18)
+        e.array(19)
             .str(CONTEXT)
             .u64(VERSION)
             .hash(&self.community)
@@ -420,6 +431,7 @@ impl Letter {
                 e.array(3).key(&s.device).u64(s.n).hash(&s.id);
             })
             .hash_set(&left_out)
+            .u64(self.left_out_all)
             .u64(self.ts)
             .u64(self.content.kind())
             .bool(self.quiet)
@@ -433,7 +445,7 @@ impl Letter {
     fn read(fields: &[u8], body: Option<&[u8]>) -> Result<Letter, WireError> {
         let shape = |what: &str| WireError::Shape(what.into());
         let read = |d: &mut Dec<'_>| {
-            d.array_of(18)?;
+            d.array_of(19)?;
             if d.str()? != CONTEXT || d.u64()? != VERSION {
                 return Err(shape("not a letter"));
             }
@@ -456,6 +468,7 @@ impl Letter {
                     })
                 })?,
                 left_out: d.hash_set()?.iter().map(|h| PublicKey(h.0)).collect(),
+                left_out_all: d.u64()?,
                 ts: d.u64()?,
                 quiet: false,
                 content: Content::Delete { target: Hash::ZERO },
@@ -487,8 +500,12 @@ impl Letter {
         if l.n == 0 || l.parents.len() > MAX_PARENTS {
             return Err(shape("too many parents, or no number"));
         }
-        if l.left_out.len() > MAX_LEFT_OUT {
-            return Err(shape("too many left out"));
+        let (named, all) = (l.left_out.len(), l.left_out_all);
+        if named > MAX_LEFT_OUT
+            || all < named as u64
+            || (all > named as u64 && named < MAX_LEFT_OUT)
+        {
+            return Err(shape("who was left out?"));
         }
         if l.heads.is_empty() || l.heads.len() > MAX_HEADS {
             return Err(shape("no heads, or too many"));
@@ -630,6 +647,7 @@ mod tests {
                 id: Hash([6; 32]),
             }),
             left_out: vec![PublicKey([5; 32])],
+            left_out_all: 1,
             ts: 1_800_000_000_000,
             quiet: false,
             content: Content::Message {
@@ -720,7 +738,9 @@ mod tests {
     fn what_makes_no_sense_isnt_a_letter() {
         let good = letter("hi").sign(&key(), &SALT).letter().clone();
         assert!(as_it_is(&good).is_ok());
-        let changes: [fn(&mut Letter); 12] = [
+        let changes: [fn(&mut Letter); 14] = [
+            |l| l.left_out_all = 0,
+            |l| l.left_out_all = 2, // and doesn't name the other
             |l| l.n = 0,
             |l| l.author = Hash([4; 32]),
             |l| l.people.truncate(1),
@@ -731,7 +751,10 @@ mod tests {
             |l| l.heads.clear(),
             |l| l.heads = (0..33).map(|n| Hash([n; 32])).collect(),
             |l| l.parents = (0..17).map(|n| Hash([n; 32])).collect(),
-            |l| l.left_out = (0..13).map(|n| PublicKey([n; 32])).collect(),
+            |l| {
+                l.left_out = (0..13).map(|n| PublicKey([n; 32])).collect();
+                l.left_out_all = 13;
+            },
             |l| {
                 l.people = (0..11).map(|n| Hash([n; 32])).collect();
                 l.start = Some(START);
@@ -834,6 +857,7 @@ mod tests {
         l.left_out = (0..MAX_LEFT_OUT as u8)
             .map(|n| PublicKey([n; 32]))
             .collect();
+        l.left_out_all = u64::MAX;
         l.parents = (0..MAX_PARENTS as u8).map(|n| Hash([n; 32])).collect();
         l.heads = (0..MAX_HEADS as u8).map(|n| Hash([n; 32])).collect();
         let s = l.sign(&key(), &SALT);

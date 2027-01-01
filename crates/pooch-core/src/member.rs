@@ -531,6 +531,10 @@ pub enum CoreEvent {
     PrivateSent(crate::mail::letter::LetterId),
     /// So many private messages waited too long for this device.
     PrivateMissed(u64),
+    /// Something else about private messages is new: why one of yours waits,
+    /// that one was given up, or how many can't be read. Look again at what
+    /// is on the screen.
+    PrivateChanged,
 }
 
 /// A signed-in member or agent.

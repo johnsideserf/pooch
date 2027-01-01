@@ -1875,7 +1875,8 @@ impl Actor {
                 // An experiment that no app shows yet.
                 CoreEvent::Private { .. }
                 | CoreEvent::PrivateSent(_)
-                | CoreEvent::PrivateMissed(_) => {}
+                | CoreEvent::PrivateMissed(_)
+                | CoreEvent::PrivateChanged => {}
                 CoreEvent::DeviceNews => self.emit(Event::DeviceNews {
                     news: devices::news(&self.s.core),
                 }),

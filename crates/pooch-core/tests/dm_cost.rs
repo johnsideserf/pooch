@@ -293,6 +293,83 @@ fn a_group_of_ten_and_a_removal() {
     }
 }
 
+fn size(dir: &Path) -> u64 {
+    let all = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+    all.map(|e| match e.metadata().unwrap() {
+        m if m.is_dir() => size(&e.path()),
+        m => m.len(),
+    })
+    .sum()
+}
+
+/// Memory in use (Linux; 0 elsewhere).
+fn memory_kb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+    line.and_then(|l| l.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// What a message leaves on everybody's disk, and in the memory of all of
+/// them together. `POOCH_DM_WAY=log` measures the direct messages in the
+/// logs; one way for each run, or the second would use the memory that the
+/// first has left.
+#[test]
+#[ignore = "measures; run it in a release build"]
+fn disk_and_memory() {
+    const MESSAGES: u64 = 2000;
+    let way = match std::env::var("POOCH_DM_WAY").as_deref() {
+        Ok("log") => Way::Log,
+        _ => Way::Mail,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = in_memory(dir.path(), 10);
+    let talk = open_in_memory(&mut c, way);
+    let sizes = |c: &MemCommunity| {
+        let of = |who: &str| size(&c.nodes[who].dir);
+        [size(&c.host_dir), of("alice"), of("bob"), of("owner")]
+    };
+    let (before, memory) = (sizes(&c), memory_kb());
+    let start = Instant::now();
+    for n in 0..MESSAGES as usize {
+        let (who, to) = if n % 2 == 0 {
+            ("alice", "bob")
+        } else {
+            ("bob", "alice")
+        };
+        let to = match talk {
+            Talk::Mail(_) => Talk::Mail(c.identity(to).unwrap()),
+            log => log,
+        };
+        send(&mut c.node(who).unwrap().core, to, &text(n, 100));
+        for _ in 0..12 {
+            c.step().unwrap();
+        }
+        for who in DEVICES {
+            news(&mut c.node(who).unwrap().core);
+        }
+    }
+    let took = start.elapsed();
+    for _ in 0..400 {
+        c.step().unwrap();
+    }
+    let more: Vec<u64> = sizes(&c)
+        .iter()
+        .zip(before)
+        .map(|(now, was)| now.saturating_sub(was) / MESSAGES)
+        .collect();
+    println!(
+        "{way:?}: bytes on disk per message: server {}, alice {}, bob {}, the owner {}; \
+         memory of all 12 devices and the server {} bytes; {:.1} ms for everybody's work",
+        more[0],
+        more[1],
+        more[2],
+        more[3],
+        memory_kb().saturating_sub(memory) * 1024 / MESSAGES,
+        took.as_secs_f64() * 1000.0 / MESSAGES as f64,
+    );
+}
+
 // ---------------------------------------------------------------------
 // Over local Iroh: time
 // ---------------------------------------------------------------------
