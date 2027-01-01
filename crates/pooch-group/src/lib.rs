@@ -46,6 +46,7 @@ pub mod period;
 mod persist;
 mod provider;
 pub mod roster;
+mod sealed;
 pub mod storage;
 
 pub use engine::{

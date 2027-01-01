@@ -48,10 +48,22 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// [`apply`], and a line on standard error about what couldn't be sent. The
 /// connection goes on: the rest still works.
-fn send(outs: Vec<crate::Out>, net: &mut IrohTransport) {
+fn send<T: pooch_transport::Transport>(outs: Vec<crate::Out>, net: &mut T) {
     if let Err(e) = apply(outs, net) {
         eprintln!("pooch: {e}");
     }
+}
+
+/// Sends what `core` has to say now. It hears first how much room there is:
+/// what takes many frames waits for it, and would be lost otherwise.
+fn go_out<C: Core + ?Sized, T: pooch_transport::Transport>(
+    core: &mut C,
+    net: &mut T,
+) -> Result<(), CoreError> {
+    core.room(&|p| net.room(p));
+    let outs = core.drain()?;
+    send(outs, net);
+    Ok(())
 }
 
 /// Runs `core` on `net` until `done` holds, or fails after `limit`.
@@ -67,9 +79,7 @@ pub async fn drive<C: Core>(
     let start = Instant::now();
     let mut next_tick = tokio::time::Instant::now();
     loop {
-        core.room(&|p| net.room(p));
-        let outs = core.drain()?;
-        send(outs, net);
+        go_out(core, net)?;
         if done(core) {
             return Ok(());
         }
@@ -373,10 +383,7 @@ impl Session {
             self.core.on_tick();
             self.next_tick += TICK;
         }
-        self.core.room(&|p| self.net.room(p));
-        let outs = self.core.drain()?;
-        send(outs, &mut self.net);
-        Ok(())
+        go_out(&mut self.core, &mut self.net)
     }
 
     /// Asks the server for an invite link.
@@ -1067,11 +1074,9 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
         let passed = move || (start.elapsed().as_millis() / TICK.as_millis()) as u64;
         let result: Result<(), CoreError> = loop {
             core.time_is(passed());
-            let outs = match core.drain() {
-                Ok(o) => o,
-                Err(e) => break Err(e),
-            };
-            send(outs, &mut net);
+            if let Err(e) = go_out(&mut core, &mut net) {
+                break Err(e);
+            }
             while let Some(e) = core.next_event() {
                 let _ = ev_tx.send(e);
             }
@@ -1209,4 +1214,66 @@ pub async fn run_backup_relay(
 pub fn identity_of(dir: &Path) -> Result<IdentityId, CoreError> {
     let cfg = crate::profile::read_config(dir)?;
     parse_hash(&cfg.identity).ok_or_else(|| CoreError::corrupt("profile.json", "identity"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pooch_transport::{DialInfo, Transport, TransportEvent};
+    use pooch_transport_mem::MemNetwork;
+
+    use super::*;
+    use crate::Out;
+
+    /// Sends as many frames as it was told that there is room for, or fifty.
+    struct Careful {
+        to: PeerId,
+        room: Option<usize>,
+        sent: usize,
+    }
+
+    impl Core for Careful {
+        fn handle(&mut self, _: TransportEvent) {}
+        fn on_tick(&mut self) {}
+        fn room(&mut self, of: &dyn Fn(&PeerId) -> usize) {
+            self.room = Some(of(&self.to));
+        }
+        fn drain(&mut self) -> Result<Vec<Out>, CoreError> {
+            let many = self.room.take().unwrap_or(50);
+            self.sent += many;
+            let (to, bytes) = (self.to, vec![1]);
+            Ok(vec![Out::Send { to, bytes }; many])
+        }
+    }
+
+    /// The server's loop goes through here each time. Without the question
+    /// a core thinks that there is room without end, and parts of a long
+    /// statement to somebody with a slow connection get lost.
+    #[test]
+    fn a_core_hears_how_much_room_there_is() {
+        let net = MemNetwork::new(1);
+        let (peer, to) = (PeerId([1; 32]), PeerId([2; 32]));
+        let (mut here, mut there) = (net.add_node(peer), net.add_node(to));
+        let addr = Vec::new();
+        here.connect(&DialInfo { peer: to, addr }).unwrap();
+        net.advance();
+        net.set_queue(Some(3));
+        let mut core = Careful {
+            to,
+            room: None,
+            sent: 0,
+        };
+        let mut came = 0;
+        for _ in 0..4 {
+            go_out(&mut core, &mut here).unwrap();
+            for _ in 0..3 {
+                net.advance();
+            }
+            while let Some(e) = there.poll_event() {
+                came += usize::from(matches!(e, TransportEvent::Frame { .. }));
+            }
+        }
+        assert!(came > 3 && came == core.sent, "{came} of {}", core.sent);
+    }
 }

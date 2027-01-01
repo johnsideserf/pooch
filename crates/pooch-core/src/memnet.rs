@@ -14,7 +14,7 @@ use pooch_auth::RecoveryCode;
 use pooch_crypto::SigningKey;
 use pooch_invite::{Invite, IrohDial, TransportDial};
 use pooch_store::paths;
-use pooch_transport::{PeerId, Transport};
+use pooch_transport::{Frame, PeerId, Transport, TransportEvent};
 use pooch_transport_iroh::endpoint_id;
 use pooch_transport_mem::{MemNetwork, MemTransport};
 use pooch_wire::{EntryId, IdentityId};
@@ -26,7 +26,7 @@ use crate::member::{AuthState, Enroll, EnrollMode, MemberCore};
 use crate::profile::{AgentConfig, NewKeys, Profile};
 use crate::recovery::{Contact, Outlook, Recovery};
 use crate::setup::{HostSetup, create_member_profile, dial_info, server_info_from, statement_key};
-use crate::{Core, step};
+use crate::{Core, apply, step};
 
 /// How long [`MemCommunity::run_until`] goes on at least. Apps wait up to
 /// some seconds for each other before they change keys.
@@ -59,6 +59,8 @@ pub struct MemCommunity {
     /// The host.
     pub host: HostCore,
     host_net: MemTransport,
+    /// See [`MemCommunity::frames_after_the_tick`].
+    last_frame: Option<(PeerId, Vec<u8>)>,
     /// The host profile directory.
     pub host_dir: PathBuf,
     /// Members and agents by name. "owner" is the founder.
@@ -241,6 +243,7 @@ impl MemCommunity {
             net,
             host,
             host_net,
+            last_frame: None,
             host_dir: created.host_dir,
             nodes: BTreeMap::new(),
             data: data.to_path_buf(),
@@ -545,7 +548,20 @@ impl MemCommunity {
     }
 
     fn step_all(&mut self) -> Result<(), CoreError> {
-        step(&mut self.host, &mut self.host_net)?;
+        if let Some((from, bytes)) = self.last_frame.clone() {
+            self.host.on_tick();
+            while let Some(ev) = self.host_net.poll_event() {
+                self.host.handle(ev);
+            }
+            if let Ok(frame) = Frame::new(bytes) {
+                self.host.handle(TransportEvent::Frame { from, frame });
+            }
+            self.host.room(&|p| self.host_net.room(p));
+            let outs = self.host.drain()?;
+            apply(outs, &mut self.host_net).map_err(|e| CoreError::Network(e.to_string()))?;
+        } else {
+            step(&mut self.host, &mut self.host_net)?;
+        }
         for n in self.nodes.values_mut() {
             if n.online {
                 step(&mut n.core, &mut n.net)?;
@@ -553,6 +569,13 @@ impl MemCommunity {
         }
         self.net.advance();
         Ok(())
+    }
+
+    /// Lets the server handle what came in after its tick and before it
+    /// looks at what to send, as it can happen in its real loop. The frame
+    /// `last` comes after all others, each time.
+    pub fn frames_after_the_tick(&mut self, last: Option<(PeerId, Vec<u8>)>) {
+        self.last_frame = last;
     }
 
     /// One tick everywhere.

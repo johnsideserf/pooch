@@ -110,7 +110,7 @@ pub(crate) fn parse_key_package(
     parse_under(crypto, bytes, LeafNodeLifetimePolicy::VerifyAt(now / 1000))
 }
 
-fn parse_under(
+pub(crate) fn parse_under(
     crypto: &CryptoProvider,
     bytes: &[u8],
     policy: LeafNodeLifetimePolicy,

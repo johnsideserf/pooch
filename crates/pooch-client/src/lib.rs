@@ -1892,6 +1892,12 @@ impl Actor {
                 CoreEvent::CleanUp(p) => self.emit(Event::CleanUp {
                     clean_up: moderation::clean_up(&self.s.core, &p),
                 }),
+                // An experiment that no app shows yet.
+                CoreEvent::Private { .. }
+                | CoreEvent::PrivateSigned { .. }
+                | CoreEvent::PrivateSent(_)
+                | CoreEvent::PrivateMissed(_)
+                | CoreEvent::PrivateChanged => {}
                 CoreEvent::DeviceNews => self.emit(Event::DeviceNews {
                     news: devices::news(&self.s.core),
                 }),

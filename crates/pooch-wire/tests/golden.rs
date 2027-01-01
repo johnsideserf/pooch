@@ -1009,12 +1009,12 @@ fn statement_cases() -> Vec<(&'static str, [u8; 32], HeadsStatement)> {
             },
         ],
     );
-    let second = HeadsStatement::sign(
+    let second = HeadsStatement::sign_with_mail(
         &key,
         h(0x01),
         h(0x66),
-        2,
-        Some(first.id()),
+        (2, Some(first.id()), Some(first.id())),
+        h(0x77),
         vec![
             LogHeads {
                 log: h(0x01),

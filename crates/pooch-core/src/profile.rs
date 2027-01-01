@@ -281,8 +281,10 @@ impl ProfileConfig {
 
 /// The version of a profile folder. One from another version is refused
 /// before anything in it is read or written: what its log and keys mean may
-/// have changed.
-pub const VERSION: u32 = 2;
+/// have changed. (In those before 4 the server's statements have another
+/// format. A server that can't read its own takes them for lost and never
+/// signs again, so nobody could write.)
+pub const VERSION: u32 = 4;
 
 /// Reads the settings in the profile folder `dir`, without locking it.
 pub fn read_config(dir: &Path) -> Result<ProfileConfig, CoreError> {

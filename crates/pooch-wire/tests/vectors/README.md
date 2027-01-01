@@ -39,15 +39,15 @@ statement's ID. For each block:
 
 1. The bytes decode as `[head, base / null, [[log, [head…]]…]]` and
    re-encode to the same bytes, where `head` is `[community, signer, device,
-   seq, prev / null, list, sig]`.
+   seq, prev / null, step / null, mail, list, sig]`.
 2. `BLAKE3(head) == id`.
 3. If there is a `base`, it is the ID of an earlier block, and the logs are
    those whose heads differ from that statement's: the others are the same.
 4. `list` is BLAKE3 of `["pooch/heads-list/v1", [[log, [head…]]…]]` with
    all logs.
 5. `device` is the public key of `seed`, and `sig` verifies (Ed25519,
-   strict) over `["pooch/heads-statement/v3", community, signer, device,
-   seq, prev / null, list]`.
+   strict) over `["pooch/heads-statement/v4", community, signer, device,
+   seq, prev / null, step / null, mail, list]`.
 
 The test `statement_vectors_match` in `../golden.rs` builds them.
 
