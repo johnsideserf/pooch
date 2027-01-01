@@ -434,8 +434,12 @@ struct Peer {
     /// When it was last sent the one of all heads, and the hashes of both
     /// sides then.
     heads_at: Option<(u64, [Hash; 2])>,
-    /// Rounds from then until it is sent that again, if it still differs.
+    /// Rounds from then until it is sent that again, if it still differs
+    /// and `differs` is set.
     rest: u64,
+    /// One side holds something back from the other
+    /// ([`SyncNode::holds_back`]).
+    differs: bool,
     /// Its last [`Message::Summary`], while what it had announced before is
     /// still being fetched ([`SyncNode::on_summary`]).
     summary: Option<[Hash; 2]>,
@@ -466,6 +470,9 @@ impl Peer {
     /// Whether it is time to send it the list of all heads again, now that
     /// the hashes of both sides are `both`. If so, the next time is later.
     fn may_list_heads(&mut self, now: u64, round: u64, both: [Hash; 2]) -> bool {
+        if !self.differs {
+            return true; // a frame was lost, so it is needed at once
+        }
         if let Some((at, before)) = self.heads_at {
             let most = if before == both { REST } else { REST_IF_NEW };
             let rest = self.rest.min(most);
@@ -827,6 +834,16 @@ impl SyncNode {
         self.people.insert(peer, (who, device));
     }
 
+    /// Says whether the server has no room for a thread or DM of `peer`'s
+    /// person, or, in an app, of ours, after [`SyncNode::peer_up`]. Then the
+    /// two sides can differ for long although no frame was lost.
+    pub fn holds_back(&mut self, peer: &PeerId, something: bool) {
+        if let Some(p) = self.peers.get_mut(peer) {
+            p.differs = something;
+            (p.heads_at, p.rest) = (None, 1);
+        }
+    }
+
     /// How many more frames `peer` can take at the moment. Whoever drives
     /// this node over a transport whose queues are limited says so before
     /// [`SyncNode::poll_output`]; without that there is always room. What
@@ -1172,6 +1189,7 @@ impl SyncNode {
                 listed_at: None,
                 heads_at: None,
                 rest: 1,
+                differs: false,
                 summary: None,
                 put_off: 0,
                 stated: false,
@@ -1613,10 +1631,10 @@ impl SyncNode {
     /// being noticed. (The statements don't wait: one that only its signer
     /// has is lost with the signer's store.)
     ///
-    /// The one of all heads goes out less and less often while something
-    /// keeps on differing: what one side doesn't take, for now or for good,
-    /// differs for hours. That list is long, and it only makes up for lost
-    /// frames.
+    /// The one of all heads goes out less and less often to whoever something
+    /// is held back from ([`SyncNode::holds_back`]): that differs for hours,
+    /// and the list is long. To everybody else it goes in every round, or a
+    /// lost frame would be made up for late.
     fn on_summary(&mut self, from: PeerId, theirs: [Hash; 2]) {
         let mine = self.summary();
         let coming = mine[0] != theirs[0] && self.is_fetching_from(&from);

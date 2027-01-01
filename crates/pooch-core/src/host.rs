@@ -490,6 +490,7 @@ impl HostCore {
             self.told_no_room.insert(peer)
         };
         if news {
+            self.node.holds_back(&peer, !left);
             self.send_control(peer, &Control::Room { left });
         }
     }

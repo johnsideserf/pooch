@@ -1622,7 +1622,10 @@ impl Core for MemberCore {
                                 self.invite = Some(Err(CoreError::Refused { code, message }));
                             }
                         }
-                        Ok(Control::Room { left }) => self.no_room = !left,
+                        Ok(Control::Room { left }) => {
+                            self.no_room = !left;
+                            self.node.holds_back(&self.server.peer, !left);
+                        }
                         Ok(Control::InvitesRevoked { count }) => self.links_answered(Ok(count)),
                         Ok(Control::InviteCreated { link }) => self.invite = Some(Ok(link)),
                         _ => {}
