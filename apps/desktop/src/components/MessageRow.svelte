@@ -573,6 +573,14 @@
     white-space: nowrap;
   }
 
+  @media (max-width: 699px) {
+    .tag,
+    .owner {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+
   .trust {
     display: flex;
     flex-wrap: wrap;

@@ -51,7 +51,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 #[derive(Parser, Debug)]
 #[command(
     name = "pooch",
-    version,
+    version = pooch_core::VERSION,
     about = "Pooch: chat for small communities and their agents (proof of concept)"
 )]
 struct Cli {

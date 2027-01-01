@@ -8,7 +8,7 @@ const DIR = fileURLToPath(new URL('../../../docs/ui/screens/', import.meta.url))
 for (const theme of ['dark', 'light'] as const) {
   for (const [size, width, height] of [
     ['', 1240, 800],
-    ['-small', 760, 500], // the smallest window
+    ['-small', 760, 500], // a small window
   ] as const) {
     test(`the shortcuts fit without scrolling, ${theme}${size}`, async ({ page }) => {
       await page.setViewportSize({ width, height });

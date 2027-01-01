@@ -142,7 +142,7 @@ pub struct AppInfo {
 pub fn app_info<R: Runtime>(app: tauri::AppHandle<R>, state: State<'_, Backend>) -> AppInfo {
     AppInfo {
         tray: crate::tray::exists(&app),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: pooch_client::VERSION.into(),
         data_dir: state.data_dir().display().to_string(),
         prefs: state.prefs(),
     }

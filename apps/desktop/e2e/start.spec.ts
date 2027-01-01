@@ -24,7 +24,7 @@ for (const theme of ['dark', 'light'] as const) {
               throw {
                 code: 'store.locked',
                 message:
-                  'Another Pooch program is already using /home/you/.local/share/pooch/communities/pack-3fa2c1. Close it, or wait for it to finish.',
+                  'Another Pooch program is already using /home/you/.local/share/pooch/communities/3fa2c1d09b7e4c6f8a1b2c3d4e5f60718293a4b5c6d7e8f9000a1b2c3d4e5f60/me. Close it, or wait for it to finish.',
                 action: 'Close the other Pooch window or command, then try again.',
               };
             }
@@ -37,6 +37,8 @@ for (const theme of ['dark', 'light'] as const) {
     await page.goto(`/?theme=${theme}`);
     await expect(page.getByRole('heading', { name: "Pooch couldn't open your communities" })).toBeVisible();
     await expect(page.getByRole('alert')).toContainText('Close the other Pooch window or command, then try again.');
+    // A community's folder has a name as long as this.
+    expect(await page.getByRole('alert').evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
     await page.screenshot({ path: `${DIR}already-open-${theme}.png` });
 
     const again = page.getByRole('button', { name: 'Try again' });
