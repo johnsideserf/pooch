@@ -960,13 +960,6 @@ impl Community {
         let channel = channel.to_string();
         self.try_call(move |a| {
             if let Some(talk) = a.private_talk(&channel) {
-                if !files.is_empty() {
-                    return Err(ClientError::new(
-                        "private.no_files",
-                        "Files can't go into a private conversation yet.",
-                        "Send the text alone, or use a channel for the file.",
-                    ));
-                }
                 return a.private_queue(&talk, draft);
             }
             let log = a.resolve(&channel)?;

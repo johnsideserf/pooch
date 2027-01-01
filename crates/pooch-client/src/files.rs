@@ -154,6 +154,13 @@ impl Community {
         let address = channel.to_string();
         let (dir, max) = self
             .try_call(move |a| {
+                if a.private_talk(&address).is_some() {
+                    return Err(ClientError::new(
+                        "private.no_files",
+                        "Files can't go into a private conversation yet.",
+                        "Send the text alone, or use a channel for the file.",
+                    ));
+                }
                 let log = a.resolve(&address)?;
                 let core = &a.s.core;
                 core.check_send_files(&log)?;

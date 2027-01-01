@@ -180,6 +180,22 @@ async fn two_people_write_to_each_other() {
     ana.delete(&dm.id, target()).await.unwrap();
     until("it is gone", async || texts(bob, &dm.id).await == ["yes"]).await;
     assert_eq!(texts(ana, &dm.id).await, ["yes"]);
+    // A file goes nowhere, and the text doesn't go without it.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cake.txt");
+    std::fs::write(&path, b"flour, eggs").unwrap();
+    let file = pooch_client::NewFile {
+        path,
+        name: "cake.txt".into(),
+        ..Default::default()
+    };
+    let msg = pooch_client::NewMessage {
+        text: "as promised".into(),
+        ..Default::default()
+    };
+    let e = ana.post_files(&dm.id, msg, vec![file]).await.unwrap_err();
+    assert_eq!(e.code, "private.no_files");
+    assert!(!texts(ana, &dm.id).await.contains(&"as promised".into()));
     // Cleo has nothing, and can't look.
     assert!(talk_of(cleo).await.is_empty());
     assert!(cleo.messages(&dm.id, None, 10).await.is_err());
