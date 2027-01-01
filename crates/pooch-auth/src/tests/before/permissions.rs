@@ -55,6 +55,15 @@ pub(crate) trait LabelPolicy {
         None
     }
     fn cycle_reason(&self) -> Self::Reason;
+    /// Whether `node`, part of `circle`, is void however that comes out.
+    fn void_either_way(
+        &self,
+        _node: usize,
+        _circle: &BTreeSet<usize>,
+        _st: &Labelling<Self::Facts, Self::Reason>,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -255,7 +264,12 @@ fn break_cycles<P: LabelPolicy>(
     let edges: BTreeMap<usize, Vec<usize>> = edges.collect();
     let mut decided: Vec<(usize, Label<P::Reason>)> = Vec::new();
     for circle in bottoms(&edges) {
-        if circle.iter().all(|&y| st.facts[y].is_some()) {
+        let sure = |y: &&usize| policy.void_either_way(**y, &circle, st);
+        let sure: Vec<usize> = circle.iter().filter(sure).copied().collect();
+        if !sure.is_empty() {
+            let out = |e| (e, Label::Out(policy.cycle_reason()));
+            decided.extend(sure.into_iter().map(out));
+        } else if circle.iter().all(|&y| st.facts[y].is_some()) {
             decided.extend(circle.into_iter().map(|e| (e, Label::Contested)));
         } else {
             decided.extend(untie(policy, st, &edges, &circle));
@@ -672,6 +686,48 @@ impl LabelPolicy for Policy<'_> {
 
     fn cycle_reason(&self) -> Reason {
         Reason::AuthorityCycle
+    }
+
+    /// Protocol-outline §5.4, rule 4, word for word.
+    fn void_either_way(
+        &self,
+        e: usize,
+        circle: &BTreeSet<usize>,
+        st: &Labelling<Facts, Reason>,
+    ) -> bool {
+        let graph = self.input.graph;
+        let by = |n: usize| self.input.entries[n].author_identity();
+        if !self.body(e).is_some_and(rules::is_authority_kind) {
+            return false;
+        }
+        // Its author gave up their own rank, and whoever in the circle can
+        // void that puts them out. Each of those voids this too.
+        let rank = |n: usize| st.facts[n].as_ref().map_or(self.max_rank[n], |f| f.rank);
+        let who = by(e);
+        let gives_up = |x: &usize| {
+            by(*x) == who
+                && st.facts[*x]
+                    .as_ref()
+                    .is_some_and(|f| f.removal_of == Some(who))
+        };
+        let Some(had) = circle.iter().copied().filter(gives_up).map(rank).max() else {
+            return false;
+        };
+        rank(e) <= had
+            && circle.iter().all(|&a| {
+                let body = self.body(a).expect("it waits");
+                let puts_out = match &st.facts[a] {
+                    Some(f) => f.removal_of == Some(who),
+                    None => self.may_put_out[a] == Some(who),
+                } && rank(a) >= had;
+                let above = rank(a) > had
+                    && !matches!(body, Body::MemberAdd(_) | Body::Unban(_))
+                    && rules::structural_target(body) == Some(TargetKey::Member(who));
+                // (A role from above may turn out to be a higher one.)
+                let open = st.facts[a].is_none() && matches!(body, Body::RoleSet(_));
+                let sure = puts_out && (!open || rank(a) == had);
+                !(puts_out || above) || (sure && graph.concurrent(a, e))
+            })
     }
 }
 

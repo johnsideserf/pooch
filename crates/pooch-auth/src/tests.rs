@@ -15,6 +15,7 @@ use crate::*;
 
 #[expect(clippy::pedantic, reason = "kept as it was")]
 mod before;
+mod circles;
 mod devices;
 mod junk;
 mod moderation;

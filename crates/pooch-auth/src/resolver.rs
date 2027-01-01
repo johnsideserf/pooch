@@ -56,7 +56,7 @@
 //! there already, no verdict but its own can change, and only that is worked
 //! out ([`Resolution::extend`]). Otherwise all of them are worked out anew.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use pooch_identity::Identities;
@@ -559,6 +559,75 @@ impl Resolution {
             None => self.conflicts.may_put_out[node],
         };
         (input.author(node), whom)
+    }
+
+    /// Those of a circle that are void however it comes out. Somebody gave up
+    /// their own rank, and signed this beside it. Whoever in the circle can
+    /// void that puts them out, and none of them has seen this, nor this any
+    /// of them. So either the one counts or one of the others does, and each
+    /// of them voids this.
+    ///
+    /// This looks at nothing outside the circle. Another circle may not be
+    /// loosened yet, and which one comes first is different from device to
+    /// device. (Whatever can void an entry of the circle whose facts are
+    /// known is in it as well: that one waits for it.)
+    pub(crate) fn void_either_way(&self, input: &Input<'_>, circle: &[usize]) -> Vec<usize> {
+        let graph = input.graph;
+        // Who gave up their own rank, with the highest that it was, and
+        // everything in the circle that can void that: what puts them out,
+        // their own word too, and what a higher rank says about them.
+        let mut gave_up: BTreeMap<IdentityId, (Role, Vec<usize>, bool)> = BTreeMap::new();
+        for f in circle.iter().filter_map(|&x| self.facts[x].as_ref()) {
+            if f.removal_of == Some(f.author) {
+                let (rank, ..) = gave_up
+                    .entry(f.author)
+                    .or_insert((f.rank, Vec::new(), true));
+                *rank = f.rank.max(*rank);
+            }
+        }
+        if gave_up.is_empty() {
+            return Vec::new();
+        }
+        for &a in circle {
+            let Some(TargetKey::Member(who)) = input.body(a).and_then(rules::structural_target)
+            else {
+                continue;
+            };
+            let Some((rank, against, sure)) = gave_up.get_mut(&who) else {
+                continue;
+            };
+            let by = self.seniority(a);
+            let puts_out = self.people(input, a).1 == Some(who) && by >= *rank;
+            let above = by > *rank && self.conflicts.sets.decides[0].contains(a);
+            if puts_out || above {
+                against.push(a);
+                // (A role from somebody above may turn out to be a higher
+                // one than they had.)
+                let role = matches!(input.body(a), Some(Body::RoleSet(_)));
+                *sure &= puts_out && (self.facts[a].is_some() || !role || by == *rank);
+            }
+        }
+        let mut theirs: HashMap<IdentityId, Vec<usize>> = HashMap::new();
+        for &e in circle {
+            theirs.entry(input.author(e)).or_default().push(e);
+        }
+        let mut out = Vec::new();
+        for (who, (rank, against, sure)) in gave_up {
+            if !sure {
+                continue;
+            }
+            let seen_by_them = graph.closure(&against);
+            let them: BitSet = against.into_iter().collect();
+            let beside = |e: &usize| {
+                self.seniority(*e) <= rank
+                    && input.body(*e).is_some_and(rules::is_authority_kind)
+                    && !seen_by_them.contains(*e)
+                    && graph.past(*e).last_of(&[&them], usize::MAX, true).is_none()
+            };
+            let theirs = theirs.remove(&who).unwrap_or_default();
+            out.extend(theirs.into_iter().filter(beside));
+        }
+        out
     }
 }
 

@@ -2,6 +2,8 @@
 //! the bans into a circle with other entries. The bans have to wait for the
 //! owner like plain mutual bans, and nobody else may be drawn into it.
 
+use std::collections::BTreeSet;
+
 use proptest::prelude::*;
 
 use super::before::Before;
@@ -292,6 +294,29 @@ fn the_owners_ban_of_one_leaves_the_others_ban_standing() {
     }
 }
 
+/// Ann makes herself a moderator, and beside that she bans Eve, which is
+/// void then. Eve has seen both and bans Bob. Now Bob bans Ann as if none of
+/// it had happened. Whether that takes Ann's demotion away or not, her ban of
+/// Eve is void, so nothing is wrong with Eve's ban of Bob. (Found at random.)
+#[test]
+fn what_is_void_either_way_ties_no_circle() {
+    let mut s = six();
+    let down = s.log.role(&s.ann, &s.ann, Role::Mod, &[s.head]);
+    let beside = s.log.ban(&s.ann, &s.eve, &[s.head]);
+    let mut on = vec![down, beside];
+    on.sort();
+    let real = s.log.ban(&s.eve, &s.bob, &on);
+    let late = s.log.ban(&s.bob, &s.ann, &[s.head]);
+    let view = s.log.view();
+    let st = view.state();
+    assert_eq!(view.verdict(&real), Some(Verdict::Valid));
+    assert!(st.is_banned(&s.bob.id));
+    assert_eq!(st.role(&s.eve.id), Some(Role::Admin));
+    assert_eq!(st.role(&s.ann.id), Some(Role::Mod), "as she wanted");
+    assert!(!view.is_effective(&beside) && !view.is_effective(&late));
+    assert_waiting(&s, &[], "nobody has to decide");
+}
+
 /// Who acts, on whom, and which of the entries before it is built on.
 type Step = (usize, usize, u8, Vec<u8>);
 
@@ -487,6 +512,16 @@ impl LabelPolicy for WaitsForAll<'_> {
     }
     fn cycle_reason(&self) -> Reason {
         self.rules.cycle_reason()
+    }
+    fn void_either_way(
+        &self,
+        e: usize,
+        circle: &BTreeSet<usize>,
+        st: &Labelling<Facts, Reason>,
+    ) -> bool {
+        let sure = self.rules.void_either_way(e, circle, st);
+        self.loosened.set(self.loosened.get() || sure);
+        sure
     }
 }
 

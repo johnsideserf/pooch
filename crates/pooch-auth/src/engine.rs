@@ -26,6 +26,8 @@
 //!   on another unlabelled entry, so the "waits on" graph has cycles. Take
 //!   a *bottom* strongly connected component (one that waits on nothing
 //!   outside itself):
+//!   - what is void however the cycle comes out is `Out`
+//!     ([`Resolution::void_either_way`]), and the rest is looked at again;
 //!   - if every member already has facts, every edge inside is a real
 //!     attack between removals of equal rank: a **mutual removal**. All
 //!     members become `Contested` (they stay in force as demotions; bans
@@ -273,14 +275,18 @@ impl Run<'_, '_> {
     /// What to label now of a bottom component, always at least one. The
     /// rest is looked at again (see the module docs).
     fn loosen(&self, circle: &[usize]) -> Vec<(usize, Label<Reason>)> {
-        let is_known = |y: &usize| self.res.facts[*y].is_some();
-        if circle.len() > 1 && circle.iter().all(is_known) {
-            return circle.iter().map(|&e| (e, Label::Contested)).collect();
-        }
         let fall = |who: Vec<usize>| -> Vec<(usize, Label<Reason>)> {
             let out = |e| (e, Label::Out(Reason::AuthorityCycle));
             who.into_iter().map(out).collect()
         };
+        let sure = self.res.void_either_way(self.input, circle);
+        if !sure.is_empty() {
+            return fall(sure);
+        }
+        let is_known = |y: &usize| self.res.facts[*y].is_some();
+        if circle.len() > 1 && circle.iter().all(is_known) {
+            return circle.iter().map(|&e| (e, Label::Contested)).collect();
+        }
         let lowest = circle.iter().map(|&y| self.res.seniority(y)).min();
         let is_low = |y: &usize| Some(self.res.seniority(*y)) == lowest;
         let (low, higher): (Vec<usize>, Vec<usize>) = circle.iter().partition(|y| is_low(y));
