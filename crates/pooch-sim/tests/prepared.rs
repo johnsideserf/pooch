@@ -13,7 +13,7 @@
 use pooch_group::chain::KeyLog;
 use pooch_group::{Config, Engine, FORK_WINDOW_MS, GroupKind, Records};
 use pooch_sim::{Sim, SimBuilder, SimError, T0};
-use pooch_wire::body::{Body, MlsCommit, MlsOrder, Role};
+use pooch_wire::body::{Blob, Body, MlsCommit, MlsOrder, Role};
 use pooch_wire::codec::Dec;
 use pooch_wire::{EntryId, SignedEntry};
 
@@ -554,9 +554,20 @@ fn the_same_bytes_for_another_slot_are_not_taken_up() {
     assert_eq!(chain(&b.sim, "bob").last(), Some(&owners));
     let kept = bobs_aside(&b);
     let heads = b.sim.store("bob").unwrap().heads(&b.sim.community());
-    let copy = signed_again(&mut b.sim, "bob", &b.second, "bob", owners, &heads);
+    // (Bob has a next one of his own, and the lower ID has its turn first.)
+    while proposed(&b.sim, "bob", owners).is_none() {
+        b.sim.step();
+    }
+    let his = proposed(&b.sim, "bob", owners).unwrap();
+    let copy = loop {
+        let copy = signed_again(&mut b.sim, "bob", &b.second, "bob", owners, &heads);
+        if copy.id() < his {
+            break copy;
+        }
+    };
     b.sim.inject("bob", &copy).unwrap();
-    b.sim.step();
+    // (Long enough for him to order one of them, alone as he is.)
+    b.sim.run(30);
     assert!(bobs_aside(&b) == kept, "it is taken up in the wrong place");
     b.sim
         .partition(&[&["owner", "bob"], &["server", "carl"], &["alice"]])
@@ -569,6 +580,28 @@ fn the_same_bytes_for_another_slot_are_not_taken_up() {
     post(&mut b.sim, "owner", "after the thief");
     b.sim.run(20);
     read_once(&b.sim, &["owner", "bob"], &["after the thief"]);
+}
+
+/// Other bytes for the right slot, signed with the key of the device: what it
+/// has set aside is for its own.
+#[test]
+fn other_bytes_for_the_same_slot_take_up_nothing() {
+    let (mut sim, _, owners) = given_up(9323);
+    let kept = aside(sim.engine("owner").unwrap());
+    assert_eq!(kept.len(), 1);
+    let entry = sim.store("bob").unwrap().get(&owners).cloned().unwrap();
+    let body = Body::decode(entry.entry().kind, &entry.entry().body).unwrap();
+    let Body::MlsCommit(mut body) = body else {
+        unreachable!()
+    };
+    let Blob::Inline(bytes) = &mut body.commit else {
+        unreachable!()
+    };
+    *bytes.last_mut().unwrap() ^= 1;
+    let copy = sim.key_entry("owner", &Body::MlsCommit(body)).unwrap();
+    sim.run(30);
+    assert!(sim.store("owner").unwrap().get(&copy).is_some());
+    assert!(aside(sim.engine("owner").unwrap()) == kept);
 }
 
 /// The same for the right slot, but as if the owner's app knew nothing of the

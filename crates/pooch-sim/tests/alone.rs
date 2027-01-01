@@ -530,8 +530,8 @@ fn servers_orders(sim: &Sim) -> Vec<(GroupKind, usize, usize)> {
     let view = store.membership();
     let kinds = pooch_group::roster::desired(view, &view.state()).into_keys();
     let by_me = |c: &EntryId| {
-        let mine = log.orders.iter().filter(|o| o.author == me);
-        mine.filter(|o| o.commit == *c).count()
+        let mine = log.orders_for(c).iter().filter(|o| o.author == me);
+        mine.count()
     };
     kinds
         .map(|kind| {
@@ -647,9 +647,9 @@ fn a_server_orders_every_commit_it_follows() {
     settle(&mut sim);
     let store = sim.store("server").unwrap();
     let me = sim.identity("server").unwrap();
-    let orders = KeyLog::read(store).orders;
+    let log = KeyLog::read(store);
     for c in sim.engine("server").unwrap().chain(g) {
-        assert!(orders.iter().any(|o| o.author == me && o.commit == c));
+        assert!(log.orders_for(&c).iter().any(|o| o.author == me));
     }
 }
 
@@ -704,8 +704,8 @@ fn a_connection_lost_before_the_servers_orders() {
     days(&mut sim, 9);
     let store = sim.store("bob").unwrap();
     let me = sim.identity("server").unwrap();
-    let theirs = KeyLog::read(store).orders;
-    let known = |c: &EntryId| theirs.iter().any(|o| o.author == me && o.commit == *c);
+    let log = KeyLog::read(store);
+    let known = |c: &EntryId| log.orders_for(c).iter().any(|o| o.author == me);
     assert!(
         !known(&bobs[bobs.len() - 2]),
         "the orders were quicker: no test"
@@ -1052,7 +1052,7 @@ fn random_absences_of_the_server(seed: u64) {
     let log = KeyLog::read(sim.store("server").unwrap());
     let me = sim.identity("server").unwrap();
     let mut slots = std::collections::BTreeSet::new();
-    for o in log.orders.iter().filter(|o| o.author == me) {
+    for o in log.orders.values().flatten().filter(|o| o.author == me) {
         let c = &log.commits[&o.commit];
         assert!(slots.insert((c.group, c.epoch, c.prev)), "{o:?}");
     }

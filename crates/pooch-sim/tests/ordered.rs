@@ -15,7 +15,10 @@
 use pooch_group::{Config, Engine, GroupKind};
 use pooch_log::CommunityStore;
 use pooch_sim::{Author, Sim, SimBuilder, T0};
-use pooch_wire::body::{Blob, Body, ChannelSet, DeviceChange, MlsCommit, MlsOrder, Role};
+use pooch_wire::body::{
+    Blob, Body, ChannelSet, DeviceChange, KeyBlob, KeyPackageBody, Message, MlsCommit, MlsOrder,
+    Role,
+};
 use pooch_wire::{EntryId, Kind, SignedEntry};
 
 fn settle(sim: &mut Sim) {
@@ -218,8 +221,47 @@ impl Pack {
     }
 
     fn step(&self, who: &str, e: &mut Engine, store: &CommunityStore) -> Vec<Body> {
-        let now = T0 + self.sim.now() * 1000;
+        self.step_at(who, e, store, T0 + self.sim.now() * 1000)
+    }
+
+    fn step_at(&self, who: &str, e: &mut Engine, store: &CommunityStore, now: u64) -> Vec<Body> {
         e.step(store, self.sim.author(who).unwrap().key(), now)
+    }
+
+    /// Steps `e` once a second until it has nothing left to do, and stores
+    /// what it says. (The tablet's removal is there, so somebody takes it
+    /// out of the groups.) Returns what time it is then.
+    fn rest(&mut self, who: &str, e: &mut Engine, store: &mut CommunityStore) -> u64 {
+        let mut now = T0 + self.sim.now() * 1000;
+        let mut idle = 0;
+        while idle < 30 {
+            now += 1000;
+            let before = states(e, store);
+            e.take_dirty();
+            let said = self.step_at(who, e, store, now);
+            let more = !said.is_empty() || e.take_dirty() || states(e, store) > before;
+            idle = if more { 0 } else { idle + 1 };
+            for b in said {
+                let author = self.sim.author_mut(who).unwrap();
+                let b = author.key_entry(store, &b, now);
+                store.insert_signed(b).unwrap();
+            }
+        }
+        now
+    }
+
+    /// A new message of the owner's in #general.
+    fn message(&mut self, now: u64) -> SignedEntry {
+        let mut owner = self.load("owner");
+        self.step("owner", &mut owner, &self.base);
+        let general = self.sim.channel("general").unwrap();
+        let text = Body::Message(Message {
+            text: "hello".into(),
+            ..Message::default()
+        });
+        let author = self.sim.author_mut("owner").unwrap();
+        let sealed = author.sealed(&owner, &self.base, general, &text, now);
+        sealed.unwrap()
     }
 
     /// Steps `e` until it is through with the junk. Returns how many steps
@@ -373,6 +415,63 @@ fn what_is_easily_seen_to_be_wrong_has_its_turn_too() {
     }
 }
 
+/// Ten Commits of 12 MB each, all made of the same 20 kB. To see that they
+/// are wrong each has to be put together once, and that isn't all in one
+/// step. Nor is any put together again, also after a start.
+#[test]
+fn large_junk_has_its_turn_too() {
+    for who in ["dave", "server"] {
+        let mut p = pack(Junk::Channel, "bob", 1, 20);
+        let mut e = p.load(who);
+        let mut store = p.base.clone();
+        p.work_off(who, &mut e, &store);
+        let junk = p.junk[0].entry();
+        let Body::MlsCommit(template) = Body::decode(junk.kind, &junk.body).unwrap() else {
+            unreachable!()
+        };
+        let piece = KeyBlob {
+            data: vec![7; 20_000],
+        };
+        let names = Blob::Parts(vec![piece.address(); 600]);
+        let mut bodies = vec![Body::KeyBlob(piece)];
+        for n in 0..10 {
+            bodies.push(Body::MlsCommit(MlsCommit {
+                commit: names.clone(),
+                welcome: Some(Blob::Inline(vec![n])),
+                ..template.clone()
+            }));
+        }
+        for b in &bodies {
+            let alice = p.sim.author_mut("alice").unwrap();
+            let c = alice.key_entry(&store, b, T0);
+            store.insert_signed(c.clone()).unwrap();
+            if let Body::MlsCommit(b) = b {
+                let order = Body::MlsOrder(MlsOrder {
+                    group: b.group,
+                    epoch: b.epoch,
+                    commit: c.id(),
+                });
+                let bob = p.sim.author_mut("bob").unwrap();
+                let order = bob.key_entry(&store, &order, T0);
+                store.insert_signed(order).unwrap();
+            }
+        }
+        let start = e.commits_read();
+        for _ in 0..20 {
+            let before = e.commits_read();
+            p.step(who, &mut e, &store);
+            let now = e.commits_read() - before;
+            assert!(now <= 1, "{who}: {now} in one step");
+        }
+        assert_eq!(e.commits_read() - start, 10, "{who}");
+        let mut e = p.sim.load_engine(&e.encode().unwrap()).unwrap();
+        for _ in 0..5 {
+            p.step(who, &mut e, &store);
+        }
+        assert_eq!(e.commits_read(), 0, "{who}, after a start");
+    }
+}
+
 /// The server orders too what only an admin had ordered. Each order is signed
 /// and saved, so it isn't thousands at once.
 #[test]
@@ -412,6 +511,147 @@ fn junk_in_one_channel_holds_up_no_other() {
         }
         let is = |b: &Body| matches!(b, Body::MlsOrder(o) if o.commit == real.id());
         assert!(orders.iter().any(is), "{junk:?}: {orders:?}");
+    }
+}
+
+/// An app takes 20 steps a second. Once it is through with the junk they
+/// must not read the key log again, or an old one keeps a processor core
+/// busy for good. Nearly all of them are left out: whatever only waits for
+/// time to pass is looked at once a second.
+#[test]
+fn when_nothing_happens_nothing_is_read() {
+    for (what, by, who) in [
+        (Junk::Dm, "server", "dave"),
+        (Junk::Dm, "server", "carl"),
+        (Junk::Dm, "server", "server"),
+        (Junk::SignedDen, "bob", "dave"),
+        (Junk::SignedDen, "bob", "owner"),
+        (Junk::SignedDen, "bob", "server"),
+    ] {
+        let mut p = pack(what, by, 30, 60);
+        let mut e = p.load(who);
+        let mut store = p.store.clone();
+        let mut now = p.rest(who, &mut e, &mut store);
+        let (read, steps) = (e.entries_read(), e.steps_run());
+        for _ in 0..100 {
+            now += 50;
+            p.step_at(who, &mut e, &store, now);
+        }
+        assert_eq!(e.entries_read() - read, 0, "{what:?}, {who}");
+        assert_eq!(e.steps_run() - steps, 5, "{what:?}, {who}");
+    }
+}
+
+/// With all the junk there, something new costs no more than itself: a
+/// message nothing at all, and an entry of the key log is read alone.
+#[test]
+fn something_new_is_read_alone() {
+    for who in ["dave", "owner", "server"] {
+        let mut p = pack(Junk::SignedDen, "bob", 30, 60);
+        let mut e = p.load(who);
+        let mut store = p.store.clone();
+        let now = p.rest(who, &mut e, &mut store);
+        let (read, steps) = (e.entries_read(), e.steps_run());
+        let message = p.message(now);
+        store.insert_signed(message).unwrap();
+        p.step_at(who, &mut e, &store, now + 50);
+        assert_eq!((e.entries_read(), e.steps_run()), (read, steps), "{who}");
+        let owner = p.sim.author_mut("owner").unwrap();
+        let package = Body::KeyPackage(KeyPackageBody {
+            key_package: vec![1; 1_500],
+        });
+        let package = owner.key_entry(&store, &package, now);
+        store.insert_signed(package).unwrap();
+        p.step_at(who, &mut e, &store, now + 50);
+        assert_eq!(e.entries_read() - read, 1, "{who}");
+        assert_eq!(e.steps_run() - steps, 1, "{who}");
+    }
+}
+
+/// What can change something for an app that has nothing to do is looked at
+/// at once: entries of the two logs, another store, whether anything is
+/// missing here, and the settings. And the clock may go back. After a save
+/// that failed the next step must not be left out either: with it goes the
+/// next try.
+#[test]
+fn what_is_new_is_looked_at_at_once() {
+    let mut p = pack(Junk::SignedDen, "bob", 4, 20);
+    for what in 0..8 {
+        let mut e = p.load("dave");
+        let mut store = p.store.clone();
+        let now = p.rest("dave", &mut e, &mut store);
+        let mut at = now + 50;
+        p.step_at("dave", &mut e, &store, at);
+        assert!(e.was_left_out());
+        let steps = e.steps_run();
+        let channel = p.sim.channel("general").unwrap();
+        let owner = p.sim.author_mut("owner").unwrap();
+        match what {
+            0 => {
+                let b = Body::KeyPackage(KeyPackageBody {
+                    key_package: vec![1],
+                });
+                let b = owner.key_entry(&store, &b, now);
+                store.insert_signed(b).unwrap();
+            }
+            1 => {
+                let name = Some("other".into());
+                let b = Body::ChannelSet(ChannelSet {
+                    channel,
+                    name,
+                    topic: None,
+                });
+                let b = owner.membership(&store, &b, now);
+                store.insert_signed(b).unwrap();
+            }
+            2 => store = store.clone(),
+            3 => e.nothing_missing(true, at),
+            4 => e.set_config(Config::default()),
+            5 => at = now - 1000,
+            6 => e.save_failed(),
+            _ => drop(e.key_package(p.sim.author("dave").unwrap().key()).unwrap()),
+        }
+        p.step_at("dave", &mut e, &store, at);
+        assert!(!e.was_left_out(), "{what}");
+        assert_eq!(e.steps_run(), steps + 1, "{what}");
+    }
+}
+
+/// While there is more to do, no step is left out, or an app would need a
+/// second for each few looks.
+#[test]
+fn whoever_is_not_through_does_not_rest() {
+    for (what, by) in KINDS {
+        let mut p = pack(what, by, 60, 60);
+        for who in ["dave", "owner", "server"] {
+            let mut e = p.load(who);
+            let mut store = p.store.clone();
+            let now = T0 + p.sim.now() * 1000;
+            let mut before = 0;
+            let mut steps = 0;
+            loop {
+                let said = p.step_at(who, &mut e, &store, now);
+                if e.was_left_out() {
+                    break;
+                }
+                steps += 1;
+                assert!(steps < 200, "{what:?}, {who}: never through");
+                before = states(&e, &store);
+                let author = p.sim.author_mut(who).unwrap();
+                for b in said {
+                    let b = author.key_entry(&store, &b, now);
+                    store.insert_signed(b).unwrap();
+                }
+            }
+            // And nothing was left to do: another look finds nothing.
+            let saved = e.encode().unwrap();
+            let store = store.clone();
+            let said = p.step_at(who, &mut e, &store, now);
+            assert!(!e.was_left_out());
+            assert!(said.is_empty(), "{what:?}, {who}: {said:?}");
+            assert!(saved == e.encode().unwrap(), "{what:?}, {who}");
+            assert_eq!(states(&e, &store), before, "{what:?}, {who}");
+        }
     }
 }
 
@@ -548,6 +788,63 @@ fn a_lost_order_is_given_again_although_there_is_junk() {
     }
 }
 
+/// What an app costs once it is through with the junk: a second in which
+/// nothing happens (it takes 20 steps), and the step after a new message, a
+/// new entry of the key log and a new one of the membership log.
+///
+/// `cargo test -p pooch-sim --release --test ordered what_an_app_costs -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn what_an_app_costs_when_nothing_happens() {
+    for (what, by, who) in [
+        (Junk::Dm, "server", ["dave", "carl", "server"]),
+        (Junk::SignedDen, "bob", ["dave", "owner", "server"]),
+    ] {
+        for n in [0, 700, 5_000] {
+            let mut p = pack(what, by, n, 2_000);
+            for who in who {
+                let mut e = p.load(who);
+                // (Without the comparison that the simulator asks for.)
+                e.set_config(Config::default());
+                let mut store = p.store.clone();
+                let mut now = p.rest(who, &mut e, &mut store);
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    now += 50;
+                    p.step_at(who, &mut e, &store, now);
+                }
+                let second = t.elapsed();
+                let general = p.sim.channel("general").unwrap();
+                let message = p.message(now);
+                let author = p.sim.author_mut("owner").unwrap();
+                let package = Body::KeyPackage(KeyPackageBody {
+                    key_package: vec![1; 1_500],
+                });
+                let package = author.key_entry(&store, &package, now);
+                let name = Body::ChannelSet(ChannelSet {
+                    channel: general,
+                    name: Some("other".into()),
+                    topic: None,
+                });
+                let name = author.membership(&store, &name, now);
+                let mut took = Vec::new();
+                for new in [message, package, name] {
+                    store.insert_signed(new).unwrap();
+                    store.membership();
+                    now += 50;
+                    let t = std::time::Instant::now();
+                    p.step_at(who, &mut e, &store, now);
+                    took.push(t.elapsed());
+                }
+                println!(
+                    "{what:?}, {n} ordered by {by}, {who}: a second {second:.1?}, after a message {:.1?}, a key entry {:.1?}, a membership entry {:.1?}",
+                    took[0], took[1], took[2],
+                );
+            }
+        }
+    }
+}
+
 /// How long the steps of an app take after a start, with 700 and 5,000 such
 /// Commits and 2,000 entries in the membership log.
 /// `cargo test -p pooch-sim --release --test ordered -- --ignored --nocapture`
@@ -565,6 +862,7 @@ fn time_of_a_start_with_ordered_junk() {
                     let store = p.store.clone();
                     let mut took = Vec::new();
                     let mut before = 0;
+                    e.set_config(Config::default());
                     e.take_dirty();
                     loop {
                         let t = std::time::Instant::now();

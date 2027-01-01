@@ -28,6 +28,10 @@ use crate::recovery::{Contact, Outlook, Recovery};
 use crate::setup::{HostSetup, create_member_profile, dial_info, server_info_from, statement_key};
 use crate::{Core, step};
 
+/// How long [`MemCommunity::run_until`] goes on at least. Apps wait up to
+/// some seconds for each other before they change keys.
+const LEAST_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// One member or agent node.
 pub struct MemNode {
     /// Its core.
@@ -556,13 +560,18 @@ impl MemCommunity {
         self.step_all()
     }
 
-    /// Steps until `done` holds; fails after `max` steps.
+    /// Steps until `done` holds; fails after `max` steps that took at least
+    /// 20 s. (The clocks are real, and some steps take much less than a
+    /// millisecond.)
     pub fn run_until(
         &mut self,
         max: u32,
         mut done: impl FnMut(&MemCommunity) -> bool,
     ) -> Result<(), CoreError> {
-        for _ in 0..max {
+        let began = std::time::Instant::now();
+        let mut steps = 0;
+        while steps < max || began.elapsed() < LEAST_WAIT {
+            steps += 1;
             if done(self) {
                 return Ok(());
             }
