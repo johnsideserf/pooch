@@ -979,6 +979,19 @@ impl Sim {
         self.clock_skip += ms;
     }
 
+    /// Lets `ms` pass for apps that are running: [`Sim::skip_clock`] is a
+    /// leap of the clock, as after sleep, and an app deletes nothing because
+    /// of one before the clock has kept to it for ten minutes. (Those are
+    /// the last of `ms` here.)
+    pub fn pass_time(&mut self, ms: u64) {
+        let step = 300_000;
+        self.skip_clock(ms.saturating_sub(2 * step));
+        for _ in 0..2 {
+            self.run(1);
+            self.skip_clock(step);
+        }
+    }
+
     /// Makes `name`'s clock wrong: ahead of everybody else's by `ms`, or
     /// behind if that is negative. 0 puts it right.
     pub fn set_clock_ahead(&mut self, name: &str, ms: i64) -> Result<(), SimError> {

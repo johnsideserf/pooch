@@ -1064,22 +1064,26 @@ impl CommunityStore {
 
     /// How many agent entries in a row end at `node` in its log, following
     /// parents (the longest such run through any parent), counting at most
-    /// `budget`. A person's entry ends a run.
+    /// `budget`. A person's entry ends a run. (Step by step, each entry
+    /// once per step: there can be millions of ways through a few hundred.)
     fn agent_run(&self, content: &ContentLog, node: usize, budget: usize) -> usize {
-        if budget == 0 {
-            return 0;
-        }
-        let author = content.entries[node].author_identity();
         let view = self.membership();
-        if view.identities().agent_of(view.graph(), &author).is_none() {
-            return 0;
+        let mut here = HashSet::from([node]);
+        for run in 0..budget {
+            here.retain(|n| {
+                let author = content.entries[*n].author_identity();
+                let agent = view.identities().agent_of(view.graph(), &author);
+                agent.is_some()
+            });
+            if here.is_empty() {
+                return run;
+            }
+            here = here
+                .iter()
+                .flat_map(|n| content.graph.parents(*n))
+                .collect();
         }
-        1 + content
-            .graph
-            .parents(node)
-            .map(|p| self.agent_run(content, p, budget - 1))
-            .max()
-            .unwrap_or(0)
+        budget
     }
 
     /// Deterministic display order of a log (§5.3): topological, ties by

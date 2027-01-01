@@ -59,6 +59,7 @@ use pooch_wire::file::FileRefs;
 use pooch_wire::{CommunityId, Entry, EntryId, Hash, IdentityId, LogId, SignedEntry};
 
 use crate::chain::{CommitRec, KeyLog, KpRec, Slot};
+use crate::clock::Clock;
 use crate::history::{HistoryPolicy, decode_keys, encode_keys, grant_aad, grant_info};
 use crate::ids::{GroupKind, group_of};
 use crate::mls::Package;
@@ -77,9 +78,15 @@ pub const FORK_WINDOW_MS: u64 = 72 * 3_600_000;
 const REPOST_WINDOW_MS: u64 = 28 * 24 * 3_600_000;
 
 /// How many old states of the community are worked out in one step for
-/// Commits that nobody has ordered yet, and for those that this device
-/// can't check because it isn't in the group.
+/// Commits that nobody has ordered yet, for those that this device can't
+/// check because it isn't in the group, and for ordered ones that turn out
+/// to be wrong.
 const NEW_LOOKS: usize = 8;
+
+/// How many ordered Commits in one group and step may turn out to be wrong,
+/// each of which costs a copy of the group's state, and how many a server
+/// orders after the fact ([`Engine::confirm`]).
+const AT_ONCE: usize = 64;
 
 /// See [`Engine::nothing_missing`].
 const WHOLE_AFTER_MS: u64 = 10_000;
@@ -318,12 +325,21 @@ pub struct Engine {
     /// How often it has worked out an old state of the community. Not
     /// persisted.
     worked_out: u64,
-    /// What [`Engine::looks_right`] said of each Commit, and how many old
-    /// states were worked out in this step ([`NEW_LOOKS`]).
-    looks: BTreeMap<EntryId, bool>,
+    /// What [`Engine::looks_right`] said of each Commit.
+    pub(crate) looks: BTreeMap<EntryId, bool>,
+    /// How many old states were worked out in this step ([`NEW_LOOKS`]).
     new_looks: usize,
+    /// The group with which the next step starts: the first that came after
+    /// there were enough new ones ([`NEW_LOOKS`]).
+    turn: Option<GroupRef>,
     /// Private keys were deleted since [`Engine::take_forgot_key`].
-    forgot_key: bool,
+    pub(crate) forgot_key: bool,
+    /// How much time has passed, whatever the computer's clock says: what is
+    /// kept for a while is dated by this.
+    pub(crate) clock: Clock,
+    /// The same as it is saved: not at every step, only with something that
+    /// is dated by it, and once an hour.
+    pub(crate) clock_saved: Clock,
     /// What is on disk, for incremental saves (see `persist`).
     pub(crate) disk: crate::persist::DiskState,
 }
@@ -480,7 +496,10 @@ impl Engine {
             worked_out: 0,
             looks: BTreeMap::new(),
             new_looks: 0,
+            turn: None,
             forgot_key: false,
+            clock: Clock::default(),
+            clock_saved: Clock::default(),
             disk: crate::persist::DiskState::default(),
         })
     }
@@ -709,6 +728,8 @@ impl Engine {
 
         self.renew_key_package(store, &state.servers, &log, key, now);
         self.forget_what_is_gone(&log);
+        self.tell_clock(now);
+        let at = self.clock.count();
         self.new_looks = 0;
         let published = log.kps.get(&self.device).is_some_and(|v| {
             let newest = self.kps.last().map(|k| &k.bytes);
@@ -736,19 +757,33 @@ impl Engine {
         let my_place = servers.iter().position(|s| *s == self.me);
         let whole = self
             .whole_since
-            .is_some_and(|since| my_place.is_some() || now >= since.saturating_add(WHOLE_AFTER_MS));
+            .is_some_and(|since| my_place.is_some() || at >= since.saturating_add(WHOLE_AFTER_MS));
         let mut kinds: BTreeSet<GroupKind> = specs.keys().copied().collect();
         kinds.extend(self.groups.values().map(|l| l.kind));
-        for kind in kinds {
-            let g = kind.group_ref(&self.community);
+        // Junk in one group must not hold up the others: whoever came too
+        // late for a new look goes first in the next step, one after the
+        // other.
+        let mut kinds: Vec<(GroupKind, GroupRef)> = kinds
+            .into_iter()
+            .map(|k| (k, k.group_ref(&self.community)))
+            .collect();
+        let turn = self.turn.take();
+        let first = kinds.iter().position(|(_, g)| Some(*g) == turn);
+        kinds.rotate_left(first.unwrap_or(0));
+        for (i, (kind, g)) in kinds.into_iter().enumerate() {
             let spec = specs.get(&kind).cloned().unwrap_or_default();
-            if !self.follow(view, &log, &by_server, whole, &seqs, kind, g, now) {
+            let through = self.follow(view, &log, &by_server, whole, &seqs, kind, g, at);
+            // (The first has had its turn.)
+            if self.new_looks >= NEW_LOOKS && i > 0 {
+                self.turn.get_or_insert(g);
+            }
+            if !through {
                 continue;
             }
             if let Some(place) = my_place {
                 out.extend(self.confirm(view, &log, &by_server, place, kind, g));
             }
-            if let Some(b) = self.sequence(view, &log, &seqs, kind, g, now) {
+            if let Some(b) = self.sequence(view, &log, &seqs, kind, g, at) {
                 out.push(b);
             }
             if let Some(b) = self.maybe_commit(view, &state, &log, whole, &spec, kind, g, key, now)
@@ -757,7 +792,10 @@ impl Engine {
             }
             out.extend(self.grants(store, view, &state, &log, &spec, kind, g, now));
         }
-        self.expire(store, &state, &by_server, now);
+        self.expire(store, &state, &by_server, self.clock.sure());
+        if self.dirty {
+            self.clock_saved = self.clock.clone();
+        }
         out
     }
 
@@ -772,8 +810,9 @@ impl Engine {
     /// - A server: it has all that it ever stated itself. Nothing leaves it
     ///   before it is saved.
     pub fn nothing_missing(&mut self, yes: bool, now: u64) {
+        self.tell_clock(now);
         if yes {
-            self.whole_since.get_or_insert(now);
+            self.whole_since.get_or_insert(self.clock.count());
         } else {
             self.whole_since = None;
         }
@@ -821,6 +860,7 @@ impl Engine {
         now: u64,
     ) -> bool {
         let mut chain: Vec<EntryId> = Vec::new();
+        let mut wrong = 0;
         loop {
             let e = chain.len();
             let slot = (g, e as u64, chain.last().copied());
@@ -856,19 +896,31 @@ impl Engine {
                 // can tell are wrong, and everybody in the group refuses
                 // those: if it followed one that an admin ordered, it would
                 // never order the real one, and whoever has just made the
-                // first would throw it away. (A server has looked before it
-                // orders.)
-                if matches!(kind, GroupKind::Dm(_))
+                // first would throw it away. The same anywhere for a Commit
+                // whose author doesn't count today: it may never have been
+                // allowed. (A server has looked before it orders.) Who has
+                // made a group and hasn't applied anything there is
+                // outside too: another first Commit may have won.
+                if let Some(rec) = log.commits.get(&c)
+                    && (matches!(kind, GroupKind::Dm(_)) || !rec.counts)
                     && !by_server.contains_key(&c)
-                    && self.groups.get(&g).is_none_or(|l| {
-                        let made = e == 0 && l.applied.is_empty();
-                        made || !l.group.is_active()
-                    })
-                    && let Some(rec) = log.commits.get(&c)
+                    && self
+                        .groups
+                        .get(&g)
+                        .is_none_or(|l| l.applied.is_empty() || !l.group.is_active())
                 {
+                    let new = !self.looks.contains_key(&c);
                     match self.looks_right(view, log, rec, kind) {
                         Some(true) => {}
-                        Some(false) => continue,
+                        Some(false) => {
+                            // (Only new ones: those that are known don't
+                            // hold it up.)
+                            wrong += usize::from(new);
+                            if wrong >= AT_ONCE {
+                                return false;
+                            }
+                            continue;
+                        }
                         None => return false,
                     }
                 }
@@ -882,8 +934,10 @@ impl Engine {
                         break;
                     }
                 }
-                if let Some(rec) = log.commits.get(&c) {
-                    self.take_up(rec, now);
+                if let Some(rec) = log.commits.get(&c)
+                    && self.take_up(view, log, rec, kind, now).is_none()
+                {
+                    return false;
                 }
                 // A group's first Commit can only be checked by its
                 // creator (who holds it as pending). A competing creator
@@ -897,6 +951,7 @@ impl Engine {
                     picked = Some(c);
                     break;
                 }
+                let before = self.worked_out;
                 match self.position(&g, &chain) {
                     Pos::At => match self.apply(view, log, &g, c, now) {
                         Ok(true) => {
@@ -906,6 +961,14 @@ impl Engine {
                         Ok(false) => {
                             self.invalid.insert(c);
                             self.dirty = true;
+                            // An admin can order thousands of these. The
+                            // rest has its turn in the next step: what is
+                            // wrong is remembered.
+                            self.new_looks += usize::from(self.worked_out > before);
+                            wrong += 1;
+                            if self.new_looks >= NEW_LOOKS || wrong >= AT_ONCE {
+                                return false;
+                            }
                         }
                         Err(_) => {
                             self.heads.insert(g, chain);
@@ -994,6 +1057,10 @@ impl Engine {
         self.orphan(g, &orphan, now);
         self.set_aside(g, prepared, now);
         self.dirty = true;
+        // The copies that are gone hold keys. (And all channels may go back
+        // in one step, which makes a lot to save: the file is written anew
+        // in pieces.)
+        self.forgot_key = true;
         true
     }
 
@@ -1038,35 +1105,61 @@ impl Engine {
     /// If `rec` is a Commit of this device's for the slot that the group is
     /// at, and what was prepared for it is set aside, the group goes on
     /// with that: it is the same state, with `rec` as the pending Commit.
-    /// (The same bytes under somebody else's name are not its Commit: see
-    /// [`Engine::check`].)
-    fn take_up(&mut self, rec: &CommitRec, now: u64) -> bool {
-        if (rec.author, rec.device) != (self.me, self.device) {
-            return false;
+    /// Whether it does; `None`: not yet (see [`Engine::looks_right`]).
+    fn take_up(
+        &mut self,
+        view: &MembershipView,
+        log: &KeyLog,
+        rec: &CommitRec,
+        kind: GroupKind,
+        now: u64,
+    ) -> Option<bool> {
+        if !self.is_aside(rec) {
+            return Some(false);
         }
         let g = rec.group;
-        let Some(l) = self.groups.get_mut(&g) else {
-            return false;
-        };
-        if (l.applied.len() as u64, l.applied.last()) != (rec.epoch, rec.prev.as_ref()) {
-            return false;
+        let l = self.groups.get(&g);
+        if !l.is_some_and(|l| {
+            (l.applied.len() as u64, l.applied.last()) == (rec.epoch, rec.prev.as_ref())
+        }) {
+            return Some(false);
+        }
+        // Signed again in a way that is wrong for everybody, it must not
+        // bring back what the device would then wait for.
+        if !self.looks_right(view, log, rec, kind)? {
+            return Some(false);
         }
         let Some(s) = self.aside.remove(&(g, hash_blake3(&rec.commit))) else {
-            return false;
+            return Some(false);
         };
         self.dirty = true;
         self.forgot_key = true;
         let storage = MlsStorage::restored(s.map);
         let gid = openmls::prelude::GroupId::from_slice(&g.0);
         let Ok(Some(group)) = MlsGroup::load(&storage, &gid) else {
-            return false;
+            return Some(false);
+        };
+        let Some(l) = self.groups.get_mut(&g) else {
+            return Some(false);
         };
         let other = l.copy(now);
         l.storage = storage;
         l.group = group;
         l.pending = s.pending;
         self.set_aside(&g, vec![other], now);
-        true
+        Some(true)
+    }
+
+    /// Whether what was prepared for `rec` is set aside, and for just that
+    /// slot. The same bytes may be there under somebody else's name, which
+    /// is wrong for everybody (see [`Engine::check`]). And whoever has the
+    /// device's key can sign them again as if they came after another
+    /// Commit: they don't say which. The state is from another branch then.
+    fn is_aside(&self, rec: &CommitRec) -> bool {
+        let key = (rec.group, hash_blake3(&rec.commit));
+        let made_for = self.aside.get(&key).and_then(|s| s.pending.as_ref());
+        (rec.author, rec.device) == (self.me, self.device)
+            && made_for.is_some_and(|p| (p.epoch, p.prev) == (rec.epoch, rec.prev))
     }
 
     fn orphan(&mut self, g: &GroupRef, branches: &[EntryId], now: u64) {
@@ -1407,10 +1500,14 @@ impl Engine {
             Pos::Absent => false,
             // Applied, but its order counts no longer (by an admin who
             // isn't one any more): order it again, or everybody who follows
-            // it is stuck here.
+            // it is stuck here. (An order for one that is known to be wrong
+            // is none.)
             Pos::Ahead(next)
                 if cands.contains(&next)
-                    && log.ranked(&slot, seqs).is_empty()
+                    && log
+                        .ranked(&slot, seqs)
+                        .iter()
+                        .all(|(_, c)| self.invalid.contains(c))
                     && !self.ordered.iter().any(|(c, _)| cands.contains(c)) =>
             {
                 self.ordered.insert((next, None));
@@ -1422,11 +1519,10 @@ impl Engine {
         if member {
             // One Commit per slot: the lowest valid one. Our own earlier
             // order in the log counts too (it survives a restart).
+            let all = log.candidates(&slot).iter();
+            let mut there = all.flat_map(|c| log.orders_for(c));
             if self.ordered.iter().any(|(c, _)| cands.contains(c))
-                || log
-                    .orders
-                    .iter()
-                    .any(|o| o.author == self.me && log.candidates(&slot).contains(&o.commit))
+                || there.any(|o| o.author == self.me)
             {
                 return None;
             }
@@ -1437,7 +1533,7 @@ impl Engine {
                     return None;
                 }
                 let rec = log.commits.get(&c)?;
-                self.take_up(rec, now);
+                self.take_up(view, log, rec, kind, now)?;
                 let before = self.worked_out;
                 let checked = self.check(view, log, rec, &g);
                 self.new_looks += usize::from(self.worked_out > before);
@@ -1516,8 +1612,8 @@ impl Engine {
                 continue;
             };
             let slot = log.candidates(&(rec.group, rec.epoch, rec.prev));
-            let mut mine = log.orders.iter().filter(|o| o.author == self.me);
-            if mine.any(|o| slot.contains(&o.commit))
+            let mut there = slot.iter().flat_map(|c| log.orders_for(c));
+            if there.any(|o| o.author == self.me)
                 || self.ordered.iter().any(|(o, _)| slot.contains(o))
                 || !(member || self.looks_right(view, log, rec, kind) == Some(true))
             {
@@ -1525,16 +1621,19 @@ impl Engine {
             }
             self.ordered.insert((*c, (!member).then_some(rec.author)));
             out.push(order(rec));
+            if out.len() >= AT_ONCE {
+                break;
+            }
         }
         out
     }
 
     /// What a sequencer outside the group can check of a Commit. The answer
-    /// depends only on the Commit and its past, so it is remembered: anybody
-    /// can write a hundred for a direct message of others, each citing
-    /// another state of the community, and working out one of those takes
-    /// about as long as opening the community. `None`: not yet, there were
-    /// enough new ones in this step.
+    /// depends only on the Commit and its past, so it is remembered, on the
+    /// disk too: anybody can write a hundred for a direct message of others,
+    /// each citing another state of the community, and working out one of
+    /// those takes about as long as opening the community. `None`: not yet,
+    /// there were enough new ones in this step.
     fn looks_right(
         &mut self,
         view: &MembershipView,
@@ -1560,6 +1659,7 @@ impl Engine {
             right = spec.leaves.contains(&leaf);
         }
         self.looks.insert(rec.id, right);
+        self.dirty = true;
         Some(right)
     }
 
@@ -1592,6 +1692,8 @@ impl Engine {
         key: &SigningKey,
         now: u64,
     ) -> Option<Vec<Body>> {
+        // (`now` is for key packages: others judge them by their clocks.)
+        let at = self.clock.count();
         let me = Leaf {
             identity: self.me,
             device: self.device,
@@ -1639,10 +1741,10 @@ impl Engine {
             // Made for a slot the chain has left, or for another state of
             // the membership log: it can't be ordered now. (Unless somebody
             // other than the server has it, and what it was made for.)
-            let given_up = l.copy(now);
+            let given_up = l.copy(at);
             let _ = l.group.clear_pending_commit(&l.storage);
             l.pending = None;
-            self.set_aside(&g, vec![given_up], now);
+            self.set_aside(&g, vec![given_up], at);
             self.dirty = true;
         }
         // Published before, given up since, and now it may be ordered after
@@ -1650,7 +1752,7 @@ impl Engine {
         if self.groups.get(&g).is_some_and(|l| l.pending.is_none()) {
             for c in log.candidates(&slot) {
                 if let Some(rec) = log.commits.get(c)
-                    && self.take_up(rec, now)
+                    && self.take_up(view, log, rec, kind, at) != Some(false)
                 {
                     return None;
                 }
@@ -1683,7 +1785,7 @@ impl Engine {
                 .secrets
                 .iter()
                 .filter(|s| s.group == g && Some(s.branch) == chain.last().copied())
-                .all(|s| now.saturating_sub(s.created_at) >= WEEK_MS);
+                .all(|s| at.saturating_sub(s.created_at) >= WEEK_MS);
         if adds.is_empty() && removes.is_empty() && !stale {
             self.need_since.remove(&g);
             return None;
@@ -1706,8 +1808,8 @@ impl Engine {
         }
         let order = committers(view, state, spec);
         let j = order.iter().position(|id| *id == self.me)?;
-        let since = *self.need_since.entry(g).or_insert(now);
-        if now < since.saturating_add(self.cfg.delay_ms.saturating_mul(j as u64)) {
+        let since = *self.need_since.entry(g).or_insert(at);
+        if at < since.saturating_add(self.cfg.delay_ms.saturating_mul(j as u64)) {
             return None;
         }
         if creating && !self.groups.contains_key(&g) {
@@ -2096,6 +2198,39 @@ impl Engine {
                     self.history.insert(key_id(&k), k);
                 }
             }
+        }
+    }
+
+    /// The computer's clock says `now`. If it had leapt ahead for a moment,
+    /// what was dated meanwhile gets the time from before: otherwise it
+    /// would stay that much longer, what is set aside from now on would be
+    /// the oldest, and the first to go, and what waits a few seconds would
+    /// wait that long.
+    fn tell_clock(&mut self, now: u64) {
+        self.clock.tell(now);
+        if self.clock.outdates(&self.clock_saved) {
+            self.clock_saved = self.clock.clone();
+        }
+        let at = self.clock.count();
+        let copies = self.groups.values_mut().flat_map(|l| &mut l.snapshots);
+        let copies = copies.map(|(_, s)| s).chain(self.aside.values_mut());
+        for s in copies.filter(|s| s.taken_at > at) {
+            // (Just before, so that what this step sets aside is newer.)
+            s.taken_at = at.saturating_sub(1);
+            s.saved = false;
+            self.dirty = true;
+        }
+        for s in &mut self.secrets {
+            if s.created_at > at || s.orphaned_at.is_some_and(|t| t > at) {
+                s.created_at = s.created_at.min(at);
+                s.orphaned_at = s.orphaned_at.map(|t| t.min(at));
+                self.dirty = true;
+            }
+        }
+        let waiting = self.first_seen.values_mut();
+        let waiting = waiting.chain(self.need_since.values_mut());
+        for since in waiting.chain(&mut self.whole_since) {
+            *since = at.min(*since);
         }
     }
 
@@ -2761,5 +2896,42 @@ mod tests {
         e.looks.insert(id(20), false);
         e.forget_what_is_gone(&log);
         assert!(e.looks.is_empty());
+    }
+
+    /// The clock was a year ahead when four states were set aside. Then it
+    /// is right again, and a fifth comes: that one stays.
+    #[test]
+    fn what_was_set_aside_by_a_wrong_clock_takes_no_place() {
+        let id = |n: u8| pooch_wire::Hash([n; 32]);
+        let key = SigningKey::from_seed([1; 32]);
+        let state = |n: u8| Snap {
+            map: StoreMap::new(),
+            taken_at: 0,
+            pending: Some(Pending {
+                epoch: u64::from(n),
+                prev: None,
+                commit: vec![n],
+                welcome: None,
+            }),
+            saved: true,
+        };
+        let now = 1_800_000_000_000;
+        // At once, after a while, and with a clock that had said something
+        // before.
+        for says in [&[52][..], &[52, 53], &[0, 52]] {
+            let mut e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
+            for weeks in says {
+                e.tell_clock(now + weeks * WEEK_MS);
+            }
+            e.set_aside(&id(3), (1..=4).map(state).collect(), e.clock.count());
+            e.tell_clock(now);
+            let at = e.clock.count();
+            e.set_aside(&id(3), vec![state(5)], at);
+            let there: Vec<_> = e.aside.values().flat_map(|s| &s.pending).collect();
+            let mut there: Vec<u64> = there.iter().map(|p| p.epoch).collect();
+            there.sort();
+            assert_eq!(there, [1, 2, 3, 5]);
+            assert!(e.aside.values().all(|s| s.taken_at <= at && !s.saved));
+        }
     }
 }

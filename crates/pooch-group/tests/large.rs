@@ -1,0 +1,248 @@
+//! What an app has to save in a large community when it goes back in all its
+//! channels at once. The owner's app was alone for some weeks and renewed
+//! the keys of every channel each week. The server did so too, and its
+//! Commits count.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use pooch_crypto::{PublicKey, SigningKey};
+use pooch_group::{Config, Engine, Records, key_entry, key_entry_raw};
+use pooch_log::CommunityStore;
+use pooch_store::{KvOp, KvStore};
+use pooch_wire::body::{
+    Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, MemberAdd, Role,
+    RoleSet, ServerList,
+};
+use pooch_wire::{Entry, Hash, Kind, SignedEntry};
+
+const WEEK: u64 = 7 * 24 * 3_600_000 + 200_000;
+const NOBODYS_CODE: PublicKey = PublicKey([0; 32]);
+
+/// A device with what it holds.
+struct App {
+    key: SigningKey,
+    id: Hash,
+    seq: u64,
+    store: CommunityStore,
+    engine: Engine,
+}
+
+fn genesis(key: &SigningKey, ts: u64) -> SignedEntry {
+    let body = Body::CommunityGenesis(CommunityGenesis {
+        name: "pack".into(),
+        community_kind: CommunityKind::Standard,
+        expires_at: None,
+        recovery: NOBODYS_CODE,
+    });
+    Entry {
+        kind: Kind::COMMUNITY_GENESIS,
+        ts,
+        body: body.encode(),
+        ..Entry::default()
+    }
+    .sign(key)
+}
+
+/// The next entry of the membership log.
+fn member_entry(
+    store: &CommunityStore,
+    key: &SigningKey,
+    author: Hash,
+    seq: u64,
+    body: &Body,
+    ts: u64,
+) -> SignedEntry {
+    let c = store.community();
+    Entry {
+        community: c,
+        log: c,
+        kind: body.kind(),
+        author,
+        seq,
+        parents: store.heads(&c),
+        ts,
+        body: body.encode(),
+        ..Entry::default()
+    }
+    .sign(key)
+}
+
+/// The apps of the owner and of the server in a community with `devices`
+/// devices, all of them in each of `channels` channels.
+fn community(devices: usize, channels: usize, now: u64) -> [App; 2] {
+    let key = |n: usize| {
+        let mut seed = [7; 32];
+        seed[..8].copy_from_slice(&n.to_le_bytes());
+        SigningKey::from_seed(seed)
+    };
+    let owner = key(0);
+    let first = genesis(&owner, now);
+    let me = first.id();
+    let mut store = CommunityStore::new(first.bytes()).unwrap();
+    let c = store.community();
+    let mut seq = 0;
+    let mut by_owner = |store: &mut CommunityStore, body: Body| {
+        seq += 1;
+        let e = member_entry(store, &owner, me, seq, &body, now);
+        store.insert_signed(e).unwrap();
+    };
+    let mut made = Vec::new();
+    for n in 1..devices {
+        let k = key(n);
+        let body = Body::IdentityGenesis(IdentityGenesis::Person {
+            recovery: NOBODYS_CODE,
+        });
+        let e = member_entry(&store, &k, Hash::ZERO, 1, &body, now);
+        let id = e.id();
+        store.insert_signed(e).unwrap();
+        by_owner(&mut store, Body::MemberAdd(MemberAdd { identity: id }));
+        made.push((k, id));
+    }
+    let server = made[0].1;
+    let role = Role::Admin;
+    by_owner(
+        &mut store,
+        Body::RoleSet(RoleSet {
+            target: server,
+            role,
+        }),
+    );
+    let servers = vec![server];
+    by_owner(&mut store, Body::ServerList(ServerList { servers }));
+    for i in 0..channels {
+        let (name, topic) = (format!("channel-{i}"), String::new());
+        by_owner(
+            &mut store,
+            Body::ChannelCreate(ChannelCreate { name, topic }),
+        );
+    }
+    made.insert(0, (owner, me));
+    let mut apps = Vec::new();
+    for (n, (k, id)) in made.into_iter().enumerate() {
+        let mut engine = Engine::new(c, id, &k, Config::default()).unwrap();
+        let body = engine.key_package(&k).unwrap();
+        let heads = store.heads(&c);
+        let e = key_entry_raw(c, &k, id, 500, vec![], heads, &body, now);
+        store.insert_signed(e).unwrap();
+        if n < 2 {
+            apps.push((k, id, engine));
+        }
+    }
+    let mut apps = apps.into_iter().map(|(key, id, engine)| App {
+        key,
+        id,
+        seq: 500,
+        store: store.clone(),
+        engine,
+    });
+    [apps.next().unwrap(), apps.next().unwrap()]
+}
+
+impl App {
+    /// Runs until nobody waits for anybody any more.
+    fn run(&mut self, now: u64) {
+        for i in 0..12 {
+            let now = now + i * 6_000;
+            for body in self.engine.step(&self.store, &self.key, now) {
+                self.seq += 1;
+                let e = key_entry(&self.store, &self.key, self.id, self.seq, &body, now);
+                self.store.insert_signed(e).unwrap();
+            }
+        }
+    }
+
+    fn hear_all_of(&mut self, other: &App) {
+        for e in other.store.key_entries() {
+            self.store.insert_signed((*e).clone()).unwrap();
+        }
+    }
+}
+
+fn size(ops: &[KvOp]) -> usize {
+    let one = |op: &KvOp| match op {
+        KvOp::Put(k, v) => k.len() + v.len(),
+        KvOp::Delete(k) | KvOp::DeletePrefix(k) => k.len(),
+    };
+    ops.iter().map(one).sum()
+}
+
+fn total(records: &Records) -> usize {
+    records.iter().map(|(k, v)| k.len() + v.len()).sum()
+}
+
+/// The owner's app goes back in all channels, and what it has to save then
+/// is on the disk afterwards. Prints how much that is and how long it takes.
+fn goes_back(devices: usize, channels: usize, weeks: u64) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let [mut owner, mut server] = community(devices, channels, now);
+    server.run(now);
+    owner.hear_all_of(&server);
+    owner.run(now + 100_000);
+    server.hear_all_of(&owner);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mls.kv");
+    let (mut kv, _) = KvStore::open(&path).unwrap();
+    kv.commit(owner.engine.take_changes()).unwrap();
+    let one = total(kv.map()) / channels;
+    for w in 1..=weeks {
+        owner.run(now + w * WEEK);
+        server.run(now + w * WEEK);
+        kv.commit(owner.engine.take_changes()).unwrap();
+    }
+    let before = total(kv.map());
+    owner.hear_all_of(&server);
+    owner.engine.take_forgot_key();
+    let t = Instant::now();
+    let later = now + weeks * WEEK + 100_000;
+    owner.engine.step(&owner.store, &owner.key, later);
+    let stepped = t.elapsed();
+    let ops = owner.engine.take_changes();
+    let save = size(&ops);
+    let of = |kind: &[u8]| {
+        let mut n = BTreeMap::new();
+        for op in &ops {
+            if let KvOp::Put(k, _) = op {
+                *n.entry(k[..k.len().min(2)].to_vec()).or_insert(0) += 1;
+            }
+        }
+        n.get(kind).copied().unwrap_or(0)
+    };
+    let aside = of(b"a/");
+    assert_eq!(aside, channels * usize::try_from(weeks - 1).unwrap().min(4));
+    assert!(owner.engine.take_forgot_key());
+    let t = Instant::now();
+    kv.commit_and_compact(ops).unwrap();
+    let saved = t.elapsed();
+    let live = kv.map().clone();
+    assert!(live == owner.engine.records());
+    drop(kv);
+    let (kv, repair) = KvStore::open(&path).unwrap();
+    assert!(repair.is_none() && *kv.map() == live);
+    let mb = |n: usize| n as f64 / f64::from(1 << 20);
+    println!(
+        "{devices} devices, {channels} channels, {weeks} weeks alone: one group and its copy {:.2} MB, \
+         the file {:.0} MB before, one step to go back {stepped:.1?}, {:.0} MB to save, \
+         the file anew {:.0} MB in {saved:.1?}",
+        mb(one),
+        mb(before),
+        mb(save),
+        mb(total(&live)),
+    );
+}
+
+#[test]
+fn going_back_in_all_channels_is_one_save() {
+    goes_back(4, 3, 3);
+}
+
+/// `cargo test -p pooch-group --release --test large -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn what_a_large_community_has_to_save() {
+    for (devices, channels) in [(30, 5), (100, 5), (100, 15), (200, 15)] {
+        goes_back(devices, channels, 6);
+    }
+}

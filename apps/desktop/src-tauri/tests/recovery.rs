@@ -680,13 +680,28 @@ async fn a_replacement_waits_for_the_community_and_is_told_about() {
     // (Asked for in the last moment before it goes.)
     let c = p.mo.community(&p.id).await.unwrap();
     let (asked, _) = tokio::join!(p.mo.replace_code(&p.id, &old), p.ana.stop_hosting(&p.id));
-    let asked = asked.unwrap();
     drop(c);
-    if asked.replacing.is_some() {
-        let e = p.mo.replace_code(&p.id, &old).await;
-        assert!(e.is_err(), "asked twice");
+    let start = Instant::now();
+    match asked {
+        Ok(asked) => {
+            if asked.replacing.is_some() {
+                let e = p.mo.replace_code(&p.id, &old).await;
+                assert!(e.is_err(), "asked twice");
+            }
+            p.ana.start_hosting(&p.id).await.unwrap();
+        }
+        // It was gone first. Nothing was asked for then, so it works once
+        // the community is back.
+        Err(e) => {
+            assert_eq!(e.code, "recovery.offline");
+            p.ana.start_hosting(&p.id).await.unwrap();
+            while let Err(e) = p.mo.replace_code(&p.id, &old).await {
+                assert_eq!(e.code, "recovery.offline");
+                assert!(start.elapsed() < Duration::from_secs(60), "{e:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
-    p.ana.start_hosting(&p.id).await.unwrap();
     let start = Instant::now();
     loop {
         let now = p.mo.code_info(&p.id).await.unwrap();

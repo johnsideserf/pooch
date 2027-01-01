@@ -579,8 +579,8 @@ impl Profile {
             }
         }
         // Whoever makes much of it would otherwise fill the memory at the next
-        // start.
-        self.statements.compact_over(2)?;
+        // start. (All of it is on the disk, whatever becomes of this.)
+        let _ = self.statements.compact_over(2);
         Ok(())
     }
 

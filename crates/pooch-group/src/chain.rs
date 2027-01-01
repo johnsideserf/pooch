@@ -62,6 +62,9 @@ pub struct CommitRec {
     /// Membership heads the author cited: membership checks use the state
     /// there, so a Commit's validity never changes later.
     pub auth_heads: Vec<EntryId>,
+    /// Whether the entry counts by what is known today. If not, it may have
+    /// been allowed by what its author knew: see [`KeyLog::read_for`].
+    pub counts: bool,
 }
 
 /// A sequencer's order.
@@ -110,16 +113,16 @@ pub struct KeyLog {
     pub commits: BTreeMap<EntryId, CommitRec>,
     /// Commit IDs per slot, sorted.
     pub slots: BTreeMap<Slot, Vec<EntryId>>,
-    /// Orders.
+    /// Orders, sorted by the Commit that they are for.
     pub orders: Vec<OrderRec>,
     /// Grants.
     pub grants: Vec<GrantRec>,
 }
 
 impl KeyLog {
-    /// Collects the store's accepted key-log entries, and Commits that were
-    /// allowed when they were made ([`KeyLog::read_for`] a device that has
-    /// applied none).
+    /// Collects the store's accepted key-log entries, and ordered Commits
+    /// that may have been allowed when they were made
+    /// ([`KeyLog::read_for`] a device that has applied none).
     pub fn read(store: &CommunityStore) -> KeyLog {
         let view = store.membership();
         let seqs = sequencers(view, &view.state());
@@ -132,12 +135,16 @@ impl KeyLog {
     /// A Commit whose author doesn't count any more, or never did, still
     /// counts if it was allowed by what they knew. Others may have built on
     /// it: without it the chain would end there for everybody, the server
-    /// included. (The next Commit takes the author out.) To find out, an old
-    /// state of the community has to be worked out, after every start again,
-    /// and anybody can leave thousands of such entries. So that is asked
-    /// only for one that is ordered, since no other is in a chain, and for
-    /// one that this device has applied: its order may have fallen with an
-    /// admin, and then whoever has it orders it again.
+    /// included. (The next Commit takes the author out.) So one that is
+    /// ordered is listed, and one that this device has applied: its order
+    /// may have fallen with an admin, and then whoever has it orders it
+    /// again. No other can be in a chain.
+    ///
+    /// Whether it was allowed isn't asked here. To find out, an old state of
+    /// the community has to be worked out, and thousands of such Commits can
+    /// be ordered: an admin orders what they like, and in a direct message
+    /// the server can't tell. The engine asks when it comes to the slot, a
+    /// few at a time, and remembers the answer.
     ///
     /// `applied` differs between devices, but [`KeyLog::ranked`] doesn't: it
     /// lists only what is ordered.
@@ -178,16 +185,16 @@ impl KeyLog {
                 _ => None,
             })
             .collect();
+        let counted = bodies.len();
         for e in out {
             let id = e.id();
             if (ordered.contains(&id) || applied.contains(&id))
-                && store.never_allowed(e).is_none()
                 && let Ok(body) = Body::decode(e.entry().kind, &e.entry().body)
             {
                 bodies.push((e, body));
             }
         }
-        for (e, body) in bodies {
+        for (i, (e, body)) in bodies.into_iter().enumerate() {
             let f = e.entry();
             match body {
                 Body::KeyPackage(b) => k.kps.entry(f.device).or_default().push(KpRec {
@@ -225,6 +232,7 @@ impl KeyLog {
                             commit,
                             welcome,
                             auth_heads: f.auth_heads.clone(),
+                            counts: i < counted,
                         },
                     );
                 }
@@ -250,6 +258,7 @@ impl KeyLog {
         for ids in k.slots.values_mut() {
             ids.sort();
         }
+        k.orders.sort_by_key(|o| o.commit);
         k
     }
 
@@ -265,25 +274,28 @@ impl KeyLog {
     /// order one per committer, and members then take the lowest valid
     /// one. Either way the ranking is the same everywhere.
     pub fn ranked(&self, slot: &Slot, sequencers: &[IdentityId]) -> Vec<(usize, EntryId)> {
-        let mut best: BTreeMap<EntryId, usize> = BTreeMap::new();
-        for o in &self.orders {
-            let Some(c) = self.commits.get(&o.commit) else {
+        let mut out: Vec<(usize, EntryId)> = Vec::new();
+        for id in self.candidates(slot) {
+            let Some(c) = self.commits.get(id) else {
                 continue;
             };
-            if (c.group, c.epoch, c.prev) != *slot || o.group != c.group || o.epoch != c.epoch {
-                continue;
-            }
-            let Some(p) = sequencers.iter().position(|s| *s == o.author) else {
-                continue;
-            };
-            let e = best.entry(o.commit).or_insert(p);
-            if p < *e {
-                *e = p;
-            }
+            let orders = self.orders_for(id).iter();
+            let best = orders
+                .filter(|o| o.group == c.group && o.epoch == c.epoch)
+                .filter_map(|o| sequencers.iter().position(|s| *s == o.author))
+                .min();
+            out.extend(best.map(|p| (p, *id)));
         }
-        let mut out: Vec<(usize, EntryId)> = best.into_iter().map(|(c, p)| (p, c)).collect();
         out.sort();
         out
+    }
+
+    /// The orders for a Commit. (Every device asks this for each slot of
+    /// each chain at every step, so it can't go through all orders.)
+    pub fn orders_for(&self, commit: &EntryId) -> &[OrderRec] {
+        let from = self.orders.partition_point(|o| o.commit < *commit);
+        let rest = &self.orders[from..];
+        &rest[..rest.partition_point(|o| o.commit == *commit)]
     }
 
     /// True if any sequencer ordered something at this slot.
@@ -331,6 +343,7 @@ mod tests {
             commit: vec![id],
             welcome: None,
             auth_heads: Vec::new(),
+            counts: true,
         }
     }
 
@@ -357,6 +370,7 @@ mod tests {
             ids.sort();
         }
         k.orders = orders.to_vec();
+        k.orders.sort_by_key(|o| o.commit);
         k
     }
 
