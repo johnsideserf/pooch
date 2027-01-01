@@ -30,7 +30,7 @@ base=$(git -C "$repo" show HEAD:Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p
 # version is newer than all of them. Debian writes that with a tilde. Arch
 # has none, but takes letters after a number for "before that number".
 export DEB_VERSION="$base~$stamp"
-export ARCH_VERSION="${base}dev$stamp"
+export ARCH_VERSION="${base}a$stamp"
 export POOCH_BUILD="$base ($stamp, commit ${commit:0:10})"
 export SOURCE_DATE_EPOCH=$time
 echo "Building Pooch $POOCH_BUILD"
