@@ -230,7 +230,7 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
         ok
     };
     let mut facts = Facts {
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::VERSION.into(),
         data_dir: data.display().to_string(),
         data_dir_source: match opts.source {
             DataDirSource::Flag => "--data-dir".into(),

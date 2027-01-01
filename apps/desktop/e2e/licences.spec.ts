@@ -58,7 +58,7 @@ for (const theme of ['dark', 'light'] as const) {
 }
 
 for (const [size, width, height] of [
-  ['small', 760, 500], // the smallest window
+  ['small', 760, 500], // a small window
   ['narrow', 400, 700],
 ] as const) {
   test(`long texts wrap instead of running out of a ${size} window`, async ({ page }) => {

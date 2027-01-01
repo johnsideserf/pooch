@@ -293,6 +293,7 @@ button {
   color: var(--danger);
   font-size: 14px;
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 /* How far a file is. */

@@ -1,0 +1,26 @@
+# The Arch package, made by build.sh from the programs in the .deb: what runs
+# on Arch is what was built and tried for Debian and Ubuntu. Not in the AUR.
+#
+# To build for Arch from source, see "Try it" in the README.
+
+pkgname=pooch
+pkgver=${ARCH_VERSION:?packaging/linux/build.sh sets it}
+pkgrel=1
+pkgdesc='Private chat for your community and its agents, as a desktop app and a command'
+arch=(x86_64)
+url='https://github.com/johnsideserf/pooch'
+license=('AGPL-3.0-only')
+# The libraries that the programs in the .deb are linked with.
+depends=(cairo dbus gdk-pixbuf2 glib2 glibc gstreamer gtk3 hicolor-icon-theme libgcc libsoup3 webkit2gtk-4.1)
+source=(pooch.deb)
+# The file is made a moment before, by the same script.
+sha256sums=(SKIP)
+# The same programs, byte for byte.
+options=(!strip !debug)
+
+package() {
+  bsdtar -xOf pooch.deb 'data.tar.*' | bsdtar -xf - -C "$pkgdir"
+  rm -r "$pkgdir/usr/share/doc"
+  install -d "$pkgdir/usr/share/licenses/$pkgname"
+  ln -s /usr/lib/Pooch/{LICENSE,LICENSE-ADDITIONAL-TERMS.md,THIRD-PARTY-NOTICES.txt} "$pkgdir/usr/share/licenses/$pkgname/"
+}
