@@ -388,23 +388,22 @@ fn only_reposts_are_hidden(sim: &Sim) {
 }
 
 /// The ages (ms) of the copies for rolling back that `who` has on disk for
-/// its groups, and what is in them.
+/// its groups, and all there is of each.
 fn copies(sim: &Sim, who: &str, now: u64) -> Vec<(u64, Vec<u8>)> {
     let records = sim.engine(who).unwrap().records();
     let copies = records
-        .into_iter()
+        .iter()
         .filter(|(k, _)| k.starts_with(b"g/") && k[34..].starts_with(b"/n/"));
     copies
-        .map(|(_, v)| {
-            let mut d = Dec::new(&v);
-            d.array_of(3).unwrap();
-            d.list(|d| {
-                d.array_of(2)?;
-                d.bytes()?;
-                d.bytes().map(drop)
-            })
-            .unwrap();
-            (now - d.u64().unwrap(), v)
+        .map(|(k, v)| {
+            let mut d = Dec::new(v);
+            d.array_of(2).unwrap();
+            let taken_at = d.u64().unwrap();
+            let rest = [&k[..34], b"/c/", &k[37..]].concat();
+            let rest = records.iter().filter(|(k, _)| k.starts_with(&rest));
+            let rest: Vec<u8> = rest.flat_map(|(_, v)| v.to_vec()).collect();
+            assert!(rest.len() > 1000);
+            (now - taken_at, [&v[..], &rest].concat())
         })
         .collect()
 }

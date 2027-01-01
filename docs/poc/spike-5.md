@@ -65,18 +65,19 @@ Spike 4 kept openmls's state in `openmls_memory_storage` and saved it whole in `
   - an 8-byte header, then length- and checksum-framed records;
   - one record per transaction, `fsync`ed before `commit` returns;
   - on open, a torn last record fails its check and is cut off, so it never happened;
+  - reading and writing take one record at a time in memory. More than 16 MB isn't appended: the file is written anew then, 4 MB at a time;
   - when the file grows to several times the live data, it's rewritten atomically (temporary file, fsync, rename, directory fsync).
 - **Owner-only:**
   - on Unix, the file is created `0600` and made so again on open if something loosened it;
   - on Windows, it relies on the per-user data folder's ACLs, as key files do.
 - **Write-back with one atomic flush.** openmls calls storage many times per Commit, and a half-applied group can't be loaded. So:
-  - `MlsStorage` keeps values in memory and tracks which keys changed;
+  - `MlsStorage` keeps values in memory and tracks which keys changed. What is on the disk is in memory once: the groups, their rollback copies, the transaction and the `KvStore` share the values;
   - the engine gathers the changes from every group, plus its own records (key packages, epoch secrets, period keys and so on), into **one** transaction;
   - that transaction is committed **before** any entry the step produced leaves the device.
 
   A crash before the commit loses the whole step (nothing was sent). A crash after it keeps the whole step. Saves are incremental: only changed keys are written.
 - **Rollback** (spike 4's fork handling) restores a stored copy of a group. The next flush replaces that group's keys wholesale.
-- **The record layout** is in `pooch-group/src/persist.rs`. openmls keys and values match the reference in-memory store's encoding.
+- **The record layout** is in `pooch-group/src/persist.rs`. openmls's keys match the reference in-memory store's encoding. So do its values, except that a list of bytes is stored as bytes and not as a JSON list of numbers, which takes about 3.5 times as much (`pooch-group/src/pack.rs`). State that was saved before that is still read, and the next save writes the whole file anew. An older version of Pooch can't read it after that.
 - **Old profiles.** A profile that still has `mls.cbor` is refused, with no migration (as decided). *(Since [spike 17](spike-17.md) the version in `profile.json` says so, for every older folder.)*
 
   > The profile in … was made by an older test version of Pooch. Its encryption keys are stored in a way this version no longer reads, so it can't be opened.

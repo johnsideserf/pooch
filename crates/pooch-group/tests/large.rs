@@ -74,6 +74,13 @@ fn member_entry(
 /// The apps of the owner and of the server in a community with `devices`
 /// devices, all of them in each of `channels` channels.
 fn community(devices: usize, channels: usize, now: u64) -> [App; 2] {
+    let mut all = community_of(devices, channels, now, 2).into_iter();
+    [all.next().unwrap(), all.next().unwrap()]
+}
+
+/// The same with the apps of the first `want` devices: the owner, the server,
+/// and ordinary members.
+fn community_of(devices: usize, channels: usize, now: u64, want: usize) -> Vec<App> {
     let key = |n: usize| {
         let mut seed = [7; 32];
         seed[..8].copy_from_slice(&n.to_le_bytes());
@@ -128,18 +135,18 @@ fn community(devices: usize, channels: usize, now: u64) -> [App; 2] {
         let heads = store.heads(&c);
         let e = key_entry_raw(c, &k, id, 500, vec![], heads, &body, now);
         store.insert_signed(e).unwrap();
-        if n < 2 {
+        if n < want {
             apps.push((k, id, engine));
         }
     }
-    let mut apps = apps.into_iter().map(|(key, id, engine)| App {
+    let apps = apps.into_iter().map(|(key, id, engine)| App {
         key,
         id,
         seq: 500,
         store: store.clone(),
         engine,
     });
-    [apps.next().unwrap(), apps.next().unwrap()]
+    apps.collect()
 }
 
 impl App {
@@ -151,6 +158,13 @@ impl App {
                 self.say(&body, now);
             }
         }
+    }
+
+    /// Runs at a time when the keys are old. (A leap of the clock is believed
+    /// after ten minutes.)
+    fn renew(&mut self, now: u64) {
+        self.run(now);
+        self.run(now + 20 * 60_000);
     }
 
     fn say(&mut self, body: &Body, now: u64) {
@@ -342,6 +356,124 @@ fn what_an_honest_community_costs_after_years() {
     ] {
         costs_later(devices, channels, weeks);
     }
+}
+
+/// Somebody in a community with `devices` devices and three channels who was
+/// away while the server renewed the keys `weeks` times, and then catches up,
+/// and what is on their disk.
+fn caught_up(devices: usize, weeks: u64, dir: &std::path::Path) -> (App, App, KvStore, u64) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let [mut owner, mut server] = community(devices, 3, now);
+    server.run(now);
+    owner.hear_all_of(&server);
+    owner.run(now + 100_000);
+    for w in 1..=weeks {
+        server.renew(now + w * WEEK);
+    }
+    owner.hear_all_of(&server);
+    let now = now + weeks * WEEK + 3_600_000;
+    owner.run(now);
+    let (mut kv, _) = KvStore::open(&dir.join("mls.kv")).unwrap();
+    kv.commit(owner.engine.take_changes()).unwrap();
+    (owner, server, kv, now)
+}
+
+/// The state of a group is mostly public keys. They are stored as bytes, and
+/// not as a list of decimal numbers.
+#[test]
+fn a_stored_group_is_as_large_as_its_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, kv, _) = caught_up(20, 0, dir.path());
+    let one = total(kv.map()) / 3 / 20;
+    // (A leaf has 1,344 bytes of keys and signature, and there is about one
+    // more key for each leaf in the tree above. As numbers it was 6,200.)
+    assert!(one < 4_000, "{one} bytes for each device");
+}
+
+/// What an app holds in memory of its groups is what is on its disk, once.
+#[test]
+fn what_is_on_the_disk_is_in_memory_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, _, kv, _) = caught_up(20, 3, dir.path());
+    let held = |engine: &Engine, kv: &KvStore| {
+        let mut all = engine.addresses();
+        all.extend(kv.map().values().map(|v| (v.as_ptr() as usize, v.len())));
+        all.values().sum::<usize>()
+    };
+    let disk = total(kv.map());
+    let now = held(&owner.engine, &kv);
+    assert!(now < disk + disk / 20, "{now} bytes for {disk} on the disk");
+    // And after a start.
+    drop(owner);
+    let engine = Engine::from_records(kv.map(), Config::default());
+    let now = held(&engine.unwrap().unwrap(), &kv);
+    assert!(now < disk + disk / 20, "{now} bytes for {disk} on the disk");
+}
+
+/// Somebody who was away for ten weeks applies ten Commits in each channel at
+/// once. One copy is enough to go back to any of them.
+#[test]
+fn catching_up_makes_one_copy_of_each_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, _, _, _) = caught_up(6, 10, dir.path());
+    let view = owner.store.membership();
+    for c in view.state().channels.keys() {
+        let general = GroupKind::Channel(*c);
+        assert!(owner.engine.chain(general).len() > 9);
+        assert_eq!(owner.engine.copies(general), [1]);
+    }
+}
+
+/// The server and the owner's app renewed the keys together for three weeks,
+/// and then each alone. Somebody who was away all the time hears the owner's
+/// side first, and the server's after it: they go back to a slot that they
+/// have no copy for, from an earlier one.
+#[test]
+fn a_copy_from_before_is_enough_to_go_back() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let mut apps = community_of(6, 1, now, 3).into_iter();
+    let mut next = || apps.next().unwrap();
+    let (mut owner, mut server, mut ann) = (next(), next(), next());
+    server.run(now);
+    for app in [&mut owner, &mut ann] {
+        app.hear_all_of(&server);
+        app.run(now + 100_000);
+    }
+    for w in 1..=3 {
+        server.renew(now + w * WEEK);
+        owner.hear_all_of(&server);
+        owner.run(now + w * WEEK + 3_600_000);
+    }
+    let general = GroupKind::Channel(
+        *server
+            .store
+            .membership()
+            .state()
+            .channels
+            .keys()
+            .next()
+            .unwrap(),
+    );
+    let split = owner.engine.chain(general).len();
+    assert_eq!(owner.engine.chain(general), server.engine.chain(general));
+    for w in 4..=6 {
+        owner.renew(now + w * WEEK);
+        server.renew(now + w * WEEK);
+    }
+    let later = now + 7 * WEEK;
+    ann.hear_all_of(&owner);
+    ann.run(later);
+    assert_eq!(ann.engine.chain(general), owner.engine.chain(general));
+    assert_eq!(ann.engine.copies(general), [1]);
+    ann.hear_all_of(&server);
+    ann.run(later + 100_000);
+    let chain = ann.engine.chain(general);
+    assert_eq!(chain, server.engine.chain(general));
+    assert!(split > 2 && chain.len() > split, "{split}, {}", chain.len());
+    assert_eq!(ann.engine.epoch(general), Some(chain.len() as u64));
+    assert_eq!(ann.engine.leaves(general), server.engine.leaves(general));
 }
 
 /// For each device in each channel a server asks which Commit let it in, to

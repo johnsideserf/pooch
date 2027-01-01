@@ -272,7 +272,7 @@ impl Vault {
     fn try_commit(&mut self, ops: Vec<Op>) -> Result<(), CoreError> {
         let mut out = Vec::with_capacity(ops.len() + 1);
         if self.get(b"v").is_none() {
-            out.push(KvOp::Put(b"v".to_vec(), vec![VERSION]));
+            out.push(KvOp::Put(b"v".to_vec(), vec![VERSION].into()));
         }
         let mut old: BTreeSet<u32> = BTreeSet::new();
         let mut new: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
@@ -284,7 +284,7 @@ impl Vault {
             }
             out.push(match op {
                 Op::Delete(name) => KvOp::Delete(name),
-                Op::Put(name, value) if !is_text(&name) => KvOp::Put(name, value),
+                Op::Put(name, value) if !is_text(&name) => KvOp::Put(name, value.into()),
                 Op::Put(name, value) => {
                     let key: [u8; KEY] = random_bytes().map_err(|_| CoreError::NoRandomness)?;
                     let slot = self.free.pop().unwrap_or_else(|| {
@@ -294,7 +294,7 @@ impl Vault {
                     self.write(slot, &key).map_err(|e| self.trouble(e))?;
                     let value = sealed(slot, &key, &name, &value)?;
                     new.insert(name.clone(), slot);
-                    KvOp::Put(name, value)
+                    KvOp::Put(name, value.into())
                 }
             });
         }

@@ -40,6 +40,15 @@ pub fn hash_blake3(data: &[u8]) -> Hash {
     Hash(*blake3::hash(data).as_bytes())
 }
 
+/// BLAKE3-256 of `parts`, one after the other, without a copy of them.
+pub fn hash_blake3_parts(parts: &[&[u8]]) -> Hash {
+    let mut h = blake3::Hasher::new();
+    for p in parts {
+        h.update(p);
+    }
+    Hash(*h.finalize().as_bytes())
+}
+
 impl fmt::Debug for Hash {
     // Short form keeps test output readable; `to_hex` has the full value.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

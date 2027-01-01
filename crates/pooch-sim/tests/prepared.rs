@@ -175,17 +175,17 @@ fn aside(e: &Engine) -> Vec<(u64, Vec<u8>)> {
     let mut there = Vec::new();
     for (k, v) in records.iter().filter(|(k, _)| k.starts_with(b"a/")) {
         let mut d = Dec::new(v);
-        d.array_of(3).unwrap();
-        d.list(|d| {
-            d.array_of(2)?;
-            d.bytes()?;
-            d.bytes().map(drop)
-        })
-        .unwrap();
+        d.array_of(2).unwrap();
         d.u64().unwrap();
         d.array_of(4).unwrap();
         assert_eq!(k.len(), 2 + 32 + 32);
-        there.push((d.u64().unwrap(), v.clone()));
+        let state = [b"b/", &k[2..]].concat();
+        let mut all = v.to_vec();
+        for (k, v) in records.iter().filter(|(k, _)| k.starts_with(&state)) {
+            all.extend([&k[..], v].concat());
+        }
+        assert!(all.len() > v.len() + 1000);
+        there.push((d.u64().unwrap(), all));
     }
     there.sort();
     there

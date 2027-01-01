@@ -350,7 +350,9 @@ impl Outbox {
             changed.extend(inside.map(|i| OutboxItem { log: entry, ..i }));
             was = Some(of);
         }
-        let puts = changed.iter().map(|i| KvOp::Put(item_key(i.id), encode(i)));
+        let puts = changed
+            .iter()
+            .map(|i| KvOp::Put(item_key(i.id), encode(i).into()));
         self.kv.commit(puts.collect())?;
         if let Some(of) = was {
             self.opened.insert(of, entry);
@@ -400,8 +402,8 @@ impl Outbox {
             state: OutboxState::Queued,
         };
         self.kv.commit(vec![
-            KvOp::Put(b"n".to_vec(), (id + 1).to_be_bytes().to_vec()),
-            KvOp::Put(item_key(id), encode(&item)),
+            KvOp::Put(b"n".to_vec(), (id + 1).to_be_bytes()[..].into()),
+            KvOp::Put(item_key(id), encode(&item).into()),
         ])?;
         self.next_id = id + 1;
         self.items.insert(id, item);
@@ -411,7 +413,7 @@ impl Outbox {
     /// Saves a changed item durably.
     pub(crate) fn put(&mut self, item: OutboxItem) -> Result<(), CoreError> {
         self.kv
-            .commit(vec![KvOp::Put(item_key(item.id), encode(&item))])?;
+            .commit(vec![KvOp::Put(item_key(item.id), encode(&item).into())])?;
         if item.state != OutboxState::Queued {
             self.waiting.remove(&item.id);
         }
