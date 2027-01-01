@@ -205,7 +205,8 @@ impl Resolution {
 
     /// Whether the owner's list of servers at `n` makes something void that
     /// wasn't, of the first `known` entries: what somebody else wrote about
-    /// one of the servers, and the list hasn't seen.
+    /// one of the servers, and the list hasn't seen. If the owner had
+    /// declared it void, it has another reason now.
     fn list_reaches_back(&self, input: &Input<'_>, n: usize, known: usize) -> bool {
         let Some(Body::ServerList(b)) = input.body(n) else {
             return false;
@@ -213,8 +214,9 @@ impl Resolution {
         let falls = |m: &usize| {
             let by_owner = input.author(*m) == input.owner;
             let about = input.body(*m);
+            let void = || self.conflicts.void[*m].as_ref();
             *m < known
-                && self.conflicts.void[*m].is_none()
+                && void().is_none_or(|why| matches!(why, Reason::DeclaredVoid(_)))
                 && about.is_some_and(|b| rules::about_a_server(b, by_owner).is_some())
                 && !input.graph.before(*m, n)
         };

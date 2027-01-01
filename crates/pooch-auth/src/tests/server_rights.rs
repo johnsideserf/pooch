@@ -455,6 +455,23 @@ fn a_list_by_a_removed_device_protects_nobody() {
     assert!(st.is_banned(&f.carol.id));
 }
 
+/// A ban that the owner declares void, and on another device they make the
+/// banned one a server at the same time. It counts for nothing either way,
+/// but everybody has to give the same reason, whatever came in first.
+#[test]
+fn a_ban_that_is_void_twice_has_one_reason() {
+    let mut f = founded();
+    let ban = f.log.ban(&f.alice, &f.carol, &[f.head]);
+    let void = Body::Void(Void { entries: vec![ban] });
+    f.log.write(&f.owner, void, &[ban]);
+    agreed(&f.log);
+    f.log
+        .write(&f.owner, listing(&[&f.server, &f.carol]), &[f.head]);
+    agreed(&f.log);
+    let why = invalid(f.log.view().verdict(&ban));
+    assert_eq!(why, Reason::OnlyTheOwner);
+}
+
 /// What the rules promise, in random histories in which everybody signs
 /// anything, the server's key included.
 #[test]
