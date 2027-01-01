@@ -102,6 +102,11 @@ const WELCOME_AT_ONCE: usize = 16 * 1024;
 /// that has no room for one more. (Each try can take seconds.)
 const NO_ROOM_MS: u64 = 3_600_000;
 
+/// How old the last copy of a group is before another Commit makes a new
+/// one. So the way back to some slots ends up to an hour before
+/// [`FORK_WINDOW_MS`] is over.
+const COPY_EVERY_MS: u64 = 3_600_000;
+
 /// Most copies of a group that are kept for longer than
 /// [`FORK_WINDOW_MS`]: half a year alone.
 const OLD_COPIES: usize = 26;
@@ -1519,7 +1524,17 @@ impl Engine {
             }
             return Ok(false);
         }
-        if e >= l.joined_at {
+        // Whoever catches up applies many at once. The copy from before the
+        // first of them is enough: going back, the ones between are applied
+        // again (see [`Engine::rollback`]). That can't be done with a Commit
+        // of this device's, so there is always one from before those. And
+        // not with what came before this device was let in (again).
+        let covered = pending.is_none()
+            && l.snapshots
+                .range(l.joined_at.min(e)..e)
+                .next_back()
+                .is_some_and(|(_, s)| now < s.taken_at.saturating_add(COPY_EVERY_MS));
+        if e >= l.joined_at && !covered {
             l.snapshots.insert(
                 e,
                 Snap {

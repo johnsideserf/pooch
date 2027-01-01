@@ -411,6 +411,71 @@ fn what_is_on_the_disk_is_in_memory_once() {
     assert!(now < disk + disk / 20, "{now} bytes for {disk} on the disk");
 }
 
+/// Somebody who was away for ten weeks applies ten Commits in each channel at
+/// once. One copy is enough to go back to any of them.
+#[test]
+fn catching_up_makes_one_copy_of_each_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, _, _, _) = caught_up(6, 10, dir.path());
+    let view = owner.store.membership();
+    for c in view.state().channels.keys() {
+        let general = GroupKind::Channel(*c);
+        assert!(owner.engine.chain(general).len() > 9);
+        assert_eq!(owner.engine.copies(general), [1]);
+    }
+}
+
+/// The server and the owner's app renewed the keys together for three weeks,
+/// and then each alone. Somebody who was away all the time hears the owner's
+/// side first, and the server's after it: they go back to a slot that they
+/// have no copy for, from an earlier one.
+#[test]
+fn a_copy_from_before_is_enough_to_go_back() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let mut apps = community_of(6, 1, now, 3).into_iter();
+    let mut next = || apps.next().unwrap();
+    let (mut owner, mut server, mut ann) = (next(), next(), next());
+    server.run(now);
+    for app in [&mut owner, &mut ann] {
+        app.hear_all_of(&server);
+        app.run(now + 100_000);
+    }
+    for w in 1..=3 {
+        server.renew(now + w * WEEK);
+        owner.hear_all_of(&server);
+        owner.run(now + w * WEEK + 3_600_000);
+    }
+    let general = GroupKind::Channel(
+        *server
+            .store
+            .membership()
+            .state()
+            .channels
+            .keys()
+            .next()
+            .unwrap(),
+    );
+    let split = owner.engine.chain(general).len();
+    assert_eq!(owner.engine.chain(general), server.engine.chain(general));
+    for w in 4..=6 {
+        owner.renew(now + w * WEEK);
+        server.renew(now + w * WEEK);
+    }
+    let later = now + 7 * WEEK;
+    ann.hear_all_of(&owner);
+    ann.run(later);
+    assert_eq!(ann.engine.chain(general), owner.engine.chain(general));
+    assert_eq!(ann.engine.copies(general), [1]);
+    ann.hear_all_of(&server);
+    ann.run(later + 100_000);
+    let chain = ann.engine.chain(general);
+    assert_eq!(chain, server.engine.chain(general));
+    assert!(split > 2 && chain.len() > split, "{split}, {}", chain.len());
+    assert_eq!(ann.engine.epoch(general), Some(chain.len() as u64));
+    assert_eq!(ann.engine.leaves(general), server.engine.leaves(general));
+}
+
 /// For each device in each channel a server asks which Commit let it in, to
 /// know whether it still needs older keys. It must not open all Welcomes
 /// for that at every look: with 200 people in 100 channels they are large,
