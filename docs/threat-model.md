@@ -104,7 +104,7 @@ Two independent switches matter:
 - **Can't:**
   - ban, remove or unban anybody, give or take a role, delete what others wrote, or change channels, agents or the server list. Nor as if long ago
   - let in somebody who is banned, or keep them in: a ban beats it, a moderator's too, until somebody lifts it
-  - be put out, or brought back, by anybody but the owner. So if it is taken over, admins can't help: the owner has to act, and no app has a command for it yet
+  - be put out, or brought back, by anybody but the owner. So if it is taken over, admins can't help: the owner has to ban it (to take it off the server list isn't enough, it could still let people in as if from before), and no app has a command for it yet
   - sign as anybody else, change what others signed, or read direct messages
 
 ### 4.2 Community server, blind mode

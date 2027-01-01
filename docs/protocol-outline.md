@@ -185,6 +185,7 @@ All apps sit on one Rust core (DD §3). Proposed workspace:
 12. **A server lets people in.** A `member_add` counts from a moderator or more, or from somebody who is on the server list where it was signed. It is the only thing a server may do that needs more than being a member.
    - Against other entries it weighs as much as an admin's. So a moderator who dates a ban back to before somebody was let in puts out nobody who stands above them. A ban or removal still beats it, whoever signed that (rule 8).
    - It takes no role away: if it crosses another entry that says what somebody is, the other one counts. Otherwise a server could make ordinary members of moderators by letting them in once more, as if from before.
+   - **Taking a server off the list doesn't end this for good.** What it signs as if from before still counts. The owner has to ban a server that somebody has taken over; that voids everything of its that the ban hasn't seen.
 
 Why not Matrix or Keyhive as-is: Matrix depends on timestamps. Keyhive's "concurrent revocations both stand" is close to step 3, but it is built for documents, uses its own key agreement without PQ, and is still changing fast. Pooch should write its own small resolver, keep it pluggable like p2panda's, and test it heavily in spike 2. **Setup check:** invisible. Passes.
 

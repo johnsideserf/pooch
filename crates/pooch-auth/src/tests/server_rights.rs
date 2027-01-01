@@ -410,6 +410,31 @@ fn a_server_lets_people_in_while_it_is_on_the_list() {
     assert!(agreed(&f.log).is_banned(&f.server.id));
 }
 
+/// Taking a seized server off the list isn't enough: it can still let people
+/// in as if that had been before. A ban by the owner ends it, also for what
+/// it signs later with an old date. Whom it let in before the ban stays.
+#[test]
+fn a_seized_server_has_to_be_banned_not_only_replaced() {
+    let mut f = founded();
+    let off = f.log.write(&f.owner, listing(&[&f.carol]), &[f.head]);
+    let dave = f.log.identity(40, &[f.head]);
+    f.log.add(&f.server, &dave, &[dave.id]);
+    assert!(agreed(&f.log).is_member(&dave.id));
+    let seen = {
+        let mut on = vec![off, dave.id];
+        on.extend(f.log.view().heads());
+        on.sort();
+        on.dedup();
+        on
+    };
+    f.log.ban(&f.owner, &f.server, &seen);
+    let eve = f.log.identity(41, &[f.head]);
+    let late = f.log.add(&f.server, &eve, &[eve.id]);
+    let st = agreed(&f.log);
+    assert!(!f.log.view().is_effective(&late) && !st.is_member(&eve.id));
+    assert!(st.is_member(&dave.id) && st.is_member(&f.alice.id));
+}
+
 /// Its devices are its own, like anybody's: no other person's key adds or
 /// takes away one, the owner's neither.
 #[test]
