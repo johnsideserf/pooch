@@ -439,8 +439,10 @@ so B's order still decides.
 
 - `pooch-wire`: `HeadsStatement`: signer identity, device, `seq`, `prev`,
   heads per log; canonical CBOR, domain separated from entries so device
-  keys can sign both. Now version 3 (`pooch/heads-statement/v3`), which
-  signs a hash of the list, and `StatementDelta`. Golden vectors in
+  keys can sign both. Now version 4 (`pooch/heads-statement/v4`), which
+  signs a hash of the list (since version 3, with `StatementDelta`) and what
+  a server says about its mailbox: `mail` and `step`
+  ([protocol outline](../protocol-outline.md), 8a). Golden vectors in
   `tests/vectors/statements.txt`. The format isn't settled yet.
 - `pooch-auth`: the sequencer list moved here from `pooch-group` (one
   definition for MLS and anchoring); `cut_offs` and `standing_in`.

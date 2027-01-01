@@ -89,6 +89,19 @@ pub fn at_limit(id: &IdentityId, name: Option<&str>, device: &[u8; 32]) -> Strin
     )
 }
 
+/// The line for whoever runs the server when somebody hands over far more
+/// private messages than anybody writes.
+pub fn mail_flood(id: &IdentityId, name: Option<&str>) -> String {
+    let name = name.map(pooch_core::threads::safe_title);
+    let name = name.unwrap_or_else(|| "Somebody without a name".into());
+    format!(
+        "{name} ({}) sends far more private messages than anybody writes. The rest of \
+         theirs waits for now, and everybody else's go on. This server can't tell you what \
+         they say. If it goes on, ask them, or ban them.",
+        &id.to_hex()[..16]
+    )
+}
+
 /// The line for whoever runs the server when somebody couldn't start a
 /// thread or DM: who has used up the room. The one who couldn't may have
 /// started none.

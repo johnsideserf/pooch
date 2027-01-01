@@ -1338,6 +1338,18 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
                     name,
                     device,
                 }) => println!("{}", ui::at_limit(&identity, name.as_deref(), &device.0)),
+                Some(HostEvent::MailFlood { identity, name }) => {
+                    println!("{}", ui::mail_flood(&identity, name.as_deref()));
+                }
+                Some(HostEvent::MailFilling { percent }) => println!(
+                    "{percent} % of the room for private messages that wait on this server is used. They go when people's devices fetch them, or after about 90 days. If somebody here fills it on purpose, this server tells you who."
+                ),
+                Some(HostEvent::MailDamaged { aside: true, .. }) => println!(
+                    "The file with the private messages that wait on this server was damaged. It was set aside as mailbox.slots.damaged, and a new one was begun. People's apps send again what they still have."
+                ),
+                Some(HostEvent::MailDamaged { pieces, .. }) => println!(
+                    "{pieces} piece(s) of private messages that waited on this server can't be read. That can happen when the power goes. If you see it often, check the disk."
+                ),
                 Some(HostEvent::NoRoom { most }) => println!("{}", ui::no_room(&most)),
                 Some(HostEvent::OwnerCodeSaved) => {
                     println!("The recovery code is saved.\n");

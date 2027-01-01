@@ -121,12 +121,13 @@ pub const CH_CONTROL: u8 = 1;
 pub const CH_FILE: u8 = 2;
 
 /// What this build understands: 1 is recovery codes (spike 17), 2 the sync
-/// messages of version 3. 3 is the server without a rank: an app from before
-/// would judge the same entries by other rules than everybody else, so it is
-/// turned away until it is updated. Whenever that happens again, this goes
-/// up with [`crate::profile::VERSION`]. An app from before level 1 says no
-/// level at all.
-pub const LEVEL: u32 = 3;
+/// messages of version 3, 4 the server's statements of version 4. 5 is the
+/// server without a rank: an app from before would judge the same entries by
+/// other rules than everybody else, so it is turned away until it is updated.
+/// Whenever that happens again, this goes up with
+/// [`crate::profile::VERSION`]. An app from before level 1 says no level at
+/// all.
+pub const LEVEL: u32 = 5;
 
 /// A control message.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -56,6 +56,8 @@ use crate::error::CoreError;
 use crate::files::FileLimits;
 use crate::files::host::{Asker, HostFiles};
 use crate::group::Groups;
+use crate::mail::desk::{Desk, People, Who};
+use crate::mail::{CH_MAIL, MailLimits, MailMsg};
 use crate::profile::{Profile, parse_hash};
 use crate::recovery::only_replaces;
 use crate::report::{MAX_OTHERS, MAX_OWN, MAX_TIED, Report};
@@ -219,6 +221,29 @@ pub enum HostEvent {
         /// themselves and how many. At most three.
         most: Vec<(IdentityId, Option<String>, usize)>,
     },
+    /// Somebody's app handed over more private messages than it may: far
+    /// more than anybody writes. Once per person and hour. Nothing says for
+    /// whom they were.
+    MailFlood {
+        /// Whose app.
+        identity: IdentityId,
+        /// What they call themselves.
+        name: Option<String>,
+    },
+    /// More than half of the room for private messages that wait is used.
+    /// Once a day.
+    MailFilling {
+        /// How much of it.
+        percent: usize,
+    },
+    /// At the start, something in the file with the private messages that
+    /// wait couldn't be read.
+    MailDamaged {
+        /// Nothing in it could. It was set aside, and a new one begun.
+        aside: bool,
+        /// Otherwise: how many pieces.
+        pieces: usize,
+    },
 }
 
 /// Ticks between two looks at who has room for a thread or DM.
@@ -274,6 +299,17 @@ pub struct HostCore {
     no_room: BTreeMap<IdentityId, u64>,
     /// Who was told that there is no room for a thread or DM of theirs.
     told_no_room: BTreeSet<PeerId>,
+    /// When [`HostEvent::MailFlood`] was said of each person, and
+    /// [`HostEvent::MailFilling`].
+    mail_flood: BTreeMap<IdentityId, u64>,
+    mail_filling: Option<u64>,
+    /// Sealed envelopes that wait for their devices. `None` as long as
+    /// private messages are off ([`crate::mail::switch`]).
+    mail: Option<Desk>,
+    /// The membership heads the mailbox knows. `None`: not since the start.
+    mail_at: Option<Vec<EntryId>>,
+    /// Trouble with its file, for the next drain.
+    mail_error: Option<CoreError>,
 }
 
 /// Why `identity` may not be connected with `device`, if so: the device
@@ -300,6 +336,23 @@ fn ended(
     } else {
         None
     }
+}
+
+/// The devices, at `heads`, of every member who is a person: neither a
+/// server nor an agent.
+fn people_at(view: &MembershipView, heads: &[EntryId]) -> BTreeMap<PublicKey, IdentityId> {
+    let past = view.graph().closure_of_ids(heads);
+    let state = view.state_shared(heads);
+    let members = state.members.keys().filter(|id| {
+        state.is_member(id)
+            && !state.servers.contains(id)
+            && view.identities().agent_of(view.graph(), id).is_none()
+    });
+    let each = members.flat_map(|id| {
+        let devices = view.identities().devices_in(view.graph(), id, &past);
+        devices.into_iter().map(|d| (d, *id))
+    });
+    each.collect()
 }
 
 /// How often (ticks) the host re-checks the presence list, so that a
@@ -382,7 +435,17 @@ impl HostCore {
         let book = profile.read_invites()?;
         node.came_in_by(links(&book));
         let groups = Groups::load(&profile)?;
+        let on = crate::mail::switch::is_on();
+        let mail = on.then(|| Desk::open(profile.dir())).transpose()?;
+        let (aside, pieces) = mail.as_ref().map(Desk::damage).unwrap_or_default();
+        let damaged = aside || pieces > 0;
+        let damaged = damaged.then_some(HostEvent::MailDamaged { aside, pieces });
         Ok(HostCore {
+            mail_flood: BTreeMap::new(),
+            mail_filling: None,
+            mail,
+            mail_at: None,
+            mail_error: None,
             groups,
             group_due: true,
             profile,
@@ -395,7 +458,7 @@ impl HostCore {
             out: VecDeque::new(),
             tick: 0,
             dials,
-            events: VecDeque::new(),
+            events: damaged.into_iter().collect(),
             clock: crate::entries::now_secs,
             presence: BTreeMap::new(),
             presence_sent: Vec::new(),
@@ -444,6 +507,34 @@ impl HostCore {
                     device,
                 });
             }
+        }
+    }
+
+    /// Tells whoever runs the server who fills mailboxes, and when a lot of
+    /// the room is used.
+    fn tell_mail_floods(&mut self) {
+        let now = self.time();
+        let Some(mail) = &mut self.mail else {
+            return;
+        };
+        self.mail_flood.retain(|_, at| now < *at + HOUR);
+        let (floods, percent) = (mail.take_floods(), mail.used_percent());
+        for identity in floods {
+            if self.mail_flood.insert(identity, now).is_none() {
+                let state = self.node.store().membership().state();
+                let name = state.profiles.get(&identity).map(|p| p.name.clone());
+                self.events
+                    .push_back(HostEvent::MailFlood { identity, name });
+            }
+        }
+        if !self.tick.is_multiple_of(LOOK_FOR_ROOM)
+            || self.mail_filling.is_some_and(|at| now < at + 24 * HOUR)
+        {
+            return;
+        }
+        if percent >= 50 {
+            self.mail_filling = Some(now);
+            self.events.push_back(HostEvent::MailFilling { percent });
         }
     }
 
@@ -674,6 +765,122 @@ impl HostCore {
         }
         self.presence_new.remove(peer);
         self.files.peer_gone(peer);
+        if let Some(mail) = &mut self.mail {
+            mail.gone(peer);
+        }
+    }
+
+    /// Changes the limits of the mailbox (tests).
+    #[doc(hidden)]
+    pub fn set_mail_limits(&mut self, limits: MailLimits) {
+        if let Some(mail) = &mut self.mail {
+            mail.limits = limits;
+        }
+    }
+
+    /// What the server signed last (tests).
+    #[cfg(test)]
+    pub(crate) fn last_statement(&self) -> Option<&pooch_wire::statement::HeadsStatement> {
+        self.node.last_statement()
+    }
+
+    /// Whether the mailbox takes nothing until a statement is signed (tests).
+    #[cfg(test)]
+    pub(crate) fn mail_is_unstated(&self) -> bool {
+        self.mail.as_ref().is_some_and(Desk::is_unstated)
+    }
+
+    fn today(&self) -> u32 {
+        u32::try_from((self.clock)() / 86_400).unwrap_or(u32::MAX)
+    }
+
+    /// Tells the mailbox who may have mail, if that changed.
+    fn tell_mail(&mut self) -> Result<(), CoreError> {
+        let Some(mail) = &mut self.mail else {
+            return Ok(());
+        };
+        let view = self.node.store().membership();
+        let heads = view.heads();
+        if self.mail_at.as_ref() == Some(&heads) {
+            return Ok(());
+        }
+        let was = match (&self.mail_at, mail.was_at()) {
+            (Some(at), _) => Some(at.clone()),
+            (None, Some([])) => None, // it couldn't note them
+            // Or the server stopped before the last ones were on the disk.
+            (None, Some(at)) => at
+                .iter()
+                .all(|h| view.graph().contains(h))
+                .then(|| at.to_vec()),
+            (None, None) => Some(heads.clone()),
+        };
+        let now = people_at(view, &heads);
+        let past = view.graph().closure_of_ids(&heads);
+        let ever = view.ever_added();
+        let all = ever.iter().flat_map(|id| {
+            let all = view.identities().devices_in(view.graph(), id, &past);
+            all.into_iter().map(|d| (d, *id))
+        });
+        let out = all.filter(|(d, _)| !now.contains_key(d)).collect();
+        let before = was.map(|was| people_at(view, &was));
+        mail.community_is(&heads, People { now, before, out })?;
+        self.mail_at = Some(heads);
+        self.state_mail();
+        Ok(())
+    }
+
+    /// Tells the node what the next statement has to say about the mailbox.
+    fn state_mail(&mut self) {
+        if let Some(mail) = &self.mail {
+            self.node.state_mail(mail.root(), mail.is_building());
+        }
+    }
+
+    /// Lets the mailbox go on once its root is in a statement that is on the
+    /// disk, and the last one covers all that it knows of. These can be two:
+    /// more may have come in right after the first was signed.
+    fn mail_is_stated(&mut self) -> Result<(), CoreError> {
+        let Some(mail) = self.mail.as_mut().filter(|m| m.is_unstated()) else {
+            return Ok(());
+        };
+        let Some((s, at)) = self.node.last_statement().zip(self.mail_at.as_ref()) else {
+            return Ok(());
+        };
+        if mail.root() == Some(s.mail) {
+            mail.root_is_stated()?;
+        }
+        let graph = self.node.store().membership().graph();
+        let covered = graph.closure_of_ids(s.heads_of(&self.node.store().community()));
+        let covers = |h: &EntryId| graph.idx(h).is_some_and(|n| covered.contains(n));
+        if at.iter().all(covers) && mail.root().is_none() && !mail.is_building() {
+            mail.all_is_stated();
+        }
+        self.state_mail();
+        Ok(())
+    }
+
+    /// A mailbox frame from a signed-in session. It is never told to
+    /// anybody, nor counted anywhere but in the mailbox's own memory.
+    fn on_mail(&mut self, from: PeerId, bytes: &[u8]) {
+        if self.mail.is_none() {
+            return;
+        }
+        let Some(Session::Authed { identity, device }) = self.sessions.get(&from) else {
+            return;
+        };
+        let who = Who {
+            peer: from,
+            identity: *identity,
+            device: *device,
+        };
+        let Ok(m) = MailMsg::decode(bytes) else {
+            return;
+        };
+        let mut done = self.tell_mail();
+        if let Some(mail) = &mut self.mail {
+            done = done.and_then(|()| mail.handle(who, m));
+        }
+        self.mail_error = self.mail_error.take().or(done.err());
     }
 
     /// Replaces the wall clock (seconds), for tests of expiry.
@@ -1980,6 +2187,7 @@ impl Core for HostCore {
                     }
                     Some(&CH_CONTROL) => self.on_control(from, &bytes[1..]),
                     Some(&CH_FILE) => self.on_file(from, &bytes[1..]),
+                    Some(&CH_MAIL) => self.on_mail(from, &bytes[1..]),
                     _ => {}
                 }
             }
@@ -2000,10 +2208,19 @@ impl Core for HostCore {
         self.tick += 1;
         // Before anybody hears of them.
         self.tie_loose_ends();
+        // Before a statement covers it.
+        if let Err(e) = self.tell_mail() {
+            self.mail_error = Some(e);
+        }
         self.node.tick(self.tick);
         self.count_holds();
         self.group_due = true;
         self.files_due = true;
+        let today = self.today();
+        if let Some(Err(e)) = self.mail.as_mut().map(|m| m.tick(today)) {
+            self.mail_error = Some(e);
+        }
+        self.state_mail();
         let (tick, time) = (self.tick, self.time());
         let stale: Vec<PeerId> = self
             .sessions
@@ -2027,6 +2244,9 @@ impl Core for HostCore {
         for p in self.sessions.keys() {
             // The other half is for everything that can't wait.
             self.node.room(p, of(p) / 2);
+            if let Some(mail) = &mut self.mail {
+                mail.has_room(*p, of(p));
+            }
         }
     }
 
@@ -2036,11 +2256,13 @@ impl Core for HostCore {
         self.tell_put_back()?;
         self.tell_limited();
         self.tell_no_room();
+        self.tell_mail_floods();
         self.tell_room();
         if std::mem::take(&mut self.group_due) {
             self.run_groups()?;
         }
         self.persist()?;
+        self.mail_is_stated()?;
         // Before anything goes out: what follows may no longer be for them.
         self.end_sessions();
         // Presence: right away for a change a session made, and every
@@ -2051,7 +2273,19 @@ impl Core for HostCore {
         {
             self.send_presence();
         }
+        self.tell_mail()?;
+        if let Some(e) = self.mail_error.take() {
+            return Err(e);
+        }
+        let mail = self.mail.as_mut().map(Desk::drain);
+        let mail = mail.transpose()?.unwrap_or_default();
         let mut outs: Vec<Out> = self.out.drain(..).collect();
+        for (to, m) in mail {
+            if self.authed(&to) {
+                let bytes = m.to_frame();
+                outs.push(Out::Send { to, bytes });
+            }
+        }
         outs.extend(self.node.take_unsent().into_iter().map(Out::unsent));
         while let Some(o) = self.node.poll_output() {
             match o {

@@ -420,16 +420,20 @@ fn a_profile_from_another_version_is_refused_and_left_alone() {
     for dir in [&bob, &host, &owner] {
         let file = dir.join("profile.json");
         let now = std::fs::read_to_string(&file).unwrap();
-        assert!(now.contains("\"version\": 3"), "{now}");
+        assert!(now.contains("\"version\": 5"), "{now}");
         for (version, code, words) in [
             // What builds from before spike 17 wrote.
             ("1", "profile.old_format", "older test version"),
+            // Before the server's statements had a place for private mail. It
+            // couldn't read its own, and would never have signed again.
+            ("2", "profile.old_format", "older test version"),
+            ("3", "profile.old_format", "older test version"),
             // And those in which the community's server was an admin. Its
             // server list wouldn't count any more.
-            ("2", "profile.old_format", "older test version"),
-            ("4", "input.cannot", "newer version"),
+            ("4", "profile.old_format", "older test version"),
+            ("6", "input.cannot", "newer version"),
         ] {
-            let other = now.replace("\"version\": 3", &format!("\"version\": {version}"));
+            let other = now.replace("\"version\": 5", &format!("\"version\": {version}"));
             std::fs::write(&file, other).unwrap();
             let before = all_files(d.path());
             let e = pooch_core::profile::Profile::open(dir).unwrap_err();
@@ -444,7 +448,7 @@ fn a_profile_from_another_version_is_refused_and_left_alone() {
         std::fs::write(&file, "{\"version\": 1}").unwrap();
         let e = pooch_core::profile::Profile::open(dir).unwrap_err();
         assert_eq!(e.code(), "profile.old_format", "{e}");
-        std::fs::write(&file, now.replace("\"version\": 3", "\"version\": 2")).unwrap();
+        std::fs::write(&file, now.replace("\"version\": 5", "\"version\": 4")).unwrap();
     }
     // The ways that write to a folder without opening it first.
     let before = all_files(d.path());

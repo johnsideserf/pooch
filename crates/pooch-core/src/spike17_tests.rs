@@ -1049,7 +1049,7 @@ fn the_server_takes_only_the_owners_word_that_the_code_is_saved() {
 /// An app that says no level, or a lower one, can't read what is in the
 /// community, and would go on trusting devices that are out, or doesn't
 /// even understand the server (level 1: it would hang up and dial again
-/// for ever, and blame the network; level 2: a server was an admin then, so
+/// for ever, and blame the network; before level 5 a server was an admin, so
 /// it would judge the same entries by other rules). It is told to update and
 /// gets nothing else.
 #[test]

@@ -77,7 +77,7 @@ Spike 4 kept openmls's state in `openmls_memory_storage` and saved it whole in `
 
   A crash before the commit loses the whole step (nothing was sent). A crash after it keeps the whole step. Saves are incremental: only changed keys are written.
 - **Rollback** (spike 4's fork handling) restores a stored copy of a group. The next flush replaces that group's keys wholesale.
-- **The record layout** is in `pooch-group/src/persist.rs`. openmls's keys match the reference in-memory store's encoding. So do its values, except that a list of bytes is stored as bytes and not as a JSON list of numbers, which takes about 3.5 times as much (`pooch-group/src/pack.rs`). State that was saved before that is still read, and the next save writes the whole file anew. An older version of Pooch can't read it after that.
+- **The record layout** is in `pooch-group/src/persist.rs`. openmls's keys match the reference in-memory store's encoding. So do its values, except that a list of bytes is stored as bytes and not as a JSON list of numbers, which takes about 3.5 times as much (`pooch-group/src/pack.rs`). A profile folder from an earlier test version is refused before any of it is read.
 - **Old profiles.** A profile that still has `mls.cbor` is refused, with no migration (as decided). *(Since [spike 17](spike-17.md) the version in `profile.json` says so, for every older folder.)*
 
   > The profile in … was made by an older test version of Pooch. Its encryption keys are stored in a way this version no longer reads, so it can't be opened.

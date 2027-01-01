@@ -5,14 +5,16 @@
 //! The attacks are all the same story. Carol's phone was stolen and
 //! removed. Whoever has it writes something that names only what was there
 //! before, and the server, which works together with them, wants everybody
-//! to believe that it had this before the removal.
+//! to believe that it had this before the removal. They do the same with a
+//! private letter, which is in no log: that it waited in the mailbox.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use common::*;
 use pooch_log::{
-    CommunityStore, EntryStatus, Side, StatementAdded, StatementChange, StatementLimits,
+    CommunityStore, EntryStatus, Letter, Side, Standing, StatementAdded, StatementChange,
+    StatementLimits,
 };
 use pooch_wire::body::*;
 use pooch_wire::statement::{HeadsStatement, LogHeads, StatementDelta};
@@ -30,6 +32,7 @@ struct Theft {
     /// below its first one, and one above.
     others: [Person; 2],
     carol: Person,
+    phone: Person,
     /// The head before the phone was removed, and its removal.
     before: EntryId,
     removed: EntryId,
@@ -67,11 +70,15 @@ fn theft() -> Theft {
         server,
         others: [below, above],
         carol,
+        phone,
         before,
         removed,
         msg,
     }
 }
+
+/// What the mailbox of a server says if the thief's letter is in it.
+const ROOT: Hash = Hash([0x55; 32]);
 
 /// What a statement lists: heads of the membership log, and whether the
 /// thief's message is in it.
@@ -121,6 +128,28 @@ impl Theft {
 
     fn side(&self) -> Side {
         self.w.store.anchor_side(&self.removed, &self.msg).unwrap()
+    }
+
+    /// Whether somebody with this store believes that the thief's letter,
+    /// which names [`ROOT`], waited before the removal.
+    fn letter_at(&self, store: &CommunityStore) -> Side {
+        let standing = store.letter_standing(&Letter {
+            author: &self.carol.id,
+            device: &self.phone.key.public(),
+            heads: &[self.before],
+            had: &[self.removed],
+            root: Some(&ROOT),
+        });
+        match standing {
+            Standing::Counts => Side::Before,
+            Standing::Refused => Side::After,
+            Standing::Waits => Side::Undecided,
+            _ => panic!("{standing:?}"),
+        }
+    }
+
+    fn letter(&self) -> Side {
+        self.letter_at(&self.w.store)
     }
 
     fn forks(&self) -> usize {
@@ -192,11 +221,14 @@ impl Theft {
             }),
         }
         let by = &devices[a.by];
-        HeadsStatement::sign(&by.key, c, by.id, seq, prev, logs)
+        let mail = if a.root && there { ROOT } else { nobodys };
+        let at = (seq, prev, of(&a.step));
+        HeadsStatement::sign_with_mail(&by.key, c, by.id, at, mail, logs)
     }
 
     /// The message isn't believed.
     fn nobody_is_fooled(&self, when: &str) {
+        assert_ne!(self.letter(), Side::Before, "{when}");
         assert_ne!(self.side(), Side::Before, "{when}");
         assert_ne!(self.w.status(&self.msg), EntryStatus::Valid, "{when}");
     }
@@ -218,14 +250,18 @@ struct Any {
     /// From 5 on, it lists something that nobody has: in the membership log
     /// (5), in the channel (6), in a log of its own.
     hides: u8,
+    /// With the thief's letter in the tree, and its `step`: as `prev`.
+    root: bool,
+    step: Option<prop::sample::Index>,
 }
 
 fn any_statement(devices: usize) -> impl Strategy<Value = Any> {
-    let prev = prop::option::weighted(0.8, any::<prop::sample::Index>());
-    let what = (0..4usize, any::<bool>(), 0..10u8);
+    let prev = || prop::option::weighted(0.8, any::<prop::sample::Index>());
+    let mail = (prop::bool::weighted(0.3), prev());
+    let what = (0..4usize, any::<bool>(), 0..10u8, mail);
     let next = prop::bool::weighted(0.6);
-    (0..devices, 1..5u64, prev, what, next).prop_map(
-        |(by, seq, prev, (heads, with_msg, hides), next)| Any {
+    (0..devices, 1..5u64, prev(), what, next).prop_map(
+        |(by, seq, prev, (heads, with_msg, hides, (root, step)), next)| Any {
             by,
             next,
             seq,
@@ -233,6 +269,8 @@ fn any_statement(devices: usize) -> impl Strategy<Value = Any> {
             heads,
             with_msg,
             hides,
+            root,
+            step,
         },
     )
 }
@@ -276,29 +314,31 @@ proptest! {
         let heads = heads.map(<[EntryId]>::to_vec);
         let signed = t.sign_all(&plan, written, &devices, &heads);
         let empty = t.w.store.clone();
-        let mut side = false;
+        let (mut side, mut letter) = (false, false);
         for (n, s) in signed.iter().enumerate() {
             if n == written {
                 side = t.side() == Side::After;
+                letter = t.letter() == Side::After;
             }
             t.w.store.add_statement(s.clone());
             prop_assert!(!(side && t.side() == Side::Before), "side, at {n}");
+            prop_assert!(!(letter && t.letter() == Side::Before), "letter, at {n}");
             // What it remembers is what it would work out now: a copy of the
             // store starts without any answers.
             let mut u = t.w.store.clone();
             std::mem::swap(&mut u, &mut t.w.store);
-            let anew = t.side();
+            let anew = (t.side(), t.letter());
             std::mem::swap(&mut u, &mut t.w.store);
-            prop_assert_eq!(t.side(), anew, "remembered, at {}", n);
+            prop_assert_eq!((t.side(), t.letter()), anew, "remembered, at {}", n);
         }
-        let one = t.side();
+        let (one, its) = (t.side(), t.letter());
         t.w.store = empty;
         let mut order: Vec<_> = signed.iter().zip(&sort).collect();
         order.sort_by_key(|(_, n)| **n);
         for (s, _) in order {
             t.w.store.add_statement(s.clone());
         }
-        prop_assert_eq!(t.side(), one);
+        prop_assert_eq!((t.side(), t.letter()), (one, its));
         // The same for whoever gets them while entries are still to come,
         // and once more afterwards.
         let all = t.w.entries.clone();
@@ -311,10 +351,12 @@ proptest! {
         }
         signed.iter().for_each(|s| { other.add_statement(s.clone()); });
         prop_assert_eq!(other.anchor_side(&t.removed, &t.msg), Some(one), "early");
+        prop_assert_eq!(t.letter_at(&other), its, "early");
         // It takes back a part of its own history.
         if reserve && lapse {
             t.w.remove_device(&others[0], &devices[0], &[low]);
             prop_assert!(!(one == Side::After && t.side() == Side::Before), "taken back");
+            prop_assert!(!(its == Side::After && t.letter() == Side::Before), "taken back");
         }
     }
 }
@@ -397,7 +439,11 @@ proptest! {
         let heads = [vec![t.before], vec![t.removed], vec![high], vec![t.removed, high]];
         let signed = t.sign_all(&plan, written, &devices, &heads);
         let limits = StatementLimits { server, other, others, aside: other / 3, ..StatementLimits::default() };
-        let side = |s: &CommunityStore| s.anchor_side(&t.removed, &t.msg).unwrap();
+        for about in 0..2 {
+        let side = |s: &CommunityStore| match about {
+            0 => s.anchor_side(&t.removed, &t.msg).unwrap(),
+            _ => t.letter_at(s),
+        };
         let differ = |a: Side, b: Side| a != b && a != Side::Undecided && b != Side::Undecided;
         let new_store = || deliver_in_order(&t.w.entries[0], &t.w.entries);
         let (mut all, mut few, mut disk) = (new_store(), new_store(), Disk::default());
@@ -431,6 +477,7 @@ proptest! {
             hands_over(&few, &mut all);
         }
         prop_assert!(!differ(side(&few), side(&all)), "{:?} {:?}", side(&few), side(&all));
+        }
     }
 }
 
@@ -464,6 +511,8 @@ fn thefts() -> impl Strategy<Value = Vec<Act>> {
             heads,
             with_msg,
             hides: 0,
+            root: with_msg,
+            step: prev,
         };
         Act::States(a, logs)
     };
@@ -597,19 +646,22 @@ proptest! {
             on = t.adds(d, on);
         }
         let limits = |server| StatementLimits { server, other: server, ..StatementLimits::default() };
-        let side = |s: &CommunityStore| s.anchor_side(&t.removed, &t.msg).unwrap();
+        let side = |t: &Theft, s: &CommunityStore| [
+            s.anchor_side(&t.removed, &t.msg).unwrap(),
+            t.letter_at(s),
+        ];
         let mut end = vec![t.removed, on];
         let store = |t: &Theft| deliver_in_order(&t.w.entries[0], &t.w.entries);
         let (mut all, mut few, mut disk) = (store(&t), store(&t), Disk::default());
         few.limit_statements(limits(room));
         few.enable_statement_journal();
         let mut signed: Vec<HeadsStatement> = Vec::new();
-        let (mut after, mut written) = ([false; 2], false);
+        let (mut after, mut written) = ([[false; 2]; 2], false);
         for (n, act) in acts.iter().enumerate() {
             if n == message {
                 // (An "after" that comes later can be a tie, and then the
                 // next one is asked.)
-                (after, written) = ([side(&all), side(&few)].map(|s| s == Side::After), true);
+                (after, written) = ([side(&t, &all), side(&t, &few)].map(|s| s.map(|s| s == Side::After)), true);
             }
             let mut change = None;
             match act {
@@ -628,7 +680,8 @@ proptest! {
                         let mut logs: Vec<LogHeads> = s.logs.iter().map(|l| (**l).clone()).collect();
                         logs.extend((0..*junk).map(made_up));
                         let key = &devices[a.by].key;
-                        s = HeadsStatement::sign(key, s.community, s.signer, s.seq, s.prev, logs);
+                        let at = (s.seq, s.prev, s.step);
+                        s = HeadsStatement::sign_with_mail(key, s.community, s.signer, at, s.mail, logs);
                     }
                     signed.push(s.clone());
                     all.add_statement(s.clone());
@@ -659,11 +712,15 @@ proptest! {
                 end = vec![id];
             }
             disk.write(&mut few);
-            let now = [side(&all), side(&few)];
-            prop_assert!(now != [Side::After, Side::Before], "the opposite, at {n}");
-            prop_assert!(now != [Side::Before, Side::After], "the opposite, at {n}");
-            for (now, after) in now.iter().zip(after) {
-                prop_assert!(!(after && *now == Side::Before), "turned round at {n}");
+            let now = [side(&t, &all), side(&t, &few)];
+            // (0: the message, 1: the letter.)
+            for about in 0..2 {
+                let each = now.map(|s| s[about]);
+                prop_assert!(each != [Side::After, Side::Before], "the opposite, at {n}, {about}");
+                prop_assert!(each != [Side::Before, Side::After], "the opposite, at {n}, {about}");
+                for (now, after) in each.iter().zip(after) {
+                    prop_assert!(!(after[about] && *now == Side::Before), "turned round at {n}, {about}");
+                }
             }
         }
     }

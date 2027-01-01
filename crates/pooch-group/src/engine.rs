@@ -374,7 +374,7 @@ pub struct Engine {
     /// How many old states were worked out in this step ([`NEW_LOOKS`]).
     new_looks: usize,
     /// The key log as far as it was read.
-    kept: Kept,
+    pub(crate) kept: Kept,
     /// Set when a step found nothing to do ([`Engine::step`]).
     pub(crate) resting: Option<Rest>,
     left_out: bool,

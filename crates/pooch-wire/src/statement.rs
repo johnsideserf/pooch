@@ -19,12 +19,22 @@
 //! ```text
 //! logs   = [[log, [head…]]…]
 //! list   = BLAKE3(["pooch/heads-list/v1", logs])
-//! signed = ["pooch/heads-statement/v3", community, signer, device, seq,
-//!           prev / null, list]
-//! head   = [community, signer, device, seq, prev / null, list, sig]
+//! signed = ["pooch/heads-statement/v4", community, signer, device, seq,
+//!           prev / null, step / null, mail, list]
+//! head   = [community, signer, device, seq, prev / null, step / null, mail,
+//!           list, sig]
 //! id     = BLAKE3(head)
 //! delta  = [head, base / null, logs that differ from those of base]
 //! ```
+//!
+//! `mail` ties a server to the letters that waited in its mailbox when
+//! somebody or some device was put out, without saying how many there were:
+//! it is random if there was none ([`crate::posted`]). `step` names the last
+//! statement before this one that was the first to cover a cut-off: that
+//! somebody or some device was put out, an agent was stopped, or that this
+//! was undone. Those are the ones that everybody keeps longest, so whoever
+//! holds a statement can follow `step` back and be sure that what they find
+//! was signed earlier.
 //!
 //! `seq` starts at 1 for every device and has no gaps. `prev` is the
 //! statement right before; for the first one of a device, the last that it
@@ -50,8 +60,9 @@ use crate::codec::{Dec, Enc, decode_canonical};
 use crate::{CommunityId, EntryId, IdentityId, LogId, WireError};
 
 /// Domain separation for heads statements (version 2: signer, device and
-/// `prev` are signed; version 3: a hash of the list instead of the list).
-pub const STATEMENT_CONTEXT: &str = "pooch/heads-statement/v3";
+/// `prev` are signed; version 3: a hash of the list instead of the list;
+/// version 4: `step` and `mail`).
+pub const STATEMENT_CONTEXT: &str = "pooch/heads-statement/v4";
 /// Domain separation for the hash of the list of heads.
 pub const HEADS_LIST_CONTEXT: &str = "pooch/heads-list/v1";
 
@@ -79,6 +90,13 @@ pub struct HeadsStatement {
     /// The ID of the statement right before this one ([`Self::follows`]).
     /// `None` only for the first one of a signer.
     pub prev: Option<Hash>,
+    /// The ID of the last statement of this chain before this one that has
+    /// another state of the membership log than its own `prev`, or starts
+    /// the chain.
+    pub step: Option<Hash>,
+    /// What waited in the server's mailbox ([`crate::posted`]), or
+    /// something random. Zero from anybody who has no mailbox.
+    pub mail: Hash,
     /// The hash of `logs`, which the signature covers.
     pub list: Hash,
     /// The signature by `device`.
@@ -146,7 +164,7 @@ fn find<'a>(logs: &'a [Arc<LogHeads>], log: &LogId) -> Option<&'a Arc<LogHeads>>
 impl HeadsStatement {
     fn signing_bytes(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.array(7).str(STATEMENT_CONTEXT);
+        e.array(9).str(STATEMENT_CONTEXT);
         self.write_signed(&mut e);
         e.into_bytes()
     }
@@ -159,17 +177,41 @@ impl HeadsStatement {
             .opt(&self.prev, |e, p| {
                 e.hash(p);
             })
+            .opt(&self.step, |e, s| {
+                e.hash(s);
+            })
+            .hash(&self.mail)
             .hash(&self.list);
     }
 
-    /// Signs a statement with `key` as a device of `signer`. `logs` is
-    /// sorted and deduplicated first.
+    /// Whether it lists just these heads, in whatever order.
+    pub fn lists(&self, logs: Vec<LogHeads>) -> bool {
+        self.logs == normalise(logs)
+    }
+
+    /// [`HeadsStatement::sign_with_mail`] of a chain that has no mailbox
+    /// and names no `step`.
     pub fn sign(
         key: &SigningKey,
         community: CommunityId,
         signer: IdentityId,
         seq: u64,
         prev: Option<Hash>,
+        logs: Vec<LogHeads>,
+    ) -> HeadsStatement {
+        let at = (seq, prev, None);
+        Self::sign_with_mail(key, community, signer, at, Hash::ZERO, logs)
+    }
+
+    /// Signs a statement with `key` as a device of `signer`. `at` is its
+    /// place in the chain: `seq`, `prev` and `step`. `logs` is sorted and
+    /// deduplicated first.
+    pub fn sign_with_mail(
+        key: &SigningKey,
+        community: CommunityId,
+        signer: IdentityId,
+        (seq, prev, step): (u64, Option<Hash>, Option<Hash>),
+        mail: Hash,
         logs: Vec<LogHeads>,
     ) -> HeadsStatement {
         let logs = normalise(logs);
@@ -179,6 +221,8 @@ impl HeadsStatement {
             device: key.public(),
             seq,
             prev,
+            step,
+            mail,
             list: list_hash(&logs),
             sig: Signature([0; 64]),
             logs,
@@ -235,20 +279,22 @@ impl HeadsStatement {
     }
 
     fn write_head(&self, e: &mut Enc) {
-        e.array(7);
+        e.array(9);
         self.write_signed(e);
         e.bytes(&self.sig.0);
     }
 
     /// Everything but the list.
     fn read_head(d: &mut Dec<'_>) -> Result<HeadsStatement, WireError> {
-        d.array_of(7)?;
+        d.array_of(9)?;
         Ok(HeadsStatement {
             community: d.hash()?,
             signer: d.hash()?,
             device: d.key()?,
             seq: d.u64()?,
             prev: d.opt(|d| d.hash())?,
+            step: d.opt(|d| d.hash())?,
+            mail: d.hash()?,
             list: d.hash()?,
             sig: <[u8; 64]>::try_from(d.bytes()?)
                 .map(Signature)
@@ -435,8 +481,10 @@ mod tests {
     #[test]
     fn every_signed_field_is_covered() {
         let s = statement(3, Some(h(4)));
-        let changes: [fn(&mut HeadsStatement); 8] = [
+        let changes: [fn(&mut HeadsStatement); 10] = [
             |t| t.community = h(9),
+            |t| t.step = Some(h(9)),
+            |t| t.mail = h(9),
             |t| t.seq = 4,
             |t| t.prev = None,
             |t| t.signer = h(9),

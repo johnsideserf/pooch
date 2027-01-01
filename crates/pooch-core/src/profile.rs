@@ -266,12 +266,14 @@ impl ProfileConfig {
 
 /// The version of a profile folder. One from another version is refused
 /// before anything in it is read or written: what its log and keys mean may
-/// have changed. (In those of version 2 the community's server was an admin,
-/// so its server list wouldn't count any more, and the groups' keys were
-/// stored in another way.) An app from back then would also judge what is in
-/// the log by other rules, so [`crate::control::LEVEL`] is raised with this,
-/// and servers turn it away.
-pub const VERSION: u32 = 3;
+/// have changed. In those before 4 the server's statements have another
+/// format. A server that can't read its own takes them for lost and never
+/// signs again, so nobody could write. In those before 5 the community's
+/// server was an admin, so its server list wouldn't count any more, and the
+/// groups' keys were stored in another way. An app from back then would also
+/// judge what is in the log by other rules, so [`crate::control::LEVEL`] is
+/// raised with this, and servers turn it away.
+pub const VERSION: u32 = 5;
 
 /// Reads the settings in the profile folder `dir`, without locking it.
 pub fn read_config(dir: &Path) -> Result<ProfileConfig, CoreError> {

@@ -186,6 +186,21 @@ struct Net {
     busy: BTreeMap<(PeerId, PeerId), u64>,
     groups: Option<BTreeMap<PeerId, usize>>,
     stats: NetStats,
+    recorded: Option<Vec<Recorded>>,
+    faults_for: Option<u8>,
+}
+
+/// A frame as somebody on the wire sees it (see [`MemNetwork::record`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recorded {
+    /// The tick it was sent at.
+    pub tick: u64,
+    /// Who sent it.
+    pub from: PeerId,
+    /// To whom.
+    pub to: PeerId,
+    /// The bytes.
+    pub bytes: Vec<u8>,
 }
 
 fn link(a: PeerId, b: PeerId) -> (PeerId, PeerId) {
@@ -280,7 +295,19 @@ impl Net {
         self.stats.frames_sent += 1;
         self.stats.bytes_sent += bytes.len() as u64;
         self.stats.largest_frame_sent = self.stats.largest_frame_sent.max(bytes.len());
+        if let Some(r) = &mut self.recorded {
+            r.push(Recorded {
+                tick: self.now,
+                from,
+                to,
+                bytes: bytes.clone(),
+            });
+        }
         let wait = self.queueing(from, to, bytes.len());
+        if self.faults_for.is_some_and(|c| bytes.first() != Some(&c)) {
+            self.schedule(wait + 1, from, to, Packet::Frame { link_gen, bytes });
+            return;
+        }
         if self.rng.chance(self.faults.drop_per_mille) {
             self.stats.frames_dropped += 1;
             return;
@@ -391,8 +418,17 @@ impl MemNetwork {
                 busy: BTreeMap::new(),
                 groups: None,
                 stats: NetStats::default(),
+                recorded: None,
+                faults_for: None,
             })),
         }
+    }
+
+    /// Keeps a copy of every frame that is sent from now on, for tests that
+    /// ask who gets what. Hands over what was recorded before.
+    pub fn record(&self) -> Vec<Recorded> {
+        let mut net = self.inner.borrow_mut();
+        net.recorded.replace(Vec::new()).unwrap_or_default()
     }
 
     /// Adds a node with the standard frame limit and returns its transport.
@@ -440,6 +476,12 @@ impl MemNetwork {
     /// Sets the faults applied to frames sent from now on.
     pub fn set_faults(&self, faults: Faults) {
         self.inner.borrow_mut().faults = faults;
+    }
+
+    /// From now on the faults hit only frames that begin with this byte
+    /// (`None`: all). The others take one tick and none is lost.
+    pub fn set_faults_for(&self, first: Option<u8>) {
+        self.inner.borrow_mut().faults_for = first;
     }
 
     /// Limits each direction of every link to `bytes_per_tick` (spike 9):

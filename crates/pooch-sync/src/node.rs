@@ -547,6 +547,9 @@ pub struct SyncNode {
     // Server side.
     stmt_seq: u64,
     last_statement: Option<HeadsStatement>,
+    /// See [`SyncNode::state_mail`].
+    mail: Option<Hash>,
+    mail_soon: bool,
     last_statement_at: Option<u64>,
     // Member side.
     statements: BTreeMap<(u64, pooch_wire::Hash), HeadsStatement>,
@@ -730,6 +733,8 @@ impl SyncNode {
             outbox: VecDeque::new(),
             stmt_seq: last,
             last_statement: None,
+            mail: None,
+            mail_soon: false,
             last_statement_at: None,
             statements: BTreeMap::new(),
             pending_pairs: BTreeMap::new(),
@@ -991,6 +996,18 @@ impl SyncNode {
     /// Server statements held (members).
     pub fn statements(&self) -> impl Iterator<Item = &HeadsStatement> {
         self.statements.values()
+    }
+
+    /// What the statements that this server signs from now on say about its
+    /// mailbox: the root of a tree ([`pooch_wire::posted`]), or `None` if
+    /// there is nothing to say, which nobody can tell from the outside. The
+    /// first statement after a removal has to carry the root, so this comes
+    /// before [`SyncNode::tick`], which signs.
+    ///
+    /// `soon`: there is one, but it isn't ready. The next statement waits for
+    /// it, a few seconds at most.
+    pub fn state_mail(&mut self, root: Option<Hash>, soon: bool) {
+        (self.mail, self.mail_soon) = (root, soon);
     }
 
     /// The last statement this node signed (server).
@@ -2809,7 +2826,7 @@ impl SyncNode {
         let due = self
             .last_statement_at
             .is_none_or(|t| self.now >= t + lim.statement_every);
-        if !due {
+        if !due || self.mail_soon {
             return;
         }
         if self.cfg.role != Role::Server {
@@ -2848,25 +2865,13 @@ impl SyncNode {
         if self.lost_something() || self.after_loss > 0 {
             return;
         }
-        let last = latest.as_ref().map_or(0, |s| s.seq);
-        let seq = last.max(self.cfg.stated) + 1;
-        // The first one of a device builds on what another device of the
-        // same signer stated last, as far as that is known here: about what
-        // that one covers, it has nothing to say.
-        let before = latest
-            .clone()
-            .or_else(|| self.store.statement_before(&signer.identity, &key).cloned());
-        let s = HeadsStatement::sign(
-            &signer.key,
-            self.store.community(),
-            signer.identity,
-            seq,
-            before.as_ref().map(HeadsStatement::id),
-            self.all_heads(),
-        );
+        // (Before anything is worked out and signed: in a quiet community
+        // that would be for nothing at every tick.)
+        let heads = self.all_heads();
         if let Some(l) = latest
             .as_ref()
-            .filter(|l| l.logs == s.logs && l.signer == s.signer)
+            .filter(|l| l.signer == signer.identity && l.lists(heads.clone()))
+            .filter(|l| self.mail.is_none_or(|root| root == l.mail))
         {
             // Nothing new to state. A server that just restarted still has
             // to say its last statement again: its peers' connections are
@@ -2880,6 +2885,33 @@ impl SyncNode {
             }
             return;
         }
+        let last = latest.as_ref().map_or(0, |s| s.seq);
+        let seq = last.max(self.cfg.stated) + 1;
+        // The first one of a device builds on what another device of the
+        // same signer stated last, as far as that is known here: about what
+        // that one covers, it has nothing to say.
+        let before = latest
+            .clone()
+            .or_else(|| self.store.statement_before(&signer.identity, &key).cloned());
+        let step = before.as_ref().and_then(|l| self.store.step_after(l));
+        let mail = match (self.cfg.role, self.mail) {
+            (Role::Server, Some(root)) => root,
+            // Nobody else can work it out, and nobody can tell it from the
+            // root of a tree.
+            (Role::Server, None) => {
+                let nothing = signer.key.sign(format!("no mail, {seq}").as_bytes());
+                pooch_crypto::hash_blake3(&nothing.0)
+            }
+            _ => Hash::ZERO,
+        };
+        let s = HeadsStatement::sign_with_mail(
+            &signer.key,
+            self.store.community(),
+            signer.identity,
+            (seq, before.as_ref().map(HeadsStatement::id), step),
+            mail,
+            heads,
+        );
         match self.store.add_statement(s.clone()) {
             StatementAdded::Kept | StatementAdded::Held => {}
             // A server states its view even if nobody listed it (then nobody
@@ -3495,6 +3527,77 @@ mod tests {
         assert_eq!((s.seq, s.prev, s.device), (1, Some(last.id()), device));
         assert_eq!(s.logs, last.logs);
         assert!(new.store().statement_forks().is_empty());
+    }
+
+    /// `step` leads to the last statement at which somebody or some device
+    /// was put out, past all others: those are let go of first.
+    #[test]
+    fn a_step_names_the_last_one_that_put_somebody_out() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind, DeviceChange};
+        let key = SigningKey::from_seed([1; 32]);
+        let sign = |body: Body, seq: u64, parents: Vec<EntryId>| {
+            let c = parents.first().copied().unwrap_or(Hash::ZERO);
+            pooch_wire::Entry {
+                community: c,
+                log: c,
+                kind: body.kind(),
+                author: c,
+                seq,
+                parents,
+                body: body.encode(),
+                ..pooch_wire::Entry::default()
+            }
+        };
+        let g = sign(
+            Body::CommunityGenesis(CommunityGenesis {
+                name: "pack".into(),
+                community_kind: CommunityKind::Standard,
+                expires_at: None,
+                recovery: SigningKey::from_seed([2; 32]).public(),
+            }),
+            0,
+            Vec::new(),
+        )
+        .sign(&key);
+        let c = g.id();
+        let mut node = SyncNode::new(NodeConfig::server(c, key.duplicate()), g.bytes()).unwrap();
+        let phone = |n: u8| DeviceChange {
+            device: SigningKey::from_seed([n; 32]).public(),
+        };
+        let bodies = [
+            Body::DeviceAdd(phone(10)),
+            Body::DeviceAdd(phone(11)),
+            Body::DeviceRemove(phone(10)),
+            Body::DeviceAdd(phone(12)),
+            Body::DeviceAdd(phone(13)),
+            Body::DeviceRemove(phone(11)),
+            Body::DeviceAdd(phone(14)),
+            Body::DeviceAdd(phone(15)),
+        ];
+        let (mut now, mut on, mut said) = (0, c, Vec::new());
+        for (n, body) in bodies.into_iter().enumerate() {
+            let mut e = sign(body, n as u64 + 1, vec![on]);
+            (e.community, e.log, e.author) = (c, c, c);
+            let e = e.sign(&key);
+            node.add_local(e.bytes()).unwrap();
+            on = e.id();
+            for _ in 0..50 {
+                now += 1;
+                node.tick(now);
+            }
+            said.push(node.last_statement().unwrap().clone());
+        }
+        let step = |n: usize| said[n].step;
+        for n in 0..3 {
+            assert_eq!(step(n), None, "nobody was put out before {n}");
+        }
+        for n in 3..6 {
+            assert_eq!(step(n), Some(said[2].id()), "{n}");
+        }
+        for n in 6..8 {
+            assert_eq!(step(n), Some(said[5].id()), "{n}");
+        }
     }
 
     #[test]
