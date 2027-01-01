@@ -597,10 +597,7 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
         let counts = self.src.counts();
         let back =
             |a: &&usize| written.enters.contains(**a) && counts.contains(**a) && self.past.has(**a);
-        let mut back = writes.into_iter().flatten().filter(back).peekable();
-        if back.peek().is_none() {
-            return true;
-        }
+        let mut back = writes.into_iter().flatten().filter(back);
         let mut lifted = top.nodes();
         lifted.retain(|n| written.lifts.contains(*n));
         let known = self.graph.closure(&lifted);

@@ -595,6 +595,8 @@ fn a_ban_that_a_list_cancels_has_a_line() {
     let on = f.log.add(&f.server, &dave, &[dave.id]);
     let ban = f.log.ban(&f.alice, &f.carol, &[on]);
     let other = f.log.ban(&f.bob, &dave, &[on]);
+    // (Nor has what nobody without a rank can do.)
+    f.log.ban(&dave, &f.carol, &[on]);
     let list = f
         .log
         .write(&f.owner, listing(&[&f.server, &f.carol]), &[on]);

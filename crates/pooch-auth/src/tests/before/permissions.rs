@@ -713,21 +713,20 @@ impl LabelPolicy for Policy<'_> {
         let Some(had) = circle.iter().copied().filter(gives_up).map(rank).max() else {
             return false;
         };
-        rank(e) <= had
-            && circle.iter().all(|&a| {
-                let body = self.body(a).expect("it waits");
-                let puts_out = match &st.facts[a] {
-                    Some(f) => f.removal_of == Some(who),
-                    None => self.may_put_out[a] == Some(who),
-                } && rank(a) >= had;
-                let above = rank(a) > had
-                    && !matches!(body, Body::MemberAdd(_) | Body::Unban(_))
-                    && rules::structural_target(body) == Some(TargetKey::Member(who));
-                // (A role from above may turn out to be a higher one.)
-                let open = st.facts[a].is_none() && matches!(body, Body::RoleSet(_));
-                let sure = puts_out && (!open || rank(a) == had);
-                !(puts_out || above) || (sure && graph.concurrent(a, e))
-            })
+        circle.iter().all(|&a| {
+            let body = self.body(a).expect("it waits");
+            let puts_out = match &st.facts[a] {
+                Some(f) => f.removal_of == Some(who),
+                None => self.may_put_out[a] == Some(who),
+            } && rank(a) >= had;
+            let above = rank(a) > had
+                && !matches!(body, Body::MemberAdd(_) | Body::Unban(_))
+                && rules::structural_target(body) == Some(TargetKey::Member(who));
+            // (A role from above may turn out to be a higher one.)
+            let open = st.facts[a].is_none() && matches!(body, Body::RoleSet(_));
+            let sure = puts_out && (!open || rank(a) == had);
+            !(puts_out || above) || (sure && graph.concurrent(a, e))
+        })
     }
 }
 

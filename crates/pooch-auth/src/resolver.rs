@@ -570,7 +570,9 @@ impl Resolution {
     /// This looks at nothing outside the circle. Another circle may not be
     /// loosened yet, and which one comes first is different from device to
     /// device. (Whatever can void an entry of the circle whose facts are
-    /// known is in it as well: that one waits for it.)
+    /// known is in it as well: that one waits for it. So is the word of
+    /// whoever gave the person a higher rank beside all this, or that is
+    /// settled.)
     pub(crate) fn void_either_way(&self, input: &Input<'_>, circle: &[usize]) -> Vec<usize> {
         let graph = input.graph;
         // Who gave up their own rank, with the highest that it was, and
@@ -612,15 +614,14 @@ impl Resolution {
             theirs.entry(input.author(e)).or_default().push(e);
         }
         let mut out = Vec::new();
-        for (who, (rank, against, sure)) in gave_up {
+        for (who, (_, against, sure)) in gave_up {
             if !sure {
                 continue;
             }
             let seen_by_them = graph.closure(&against);
             let them: BitSet = against.into_iter().collect();
             let beside = |e: &usize| {
-                self.seniority(*e) <= rank
-                    && input.body(*e).is_some_and(rules::is_authority_kind)
+                input.body(*e).is_some_and(rules::is_authority_kind)
                     && !seen_by_them.contains(*e)
                     && graph.past(*e).last_of(&[&them], usize::MAX, true).is_none()
             };
