@@ -2861,6 +2861,25 @@ impl SyncNode {
         if self.lost_something() || self.after_loss > 0 {
             return;
         }
+        // (Before anything is worked out and signed: in a quiet community
+        // that would be for nothing at every tick.)
+        let heads = self.all_heads();
+        if let Some(l) = latest
+            .as_ref()
+            .filter(|l| l.signer == signer.identity && l.lists(heads.clone()))
+        {
+            // Nothing new to state. A server that just restarted still has
+            // to say its last statement again: its peers' connections are
+            // new, and they don't send until they heard it on this one.
+            if self.cfg.role == Role::Server && self.last_statement.is_none() {
+                let l = l.clone();
+                self.last_statement = Some(l.clone());
+                for peer in self.ready_peers() {
+                    self.send_statement(peer, l.clone());
+                }
+            }
+            return;
+        }
         let last = latest.as_ref().map_or(0, |s| s.seq);
         let seq = last.max(self.cfg.stated) + 1;
         // The first one of a device builds on what another device of the
@@ -2886,24 +2905,8 @@ impl SyncNode {
             signer.identity,
             (seq, before.as_ref().map(HeadsStatement::id), step),
             mail,
-            self.all_heads(),
+            heads,
         );
-        if let Some(l) = latest
-            .as_ref()
-            .filter(|l| l.logs == s.logs && l.signer == s.signer)
-        {
-            // Nothing new to state. A server that just restarted still has
-            // to say its last statement again: its peers' connections are
-            // new, and they don't send until they heard it on this one.
-            if self.cfg.role == Role::Server && self.last_statement.is_none() {
-                let l = l.clone();
-                self.last_statement = Some(l.clone());
-                for peer in self.ready_peers() {
-                    self.send_statement(peer, l.clone());
-                }
-            }
-            return;
-        }
         match self.store.add_statement(s.clone()) {
             StatementAdded::Kept | StatementAdded::Held => {}
             // A server states its view even if nobody listed it (then nobody

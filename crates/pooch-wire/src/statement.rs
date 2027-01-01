@@ -184,6 +184,11 @@ impl HeadsStatement {
             .hash(&self.list);
     }
 
+    /// Whether it lists just these heads, in whatever order.
+    pub fn lists(&self, logs: Vec<LogHeads>) -> bool {
+        self.logs == normalise(logs)
+    }
+
     /// [`HeadsStatement::sign_with_mail`] of a chain that has no mailbox
     /// and names no `step`.
     pub fn sign(
