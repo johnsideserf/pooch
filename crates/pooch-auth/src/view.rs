@@ -5,13 +5,13 @@
 //!
 //! 1. identity chains ([`pooch_identity::Identities`]), which need nothing
 //!    from the community layer;
-//! 2. permissions, through a [`Resolver`] (default
-//!    [`StrongRemovalResolver`]).
+//! 2. permissions ([`crate::resolver`]).
 //!
 //! The view is a pure function of the set of entries. Rebuild it whenever an
-//! entry arrives: validity is not monotone (a late owner action can
-//! invalidate a removal and so revive what it had knocked out), so verdicts
-//! are always recomputed from the whole log, never patched.
+//! entry arrives, or go on from the last one ([`MembershipView::with`]), which
+//! gives the same. Validity is not monotone: a late owner action can
+//! invalidate a removal and so revive what it had knocked out. So verdicts
+//! are only kept if nothing new can touch them, and never patched.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -19,15 +19,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pooch_crypto::PublicKey;
 use pooch_identity::{IdOp, IdReason, Identities};
-use pooch_wire::body::Body;
-use pooch_wire::dag::{BitSet, CausalGraph};
+use pooch_wire::body::{Body, Role};
+use pooch_wire::dag::{BitSet, CausalGraph, Nodes};
 use pooch_wire::label::Label;
 use pooch_wire::{ChannelId, CommunityId, EntryId, IdentityId, Kind, LogClass, SignedEntry};
 
 use crate::content::ContentCheck;
-use crate::resolver::{Parsed, Resolution, Resolver, ResolverInput, StrongRemovalResolver};
+use crate::resolver::{Input, Parsed, Resolution};
 use crate::rules::{Facts, Reason};
-use crate::state::{CommunityState, Effective, fold};
+use crate::state::{CommunityState, Effective, Seen, Standing};
 
 /// The verdict on one membership-log entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,8 +144,11 @@ pub struct MembershipView {
     graph: CausalGraph,
     entries: Vec<SignedEntry>,
     parsed: Vec<Parsed>,
-    identities: Identities,
-    resolution: Resolution,
+    /// Every entry, as a set.
+    all: BitSet,
+    // (On the heap: a view is moved about by value.)
+    identities: Box<Identities>,
+    resolution: Box<Resolution>,
     level: u32,
     memo: Memo,
 }
@@ -165,25 +168,17 @@ fn parse(e: &SignedEntry) -> Parsed {
             Parsed::Identity
         }
         Some(_) => match Body::decode(kind, &e.entry().body) {
-            Ok(b) => Parsed::Checked(Box::new(b)),
+            Ok(b) => Parsed::Checked(Arc::new(b)),
             Err(_) => Parsed::Bad,
         },
     }
 }
 
 impl MembershipView {
-    /// Builds a view with the default resolver. `entries` must start with the
-    /// community genesis and list parents before children (any topological
-    /// order gives the same result).
+    /// Builds a view. `entries` must start with the community genesis and
+    /// list parents before children (any topological order gives the same
+    /// result).
     pub fn build(entries: Vec<SignedEntry>) -> Result<MembershipView, ViewError> {
-        Self::build_with(entries, &StrongRemovalResolver)
-    }
-
-    /// Builds a view with a custom resolver.
-    pub fn build_with(
-        entries: Vec<SignedEntry>,
-        resolver: &dyn Resolver,
-    ) -> Result<MembershipView, ViewError> {
         let first = entries.first().ok_or(ViewError::Empty)?;
         let g = first.entry();
         if g.kind != Kind::COMMUNITY_GENESIS
@@ -194,62 +189,129 @@ impl MembershipView {
         {
             return Err(ViewError::NotGenesis);
         }
-        let community = first.id();
+        let view = MembershipView {
+            community: first.id(),
+            graph: CausalGraph::new(),
+            entries: Vec::with_capacity(entries.len()),
+            parsed: Vec::with_capacity(entries.len()),
+            all: BitSet::default(),
+            identities: Box::default(),
+            resolution: Box::default(),
+            level: pooch_wire::FIRST_LEVEL,
+            memo: Memo::default(),
+        };
+        view.with(entries)
+    }
 
-        let mut graph = CausalGraph::new();
-        let mut kept: Vec<SignedEntry> = Vec::with_capacity(entries.len());
-        for (i, e) in entries.into_iter().enumerate() {
-            if graph.contains(&e.id()) {
+    /// The view with these entries as well, parents before children. Gives
+    /// what [`MembershipView::build`] would for all of them, but doesn't
+    /// read and order the old ones again.
+    pub fn with(
+        mut self,
+        entries: impl IntoIterator<Item = SignedEntry>,
+    ) -> Result<MembershipView, ViewError> {
+        self.read(entries)?;
+        let anew = self.identities.extend(&self.graph, &self.entries);
+        let input = Input {
+            graph: &self.graph,
+            entries: &self.entries,
+            parsed: &self.parsed,
+            identities: &self.identities,
+            owner: self.community,
+        };
+        self.resolution.extend(&input, anew);
+        Ok(self.judged())
+    }
+
+    /// The view that somebody has who holds `e` and what it builds on, and
+    /// nothing else: what [`MembershipView::build`] gives for just those.
+    /// The other entries keep their places in the graph, but have no
+    /// verdict and no effect. What each entry's own past says is taken from
+    /// here, so a long log isn't read and ordered again.
+    pub(crate) fn as_known_to(&self, e: &SignedEntry) -> Result<MembershipView, ViewError> {
+        let mut v = MembershipView {
+            community: self.community,
+            graph: self.graph.clone(),
+            entries: self.entries.clone(),
+            parsed: self.parsed.clone(),
+            all: self.all.clone(),
+            identities: Box::default(),
+            resolution: Box::default(),
+            level: self.level,
+            memo: Memo::default(),
+        };
+        v.read([e.clone()])?;
+        v.all = v.graph.closure_of_ids(&[e.id()]);
+        *v.identities = self.identities.within(&v.graph, &v.entries, &v.all);
+        let input = Input {
+            graph: &v.graph,
+            entries: &v.entries,
+            parsed: &v.parsed,
+            identities: &v.identities,
+            owner: v.community,
+        };
+        *v.resolution = self.resolution.within(&input, &v.all);
+        Ok(v.judged())
+    }
+
+    /// What follows from the verdicts.
+    fn judged(mut self) -> MembershipView {
+        self.level = Standing::level(&self.seen(&self.all));
+        self.memo = Memo::default();
+        self
+    }
+
+    /// Takes in these entries, without a verdict yet.
+    fn read(&mut self, entries: impl IntoIterator<Item = SignedEntry>) -> Result<(), ViewError> {
+        for e in entries {
+            if self.graph.contains(&e.id()) {
                 continue;
             }
             let fields = e.entry();
-            if i > 0
-                && (fields.community != community
-                    || fields.log != community
-                    || fields.kind == Kind::COMMUNITY_GENESIS)
-            {
-                return Err(ViewError::WrongLog(e.id()));
+            if !self.graph.is_empty() {
+                if fields.community != self.community
+                    || fields.log != self.community
+                    || fields.kind == Kind::COMMUNITY_GENESIS
+                {
+                    return Err(ViewError::WrongLog(e.id()));
+                }
+                if fields.parents.is_empty() {
+                    return Err(ViewError::MissingParents(e.id()));
+                }
             }
-            if i > 0 && fields.parents.is_empty() {
-                return Err(ViewError::MissingParents(e.id()));
-            }
-            graph
+            let n = self
+                .graph
                 .insert(e.id(), &fields.parents)
                 .map_err(|_| ViewError::MissingParents(e.id()))?;
-            kept.push(e);
+            self.all.insert(n);
+            self.parsed.push(parse(&e));
+            self.entries.push(e);
         }
+        Ok(())
+    }
 
-        let parsed: Vec<Parsed> = kept.iter().map(parse).collect();
-        let identities = Identities::resolve(&graph, &kept);
-        let resolution = resolver.resolve(&ResolverInput {
-            graph: &graph,
-            entries: &kept,
-            parsed: &parsed,
-            identities: &identities,
-            owner: community,
-        });
-        let levels = parsed.iter().enumerate().filter_map(|(n, p)| match p {
-            Parsed::Checked(b) => match b.as_ref() {
-                Body::ProtocolLevel(b) => resolution.effective(n).map(|_| b.level),
-                _ => None,
-            },
-            _ => None,
-        });
-        let level = levels.max().unwrap_or(pooch_wire::FIRST_LEVEL);
-        Ok(MembershipView {
-            community,
-            graph,
-            entries: kept,
-            parsed,
-            identities,
-            resolution,
-            level,
-            memo: Memo::default(),
-        })
+    /// [`MembershipView::with`], and this one stays.
+    pub fn plus(
+        &self,
+        entries: impl IntoIterator<Item = SignedEntry>,
+    ) -> Result<MembershipView, ViewError> {
+        self.clone().with(entries)
+    }
+
+    /// The community as `past` (a causal closure) has it.
+    pub(crate) fn seen<'a, P: Nodes>(&'a self, past: &'a P) -> Seen<'a, Resolution, P> {
+        Seen {
+            graph: &self.graph,
+            owner: self.community,
+            registers: &self.resolution.registers,
+            src: &self.resolution,
+            past,
+            kept: None,
+        }
     }
 
     /// The community's level now ([`pooch_wire::Kind`] has the rules). The
-    /// same as [`CommunityState::level`], without folding the log.
+    /// same as the `level` of [`CommunityState`], without folding the log.
     pub fn level(&self) -> u32 {
         self.level
     }
@@ -276,8 +338,17 @@ impl MembershipView {
             return false;
         }
         let set = self.graph.closure_of_ids(&f.parents);
-        let past = set.iter().map(|n| self.entries[n].clone());
-        let Ok(v) = Self::build(past.chain([e.clone()]).collect()) else {
+        let v = if set == self.all {
+            // It has seen all there is here, as nearly always.
+            self.plus([e.clone()])
+        } else if set.len() < self.graph.len() / 8 {
+            // Next to nothing, as if from long ago: quicker from the start.
+            let past = set.iter().map(|n| self.entries[n].clone());
+            Self::build(past.chain([e.clone()]).collect())
+        } else {
+            self.as_known_to(e)
+        };
+        let Ok(v) = v else {
             return false;
         };
         if v.level > pooch_wire::LEVEL && f.kind != Kind::PROTOCOL_LEVEL {
@@ -290,7 +361,12 @@ impl MembershipView {
         // A critical one would need a higher level.
         !f.kind.is_critical()
             && v.device_valid_at(&f.author, &f.device, &f.parents)
-            && v.state_at(&f.parents).is_member(&f.author)
+            && v.role_at(&f.author, &f.parents).is_some()
+    }
+
+    /// What `identity` is at a frontier; `None` if no member.
+    fn role_at(&self, identity: &IdentityId, heads: &[EntryId]) -> Option<Role> {
+        self.seen(&self.graph.closure_of_ids(heads)).role(identity)
     }
 
     /// An entry on top of which `identity`'s `device` can sign one that
@@ -300,7 +376,7 @@ impl MembershipView {
         let knows = |n: &usize| {
             let heads = [self.graph.id(*n)];
             self.device_valid_at(identity, device, &heads)
-                && self.state_at(&heads).is_member(identity)
+                && self.role_at(identity, &heads).is_some()
         };
         let latest = (0..self.graph.len()).rev().find(knows);
         latest.map(|n| self.graph.id(n))
@@ -423,7 +499,7 @@ impl MembershipView {
 
     /// The state given the entries in `set` (a causal closure).
     pub fn state_in(&self, set: &BitSet) -> CommunityState {
-        fold(&self.graph, self.community, &self.resolution, set)
+        self.seen(set).fold()
     }
 
     /// The state at a frontier of membership entry IDs. Unknown IDs are
@@ -470,7 +546,8 @@ impl MembershipView {
     /// devices any more, knowing everything here (spike 15).
     pub fn device_gone(&self, identity: &IdentityId, device: &PublicKey) -> bool {
         let all = self.graph.closure_of_ids(&self.heads());
-        self.identities.device_gone(identity, device, &all)
+        self.identities
+            .device_gone(&self.graph, identity, device, &all)
     }
 
     /// The current devices of `identity`, each with the device that added
@@ -497,7 +574,7 @@ impl MembershipView {
                 continue;
             }
             for device in devices {
-                if ids.device_valid_in(identity, device, &all)
+                if ids.device_valid_in(&self.graph, identity, device, &all)
                     && (last.is_empty()
                         || self.recovered_at(identity, device).is_some() == last.contains(&n))
                     && out.iter().all(|(d, _)| d != device)
@@ -574,7 +651,8 @@ impl MembershipView {
     /// (spike 17).
     pub fn put_out_by_recovery(&self, identity: &IdentityId, device: &PublicKey) -> bool {
         let all = self.graph.closure_of_ids(&self.heads());
-        self.identities.put_out_by_recovery(identity, device, &all)
+        self.identities
+            .put_out_by_recovery(&self.graph, identity, device, &all)
     }
 
     /// What became of every device `identity` ever had, in the order this
@@ -686,9 +764,9 @@ impl MembershipView {
                 }
             }
             for f in &mut out {
-                f.now = ids.device_valid_in(identity, &f.device, &everything);
+                f.now = ids.device_valid_in(&self.graph, identity, &f.device, &everything);
                 let named = devices.contains(&f.device);
-                if named || ids.put_out_by_recovery(identity, &f.device, &everything) {
+                if named || ids.put_out_by_recovery(&self.graph, identity, &f.device, &everything) {
                     f.recovery = Some(ts);
                     f.ours |= devices.contains(viewer);
                     f.removed.clear();
@@ -717,11 +795,11 @@ impl MembershipView {
         if !self.device_valid_at(author, device, &heads) {
             return Err(Reason::DeviceNotValid);
         }
-        let state = self.state();
-        let all = self.graph.closure_of_ids(&heads);
-        let exists = |id: &IdentityId| self.identities.exists_in(&self.graph, id, &all);
+        let all = &self.all;
+        let state = self.seen(all);
+        let exists = |id: &IdentityId| self.identities.exists_in(&self.graph, id, all);
         let agent_of = |id: &IdentityId| {
-            if self.identities.exists_in(&self.graph, id, &all) {
+            if self.identities.exists_in(&self.graph, id, all) {
                 self.identities.agent_of(&self.graph, id)
             } else {
                 None
@@ -736,24 +814,25 @@ impl MembershipView {
             identity_exists: &exists,
             agent_of: &agent_of,
         })
-        .map(|_| ())
+        .map(|_| ())?;
+        if let Body::Void(b) = body {
+            // (What it can list never changes, so the resolver looks at that
+            // before anybody's permission.)
+            let fits = |id: &&EntryId| {
+                let n = self.graph.idx(id);
+                n.and_then(|n| self.checked_body(n))
+                    .is_some_and(crate::rules::can_be_void)
+            };
+            if let Some(bad) = b.entries.iter().find(|id| !fits(id)) {
+                return Err(Reason::NotVoidable(*bad));
+            }
+        }
+        Ok(())
     }
 
     /// The resolver's output, for the moderation log.
     pub(crate) fn resolution(&self) -> &Resolution {
         &self.resolution
-    }
-
-    /// What the resolver was given.
-    #[cfg(test)]
-    pub(crate) fn resolver_input(&self) -> ResolverInput<'_> {
-        ResolverInput {
-            graph: &self.graph,
-            entries: &self.entries,
-            parsed: &self.parsed,
-            identities: &self.identities,
-            owner: self.community,
-        }
     }
 
     /// The body of a permission-checked entry.
@@ -808,6 +887,15 @@ impl MembershipView {
         self.identities
             .agent_of(&self.graph, identity)
             .filter(|owner| !state.is_member(owner))
+    }
+
+    /// Whether somebody's `member_add` for `identity` is here, or it is the
+    /// owner. Also one that counts for nothing today, because whoever
+    /// signed it was banned as if from before: a server took it as right.
+    pub fn was_let_in(&self, identity: &IdentityId) -> bool {
+        let lets_in = |b: &Body| matches!(b, Body::MemberAdd(b) if b.identity == *identity);
+        *identity == self.owner()
+            || (0..self.graph.len()).any(|n| self.checked_body(n).is_some_and(lets_in))
     }
 
     /// Everyone an effective `member_add` ever let in, whatever became of

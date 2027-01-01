@@ -95,6 +95,50 @@ fn the_highest_priority_chain_decides() {
     }
 }
 
+/// What a statement covers is worked out once, but heads of it that were
+/// missing can arrive: then it covers more, and it may be sure of more.
+#[test]
+fn heads_that_arrive_later_count() {
+    let (w, owner, alice, _carol, ch, ban, msg) = ban_race();
+    let c = w.community;
+    let text = |t: &str| {
+        Body::Message(Message {
+            text: t.into(),
+            ..Message::default()
+        })
+    };
+    let mut w = w;
+    let x = w.sign(
+        &alice.key,
+        alice.id,
+        ch,
+        &text("x"),
+        &[msg],
+        &[ch],
+        None,
+        None,
+    );
+    let y = w.sign(&alice.key, alice.id, ch, &text("y"), &[], &[ch], None, None);
+    let elsewhere = Body::ChannelCreate(ChannelCreate {
+        name: "more".into(),
+        topic: String::new(),
+    });
+    let k = w.sign(&owner.key, owner.id, c, &elsewhere, &[ban], &[], None, None);
+    let mut one = [x.id(), y.id()];
+    one.sort();
+    let cases: [(&[EntryId], _, _); 2] = [(&one, &x, Side::Before), (&[k.id()], &k, Side::After)];
+    for (heads, arrives, side) in cases {
+        let mut store = w.store.clone();
+        let o1 = sign(&owner, c, 1, None, &[(c, &[ch]), (ch, heads)]);
+        let o2 = sign(&owner, c, 2, Some(&o1), &[(c, &[ban]), (ch, heads)]);
+        store.add_statement(o1);
+        store.add_statement(o2);
+        assert_eq!(store.anchor_side(&ban, &msg), Some(Side::Undecided));
+        store.insert(arrives.bytes()).unwrap();
+        assert_eq!(store.anchor_side(&ban, &msg), Some(side));
+    }
+}
+
 #[test]
 fn a_tie_falls_through_then_counts_as_after() {
     // The owner's chain first states the ban and the message together: no
@@ -195,7 +239,16 @@ fn many_statements_that_name_many_logs_take_little_room() {
     // As the community's server: nobody else keeps this many.
     let on = w.store.heads(&c);
     let servers = vec![owner.id];
-    w.mem(&owner, Body::ServerList(ServerList { servers }), &on);
+    let mut on = w.mem(&owner, Body::ServerList(ServerList { servers }), &on);
+    let mut changes = Vec::new();
+    for n in 0..2000 {
+        let body = Body::ProfileSet(ProfileSet {
+            name: format!("Name {n}"),
+            avatar: None,
+        });
+        on = w.mem(&owner, body, &[on]);
+        changes.push(on);
+    }
     w.store.enable_statement_journal();
     let id = |a: u32, b: u32| {
         let mut h = [7; 32];
@@ -203,7 +256,7 @@ fn many_statements_that_name_many_logs_take_little_room() {
         h[4..8].copy_from_slice(&b.to_be_bytes());
         Hash(h)
     };
-    // Nobody here has any of these entries, which nothing here needs.
+    // Nobody here has any of these messages, which nothing here needs.
     let mut said = vec![0; 500];
     let (mut whole, mut kept) = (0, BTreeMap::new());
     let mut last: Option<HeadsStatement> = None;
@@ -211,7 +264,7 @@ fn many_statements_that_name_many_logs_take_little_room() {
         said[n as usize * 7 % 500] = n;
         let mut logs = vec![LogHeads {
             log: c,
-            heads: vec![id(u32::MAX, n / 2)],
+            heads: vec![changes[n as usize / 2]],
         }];
         logs.extend(said.iter().enumerate().map(|(log, last)| LogHeads {
             log: id(log as u32, 0),
@@ -226,6 +279,7 @@ fn many_statements_that_name_many_logs_take_little_room() {
             match change {
                 StatementChange::Keep(d) => kept.insert(d.id(), d.encode()),
                 StatementChange::Drop(id) => kept.remove(&id),
+                other => panic!("nothing had to go: {other:?}"),
             };
         }
     }
@@ -271,6 +325,7 @@ fn durable_statements_survive_a_restart() {
         match change {
             StatementChange::Keep(s) => kept.push(*s),
             StatementChange::Drop(id) => kept.retain(|s| s.id() != id),
+            other => panic!("nothing had to go: {other:?}"),
         }
     }
     let mut kept_ids: Vec<Hash> = kept.iter().map(StatementDelta::id).collect();

@@ -40,7 +40,6 @@
 //! statement right before; for the first one of a device, the last that it
 //! knows of another device of the same signer, if there is one
 //! ([`HeadsStatement::follows`]).
-//!
 //! Logs are strictly ascending by ID and each log's heads are a sorted
 //! set. The signature is Ed25519 by `device` over `signed`. Entries sign
 //! a CBOR map, statements an array that starts with a context string, so
@@ -91,8 +90,9 @@ pub struct HeadsStatement {
     /// The ID of the statement right before this one ([`Self::follows`]).
     /// `None` only for the first one of a signer.
     pub prev: Option<Hash>,
-    /// The ID of the last statement before this one that was the first to
-    /// cover a cut-off.
+    /// The ID of the last statement of this chain before this one that has
+    /// another state of the membership log than its own `prev`, or starts
+    /// the chain.
     pub step: Option<Hash>,
     /// What waited in the server's mailbox ([`crate::posted`]), or
     /// something random. Zero from anybody who has no mailbox.
@@ -120,7 +120,8 @@ pub fn read_logs(d: &mut Dec<'_>) -> Result<Vec<LogHeads>, WireError> {
     let logs = d.list(|d| {
         d.array_of(2)?;
         let log = d.hash()?;
-        let heads = d.hash_set()?;
+        let mut heads = d.hash_set()?;
+        heads.shrink_to_fit();
         Ok(LogHeads { log, heads })
     })?;
     if logs.windows(2).all(|w| w[0].log < w[1].log) {
@@ -147,6 +148,11 @@ fn list_hash(logs: &[Arc<LogHeads>]) -> Hash {
     e.array(2).str(HEADS_LIST_CONTEXT);
     write_logs(&mut e, logs);
     hash_blake3(&e.into_bytes())
+}
+
+/// About how many bytes `logs` takes in an encoding.
+fn written(logs: &[Arc<LogHeads>]) -> usize {
+    logs.iter().map(|l| 40 + 34 * l.heads.len()).sum()
 }
 
 /// The heads that `logs` names for `log`.
@@ -254,6 +260,11 @@ impl HeadsStatement {
         find(&self.logs, log).map_or(&[], |l| l.heads.as_slice())
     }
 
+    /// About how many bytes its list takes, sent whole.
+    pub fn list_bytes(&self) -> usize {
+        written(&self.logs)
+    }
+
     /// A content hash identifying this statement: BLAKE3 of everything but
     /// the list, of which it holds the hash.
     pub fn id(&self) -> Hash {
@@ -351,6 +362,16 @@ impl StatementDelta {
         self.base
     }
 
+    /// Who signed it.
+    pub fn signer(&self) -> IdentityId {
+        self.statement.signer
+    }
+
+    /// About how many bytes the list takes that it is sent and stored with.
+    pub fn list_bytes(&self) -> usize {
+        written(&self.statement.logs)
+    }
+
     /// Its place in its chain.
     pub fn seq(&self) -> u64 {
         self.statement.seq
@@ -375,6 +396,7 @@ impl StatementDelta {
             s.logs = b.logs.iter().filter(same).cloned().collect();
             s.logs.extend(new);
             s.logs.sort_by_key(|l| l.log);
+            s.logs.shrink_to_fit();
         }
         (list_hash(&s.logs) == s.list).then_some(s)
     }

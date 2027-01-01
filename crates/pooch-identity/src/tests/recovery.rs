@@ -83,11 +83,15 @@ impl Ana {
             let ids = Identities::resolve(&graph, &order);
             let set = graph.closure_of_ids(&graph.heads());
             let now: Vec<u8> = (1..=60)
-                .filter(|n| ids.device_valid_in(&self.id, &key(*n).public(), &set))
+                .filter(|n| ids.device_valid_in(&graph, &self.id, &key(*n).public(), &set))
                 .collect();
             let mut listed: Vec<PublicKey> = now.iter().map(|n| key(*n).public()).collect();
             listed.sort();
-            assert_eq!(ids.devices_in(&self.id, &set), listed, "two answers");
+            assert_eq!(
+                ids.devices_in(&graph, &self.id, &set),
+                listed,
+                "two answers"
+            );
             let first = all.get_or_insert_with(|| now.clone());
             assert_eq!(*first, now, "the order changed the answer");
         }
@@ -536,8 +540,8 @@ fn the_past_reads_as_it_did() {
     for d in [LAPTOP, PHONE] {
         assert!(a.log.valid(&ids, a.id, &key(d), &[start]));
         let set = a.log.graph.closure_of_ids(&a.heads());
-        assert!(ids.device_gone(&a.id, &key(d).public(), &set));
-        assert!(ids.put_out_by_recovery(&a.id, &key(d).public(), &set));
+        assert!(ids.device_gone(&a.log.graph, &a.id, &key(d).public(), &set));
+        assert!(ids.put_out_by_recovery(&a.log.graph, &a.id, &key(d).public(), &set));
     }
 }
 
@@ -600,16 +604,13 @@ fn history(seed: u64) -> Log {
 fn random_histories_have_the_same_answers_as_the_plain_way() {
     let cases = std::env::var("PROPTEST_CASES").ok();
     let cases = cases.and_then(|c| c.parse().ok()).unwrap_or(300);
-    let mut seen = BTreeMap::new();
+    let mut seen = std::collections::BTreeMap::new();
     for seed in 1..=cases {
         let log = history(seed);
-        let ops = Ops::new(&log.entries);
-        let mut said = vec![None; log.entries.len()];
-        let recs = Recs::find(&log.graph, &ops, &mut said);
         let all = log.graph.closure_of_ids(&log.graph.heads());
         let ids = log.resolve();
-        for nodes in ops.groups() {
-            let plain = Anew::new(&log.graph, &ops, &recs, &nodes).resolve_plainly(&all);
+        for nodes in ids.ops.groups(&all, |_| true).0 {
+            let plain = Anew::new(&log.graph, &ids.ops, &ids.recs, &nodes).resolve_plainly(&all);
             for (n, verdict) in plain {
                 assert_eq!(
                     ids.is_effective(n),
@@ -636,6 +637,45 @@ fn random_histories_have_the_same_answers_as_the_plain_way() {
     }
 }
 
+/// Whether a device was one by then is worked out from the chain alone. That
+/// says the same as the log of somebody who has seen no more than that.
+#[test]
+fn whoever_stood_by_then_is_worked_out_from_the_chain() {
+    let cases = std::env::var("PROPTEST_CASES").ok();
+    let cases = cases.and_then(|c| c.parse().ok()).unwrap_or(300);
+    let (mut yes, mut changed) = (0, 0);
+    for seed in 1..=cases {
+        let log = history(seed);
+        let ids = log.resolve();
+        let mut dice = Dice(seed | 1);
+        for _ in 0..4 {
+            let heads: Vec<usize> = (0..2).map(|_| dice.roll(log.entries.len())).collect();
+            let set = log.graph.closure(&heads);
+            let mut then = Log::default();
+            for n in set.iter() {
+                then.push(log.entries[n].clone());
+            }
+            let (old, all) = (
+                then.resolve(),
+                then.graph.closure_of_ids(&then.graph.heads()),
+            );
+            for who in log.entries[1..3].iter().map(SignedEntry::id) {
+                for d in [10, 11, 12, 13, 20, 21].map(|n| key(n).public()) {
+                    let was = old.device_valid_in(&then.graph, &who, &d, &all);
+                    assert_eq!(ids.stood(&log.graph, &who, &d, &set), was, "seed {seed}");
+                    yes += u32::from(was);
+                    let now = ids.device_valid_in(&log.graph, &who, &d, &set);
+                    changed += u32::from(was != now);
+                    if let Some(plain) = ids.stood_in(&log.graph, &who, &d, &set) {
+                        assert!(plain || !was, "seed {seed}: it had its word");
+                    }
+                }
+            }
+        }
+    }
+    assert!(yes > 500 && changed > 5, "{yes}, {changed}");
+}
+
 /// A long, hostile chain doesn't make a recovery slow: neither what the
 /// phone did before, nor what it adds afterwards.
 #[test]
@@ -659,7 +699,10 @@ fn a_recovery_of_a_long_chain_is_worked_out_in_time() {
     let ids = a.log.resolve();
     let took = t.elapsed();
     let set = a.log.graph.closure_of_ids(&a.heads());
-    assert_eq!(ids.devices_in(&a.id, &set), [key(NEW).public()]);
+    assert_eq!(
+        ids.devices_in(&a.log.graph, &a.id, &set),
+        [key(NEW).public()]
+    );
     println!("{} entries: {took:?}", a.log.entries.len());
     assert!(took.as_secs() < 20, "{took:?}");
 }

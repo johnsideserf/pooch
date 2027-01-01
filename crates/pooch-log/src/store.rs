@@ -46,7 +46,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use pooch_auth::{ContentReason, ContentVerdict, MembershipView, Verdict};
 use pooch_crypto::{AeadAlg, PublicKey};
 use pooch_wire::body::{Body, Role};
-use pooch_wire::dag::CausalGraph;
+use pooch_wire::dag::LogGraph;
 use pooch_wire::envelope::{Sealed, key_log_id};
 use pooch_wire::{CommunityId, EntryId, Hash, IdentityId, Kind, LogClass, LogId, SignedEntry};
 
@@ -63,7 +63,7 @@ const _: () = assert!(2 * CITED <= pooch_wire::MAX_CITED);
 #[derive(Clone, Debug)]
 pub(crate) struct ContentLog {
     pub(crate) log: LogRef,
-    pub(crate) graph: CausalGraph,
+    pub(crate) graph: LogGraph,
     /// Entries aligned with graph indices.
     pub(crate) entries: Vec<SignedEntry>,
 }
@@ -99,7 +99,9 @@ pub struct CommunityStore {
     /// Who may do what, worked out from `membership` when somebody asks
     /// ([`CommunityStore::membership`]).
     view: OnceLock<MembershipView>,
-    content: BTreeMap<LogId, ContentLog>,
+    /// The last one, from before the newest entries.
+    earlier: Earlier,
+    pub(crate) content: BTreeMap<LogId, ContentLog>,
     /// Which log each entry is in.
     location: HashMap<EntryId, LogRef>,
     /// `channel_create` entries seen (valid or not): IDs of channel logs.
@@ -118,6 +120,8 @@ pub struct CommunityStore {
     book: Book,
     /// What [`CommunityStore::look_back`] found out.
     old_answers: OldAnswers,
+    /// What people have started and left (boxed: a store is moved about).
+    pub(crate) tally: Box<crate::room::Tally>,
 }
 
 /// Whose entry (author, device and what it cites, hashed), in which log, and
@@ -145,6 +149,22 @@ impl Clone for OldAnswers {
 impl std::fmt::Debug for OldAnswers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OldAnswers")
+    }
+}
+
+/// A membership view that is out of date, to go on from.
+#[derive(Default)]
+struct Earlier(Mutex<Option<Box<MembershipView>>>);
+
+impl Clone for Earlier {
+    fn clone(&self) -> Self {
+        Earlier::default()
+    }
+}
+
+impl std::fmt::Debug for Earlier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Earlier")
     }
 }
 
@@ -181,6 +201,7 @@ impl CommunityStore {
             community,
             membership: vec![g.clone()],
             view: OnceLock::from(view),
+            earlier: Earlier::default(),
             content: BTreeMap::new(),
             location: HashMap::new(),
             channels: HashSet::new(),
@@ -192,6 +213,7 @@ impl CommunityStore {
             require_sealed: false,
             book: Book::default(),
             old_answers: OldAnswers::default(),
+            tally: Default::default(),
         };
         store.index_seq(&g);
         store.location.insert(community, LogRef::Membership);
@@ -272,10 +294,22 @@ impl CommunityStore {
     /// after new entries came in, not with each of them: a thousand at once,
     /// as on starting or joining, would otherwise take a thousand times as
     /// long. It depends on nothing but the entries, so when it is asked for
-    /// changes nothing.
+    /// changes nothing. What can't have changed is taken from the last one.
     pub fn membership(&self) -> &MembershipView {
         self.view.get_or_init(|| {
-            MembershipView::build(self.membership.clone()).unwrap_or_else(|e| {
+            let earlier = &mut *self
+                .earlier
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let view = match earlier.take() {
+                Some(v) => {
+                    let new = self.membership.iter().skip(v.entries().len());
+                    v.with(new.cloned())
+                }
+                None => MembershipView::build(self.membership.clone()),
+            };
+            view.unwrap_or_else(|e| {
                 // `check_membership_refs` looked at all that could be wrong.
                 unreachable!("a stored membership log: {e}")
             })
@@ -443,22 +477,27 @@ impl CommunityStore {
         match log {
             LogRef::Membership => {
                 self.membership.push(e.clone());
-                self.view = OnceLock::new();
+                if let Some(view) = self.view.take() {
+                    self.earlier = Earlier(Mutex::new(Some(Box::new(view))));
+                }
                 if kind == Kind::CHANNEL_CREATE || kind == Kind::DM_OPEN {
                     self.channels.insert(id);
                 }
             }
             LogRef::Channel(l) | LogRef::Thread { thread: l, .. } | LogRef::Keys(l) => {
+                let is_channel = matches!(log, LogRef::Keys(_)) || self.was_created_as_one(&l);
                 let content = self.content.entry(l).or_insert_with(|| ContentLog {
                     log,
-                    graph: CausalGraph::new(),
+                    graph: LogGraph::new(),
                     entries: Vec::new(),
                 });
+                let ends = content.graph.heads();
                 content
                     .graph
                     .insert(id, &e.entry().parents)
                     .map_err(|m| InsertError::MissingDependencies(m.0))?;
                 content.entries.push(e.clone());
+                self.tally.add(content, &ends, &e, is_channel);
                 if kind == Kind::THREAD_OPEN && !matches!(log, LogRef::Keys(_)) {
                     self.threads.insert(id, l);
                 }
@@ -537,6 +576,13 @@ impl CommunityStore {
         }
     }
 
+    /// Whether this build knows the kind of the entry `id`, which an entry
+    /// names as its log. `None` if it isn't here.
+    fn kind_of_log(&self, id: &EntryId) -> Option<bool> {
+        self.location.get(id)?;
+        Some(self.get(id).is_none_or(|e| e.entry().kind.is_known()))
+    }
+
     fn check_content_refs(&self, e: &SignedEntry) -> Result<LogRef, InsertError> {
         let f = e.entry();
         let log = if self.channels.contains(&f.log) {
@@ -546,6 +592,14 @@ impl CommunityStore {
                 thread: f.log,
                 channel: *channel,
             }
+        } else if let Some(known) = self.kind_of_log(&f.log) {
+            // Something else, for good: nothing to wait for. (Or a later
+            // version's kind of log, which this one can't know.)
+            return Err(if known {
+                InsertError::NotALog(f.log)
+            } else {
+                InsertError::UnknownLog(f.log)
+            });
         } else {
             // The channel_create or thread_open that makes this log.
             return Err(InsertError::MissingDependencies(vec![f.log]));
@@ -696,6 +750,13 @@ impl CommunityStore {
         }
         table.insert(key, answer);
         (answer, true)
+    }
+
+    /// How many old states had to be worked out for the answers of
+    /// [`CommunityStore::look_back`] that are remembered (tests).
+    #[doc(hidden)]
+    pub fn old_states(&self) -> usize {
+        self.old_answers.table().len()
     }
 
     /// The current status of a stored entry (steps 3 and 4, recomputed).
@@ -908,7 +969,7 @@ impl CommunityStore {
                 Side::Undecided => return Err(None),
                 Side::After => {
                     late = true;
-                    seen.union_with(graph.past(y));
+                    graph.past(y).add_to(&mut seen);
                     seen.insert(y);
                 }
             }
@@ -933,7 +994,7 @@ impl CommunityStore {
     }
 
     /// The causal graph of a log (the membership log's for `community`).
-    pub(crate) fn graph_of(&self, log: &LogId) -> Option<&CausalGraph> {
+    pub(crate) fn graph_of(&self, log: &LogId) -> Option<&LogGraph> {
         if *log == self.community {
             Some(self.membership().graph())
         } else {
@@ -949,36 +1010,92 @@ impl CommunityStore {
         }
     }
 
-    /// How many agent entries in a row end at `node` in its log, following
-    /// parents (the longest such run through any parent), counting at most
-    /// `budget`. A person's entry ends a run.
-    fn agent_run(&self, content: &ContentLog, node: usize, budget: usize) -> usize {
-        if budget == 0 {
-            return 0;
+    /// What a new entry of an agent's `device` in `log` cites there, or
+    /// `None` if the agent has to wait for a person: with a full row of
+    /// agents' entries ([`crate::AGENT_LOOP_LIMIT`]) before it, what it signs
+    /// would count for nobody. A row is counted along the parents, the
+    /// longest there is, so a person who wrote at the same time doesn't end
+    /// it.
+    ///
+    /// So it leaves out full rows of others, or one agent that never stops
+    /// would silence all the rest. But never what it wrote itself, or what
+    /// it writes about ([`CommunityStore::cite`]).
+    pub fn cite_as_agent(
+        &self,
+        log: &LogId,
+        device: &PublicKey,
+        target: Option<&EntryId>,
+    ) -> Option<Vec<EntryId>> {
+        let mut cited = self.cite(log, device, target);
+        let Some(content) = self.content.get(log).filter(|_| !cited.is_empty()) else {
+            return Some(cited);
+        };
+        let graph = &content.graph;
+        let own = |h: &EntryId| self.get(h).is_some_and(|e| e.entry().device == *device);
+        let full = |h: &EntryId| {
+            let run = |n| self.agent_run(content, n, crate::AGENT_LOOP_LIMIT);
+            graph.idx(h).map_or(0, run) >= crate::AGENT_LOOP_LIMIT
+        };
+        if cited.iter().any(|h| own(h) && full(h)) {
+            return None;
         }
-        let author = content.entries[node].author_identity();
-        let view = self.membership();
-        if view.identities().agent_of(view.graph(), &author).is_none() {
+        cited.retain(|h| !full(h));
+        let there = |t: usize| {
+            let mut nodes = cited.iter().filter_map(|h| graph.idx(h));
+            nodes.any(|n| n == t || graph.before(t, n))
+        };
+        let has_target = target.and_then(|t| graph.idx(t)).is_none_or(there);
+        (!cited.is_empty() && has_target).then_some(cited)
+    }
+
+    /// How many entries by agents a new one of an agent's `device` in `log`
+    /// would follow in a row ([`CommunityStore::cite_as_agent`]).
+    pub fn agents_in_a_row(&self, log: &LogId, device: &PublicKey) -> usize {
+        let Some(cited) = self.cite_as_agent(log, device, None) else {
+            return crate::AGENT_LOOP_LIMIT;
+        };
+        let Some(content) = self.content.get(log) else {
             return 0;
-        }
-        1 + content
-            .graph
-            .parents(node)
-            .iter()
-            .map(|&p| self.agent_run(content, p, budget - 1))
+        };
+        let runs = cited.iter().filter_map(|h| content.graph.idx(h));
+        runs.map(|n| self.agent_run(content, n, crate::AGENT_LOOP_LIMIT))
             .max()
             .unwrap_or(0)
+    }
+
+    /// How many agent entries in a row end at `node` in its log, following
+    /// parents (the longest such run through any parent), counting at most
+    /// `budget`. A person's entry ends a run. (Step by step, each entry
+    /// once per step: there can be millions of ways through a few hundred.)
+    fn agent_run(&self, content: &ContentLog, node: usize, budget: usize) -> usize {
+        let view = self.membership();
+        let mut here = HashSet::from([node]);
+        for run in 0..budget {
+            here.retain(|n| {
+                let author = content.entries[*n].author_identity();
+                let agent = view.identities().agent_of(view.graph(), &author);
+                agent.is_some()
+            });
+            if here.is_empty() {
+                return run;
+            }
+            here = here
+                .iter()
+                .flat_map(|n| content.graph.parents(*n))
+                .collect();
+        }
+        budget
     }
 
     /// Deterministic display order of a log (§5.3): topological, ties by
     /// `ts`, then entry ID. Includes every stored entry; callers filter by
     /// status. `ts` affects display only.
     pub fn display_order(&self, log: &LogId) -> Option<Vec<EntryId>> {
-        let (graph, entries) = if *log == self.community {
-            (self.membership().graph(), self.membership().entries())
+        let graph = self.graph_of(log)?;
+        let entries = if *log == self.community {
+            self.membership().entries()
         } else {
-            let c = self.content.get(log)?;
-            (&c.graph, c.entries.as_slice())
+            self.entries_in(log)
         };
         Some(
             graph

@@ -106,7 +106,15 @@ pub enum Waiting {
     Uploading,
     /// We were removed or banned (spike 10). It goes out if we come back.
     Out,
+    /// We are an agent, and agents have written often enough in a row.
+    Person,
+    /// It would start a thread or DM, and there is no room for one.
+    NoRoom,
 }
+
+/// What somebody reads who can't start a thread or DM.
+pub(crate) const NO_ROOM: &str =
+    "This community has no room for more threads or direct messages from you.";
 
 impl Waiting {
     /// What to tell the user while it waits.
@@ -120,7 +128,11 @@ impl Waiting {
             Waiting::Target => "waiting for the message it refers to",
             Waiting::Thread => "waiting for its thread to start",
             Waiting::Uploading => "uploading",
+            Waiting::Person => "waiting for a person to write first",
             Waiting::Out => "you're not in this community any more",
+            Waiting::NoRoom => {
+                "this community has no room for more threads or direct messages from you"
+            }
         }
     }
 
@@ -147,6 +159,10 @@ impl Waiting {
             }
             Waiting::Uploading => format!("Its files didn't finish uploading {span}."),
             Waiting::Out => "You're not in this community any more.".into(),
+            Waiting::NoRoom => NO_ROOM.into(),
+            Waiting::Person => {
+                format!("Agents had written several times in a row, and no person wrote {span}.")
+            }
         }
     }
 }

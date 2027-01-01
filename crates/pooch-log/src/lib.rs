@@ -37,16 +37,20 @@ mod approval;
 mod equivocation;
 mod error;
 pub mod letter;
+mod room;
 mod store;
 mod views;
 
-pub use anchor::{Side, StatementAdded, StatementChange, StatementFork, StatementForkKind};
+pub use anchor::{
+    Chain, Side, StatementAdded, StatementChange, StatementFork, StatementForkKind, StatementLimits,
+};
 pub use approval::{
     ApprovalState, ApprovalView, MAX_APPROVERS, MAX_SUMMARY_CHARS, request_rule, response_rule,
 };
 pub use equivocation::EquivocationProof;
 pub use error::{EntryStatus, InsertError, Invalid, LogRef, LogStatus};
 pub use letter::{Letter, Standing};
+pub use room::{FEW_ENDS, LogLimits, MOST_ENDS};
 pub use store::{CITED, CommunityStore, Inserted, Receipt};
 pub use views::{ChannelView, Deletion, MessageView, Opened, TaskChange, TaskState, ThreadInfo};
 

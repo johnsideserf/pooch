@@ -266,6 +266,7 @@ export const NEVER: [start: string, words: string][] = [
   ['Remove the agent from the community', 'Remove the agent instead.'],
   ['Which devices are yours', 'Your devices are listed in Settings.'],
   ['Set what the agent may do anew', 'Set what the agent may do again.'],
+  ['Ban them again, or give them another role', "You can ban them again or change their role. That doesn't undo what they did before."],
 ];
 
 /** Why there is no Undo beside a change; null if there is. */

@@ -18,11 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pooch_auth::{CommunityState, MembershipView};
+use pooch_auth::{CommunityState, MembershipView, ModAction, Undone};
 use pooch_crypto::PublicKey;
 use pooch_wire::body::{Body, Role};
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
 use pooch_wire::{EntryId, IdentityId, Kind, SignedEntry, WireError};
+use unicode_normalization::char::is_combining_mark;
 
 use crate::devices::id_of;
 use crate::recovery::{Change, OldDevice};
@@ -43,6 +44,8 @@ const _: () = assert!(MAX_OWN + MAX_OTHERS <= pooch_wire::MAX_CITED);
 const _: () = assert!(MAX_TIED < pooch_wire::MAX_CITED);
 /// The longest line of text taken from a server.
 const MAX_TEXT: usize = 300;
+/// So many of the bans in one `void` are named, or the line would be cut.
+const MAX_VOIDS: usize = 2;
 
 /// The report.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +103,7 @@ fn name_of(state: &CommunityState, id: &IdentityId) -> String {
 
 /// What an entry did, in plain words. `None` for what isn't worth telling.
 fn describe(
+    view: &MembershipView,
     state: &CommunityState,
     e: &SignedEntry,
     devices: &BTreeSet<PublicKey>,
@@ -108,7 +112,7 @@ fn describe(
     let name = |id: &IdentityId| name_of(state, id);
     let channel = |id: &EntryId| {
         let c = state.channels.get(id);
-        c.map_or("a channel".into(), |c| format!("#{}", c.name))
+        c.map_or("a channel".into(), |c| channel_name(&c.name))
     };
     Some(match Body::decode(e.entry().kind, &e.entry().body).ok()? {
         Body::DeviceAdd(d) => format!("added {}", id_of(&d.device, devices)),
@@ -125,11 +129,11 @@ fn describe(
             };
             format!("made {} {role}", name(&b.target))
         }
-        Body::ChannelCreate(b) => format!("made the channel #{}", b.name),
+        Body::ChannelCreate(b) => format!("made the channel {}", channel_name(&b.name)),
         Body::ChannelSet(b) => match (b.name, b.topic) {
             (Some(n), _) => match names_before.get(&e.id()) {
-                Some(was) => format!("renamed #{was} to #{n}"),
-                None => format!("renamed a channel to #{n}"),
+                Some(was) => format!("renamed {} to {}", channel_name(was), channel_name(&n)),
+                None => format!("renamed a channel to {}", channel_name(&n)),
             },
             _ => format!("changed the topic of {}", channel(&b.channel)),
         },
@@ -145,6 +149,34 @@ fn describe(
         Body::AgentMute(b) => format!("unmuted the agent {}", name(&b.agent)),
         Body::AgentCap(b) => format!("changed what the agent {} may do", name(&b.agent)),
         Body::MemberAdd(b) => format!("added {}", name(&b.identity)),
+        Body::Void(_) => {
+            // What it did, not what it lists.
+            let one = |(target, action): &(IdentityId, ModAction)| {
+                let ModAction::DeclaredVoid { by, was, .. } = action else {
+                    return None;
+                };
+                let whose = if *by == e.author_identity() {
+                    "your".into()
+                } else {
+                    format!("{}'s", name(by))
+                };
+                Some(match was {
+                    Undone::Ban => format!("{whose} ban of {}", name(target)),
+                    Undone::Removal => format!("{whose} removal of {}", name(target)),
+                    Undone::Role(_) => format!("{whose} lower role for {}", name(target)),
+                })
+            };
+            let done = view.undone_by(&e.id());
+            if done.is_empty() {
+                return Some("cancelled something that didn't count any more".into());
+            }
+            let said: Vec<String> = done.iter().filter_map(one).take(MAX_VOIDS).collect();
+            let more = match done.len().saturating_sub(said.len()) {
+                0 => String::new(),
+                n => format!(", and {n} more"),
+            };
+            format!("cancelled {}{more}", said.join(", "))
+        }
         _ => return None,
     })
 }
@@ -155,6 +187,38 @@ fn plain(text: &str) -> String {
     let shown = text.chars().filter(fine);
     shown.take(MAX_TEXT).collect()
 }
+
+/// `#name`, for a line of text. The rules let an admin with a modified app
+/// call a channel anything, also something with room for a line of its own,
+/// or nothing that can be seen.
+fn channel_name(name: &str) -> String {
+    // Joiners are part of some scripts' spelling and of emoji.
+    let spelled = |c: char| matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE0F}');
+    let blank = |c: char| if c.is_whitespace() { ' ' } else { c };
+    let hidden = |c: char| c.is_control() || pooch_auth::names::is_hidden(c);
+    let shown = name
+        .chars()
+        .map(blank)
+        .filter(|&c| spelled(c) || !hidden(c));
+    let shown: String = shown.collect();
+    let words: Vec<&str> = shown.split_whitespace().collect();
+    let name: Vec<char> = words.join(" ").chars().collect();
+    if name.iter().all(|&c| spelled(c) || c == ' ') {
+        return "(without a name)".into();
+    }
+    if name.len() <= MAX_SHOWN {
+        return format!("#{}", String::from_iter(name));
+    }
+    // Not between an emoji or a letter and what belongs to it.
+    let skin = |c: char| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c);
+    let goes_on = |c: char| spelled(c) || skin(c) || is_combining_mark(c);
+    let parts = |at: &usize| !goes_on(name[*at]) && name[*at - 1] != '\u{200D}';
+    let at = (1..=MAX_SHOWN).rev().find(parts).unwrap_or(MAX_SHOWN);
+    format!("#{}…", String::from_iter(&name[..at]))
+}
+
+/// So much of a channel's name is shown, in characters.
+const MAX_SHOWN: usize = 40;
 
 /// Every device that ever signed for `identity` here or was named by it, so
 /// that short names are told apart the same way everywhere.
@@ -217,7 +281,7 @@ pub(crate) fn changes(view: &MembershipView, identity: &IdentityId) -> Vec<Told>
             id: e.id(),
             when: f.ts,
             device: f.device,
-            what: plain(&describe(&state, e, &devices, &names_before)?),
+            what: plain(&describe(view, &state, e, &devices, &names_before)?),
         })
     };
     let counted = view.entries().iter();
@@ -491,6 +555,45 @@ mod tests {
     fn what_an_entry_cites_fits_into_one_answer() {
         let answer = pooch_sync::Limits::default().max_entries_per_request;
         assert!(pooch_wire::MAX_CITED + 2 <= answer as usize);
+    }
+
+    /// An admin with a modified app can call a channel anything, also
+    /// something that looks like a line of its own or hides letters.
+    #[test]
+    fn a_channel_cant_write_more_than_its_name() {
+        let long = format!("a{}\u{2066}b\u{200b}{}", " ".repeat(200), "c".repeat(200));
+        assert_eq!(channel_name(&long), format!("#a b{}…", "c".repeat(37)));
+        assert_eq!(channel_name("general"), "#general");
+        let forty = "x".repeat(40);
+        assert_eq!(channel_name(&forty), format!("#{forty}"));
+    }
+
+    /// However much there is that can't be seen.
+    #[test]
+    fn a_channel_of_hidden_characters_has_no_name() {
+        for name in ["", "   ", "\u{200b}", "\u{200d}\u{fe0f}", "\u{2066}\n"] {
+            assert_eq!(channel_name(name), "(without a name)", "{name:?}");
+        }
+        let hidden = "\u{200b}".repeat(400);
+        assert_eq!(channel_name(&hidden), "(without a name)");
+        assert_eq!(channel_name(&format!("{hidden}den")), "#den");
+    }
+
+    /// Several emoji joined are one, and aren't cut in two either, nor is a
+    /// letter parted from its accent.
+    #[test]
+    fn joined_emoji_stay_joined() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(channel_name(family), format!("#{family}"));
+        let x = "x".repeat(37);
+        assert_eq!(channel_name(&format!("{x}{family}")), format!("#{x}…"));
+        let x = "x".repeat(39);
+        assert_eq!(channel_name(&format!("{x}e\u{301}")), format!("#{x}…"));
+        let hand = "\u{1f44d}\u{1f3fd}";
+        assert_eq!(channel_name(&format!("{x}{hand}")), format!("#{x}…"));
+        // Nothing but accents is cut somewhere all the same.
+        let marks = "\u{301}".repeat(60);
+        assert_eq!(channel_name(&marks).chars().count(), 42);
     }
 
     /// A server can't write over the terminal or fill it.

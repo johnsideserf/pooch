@@ -164,7 +164,7 @@ fn added_device_is_valid_only_after_the_add() {
     assert!(!log.valid(&ids, alice, &key(11), &[alice]));
     assert!(log.valid(&ids, alice, &key(11), &[add]));
     assert_eq!(
-        ids.devices_in(&alice, &log.graph.closure_of_ids(&[add]))
+        ids.devices_in(&log.graph, &alice, &log.graph.closure_of_ids(&[add]))
             .len(),
         2
     );

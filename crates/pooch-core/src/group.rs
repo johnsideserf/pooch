@@ -31,6 +31,9 @@ pub const STATE_FILE: &str = "mls.kv";
 pub enum Kill {
     /// After the MLS state is committed, before its entries are stored.
     AfterMlsSave,
+    /// After the group engine is through and its last state is committed,
+    /// before the host saves the entries.
+    BeforeLogSave,
     /// After a queued message's `seq` is saved, before it is sealed.
     BeforeSeal,
     /// After the sealed entry is stored and sent, before the outbox
@@ -71,6 +74,18 @@ fn group_err(e: pooch_group::GroupError) -> CoreError {
 
 /// Opens the profile's state store.
 fn open_store(profile: &Profile) -> Result<KvStore, CoreError> {
+    // Written anew, the file is a second one for a moment. If Pooch was
+    // stopped in just that moment, that one is still there, with keys that
+    // are deleted since. (Nobody else is writing one: the profile is
+    // locked.)
+    let half = format!(".{STATE_FILE}.tmp-");
+    for f in std::fs::read_dir(profile.dir()).into_iter().flatten() {
+        if let Ok(f) = f
+            && f.file_name().to_string_lossy().starts_with(&half)
+        {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
     let (kv, _repair) = KvStore::open(&profile.dir().join(STATE_FILE))?;
     Ok(kv)
 }
@@ -99,6 +114,15 @@ pub struct Groups {
 }
 
 impl Groups {
+    /// Nothing may be judged again to say who was shut out when.
+    #[cfg(test)]
+    pub(crate) fn judge_nothing_again(&mut self, profile: &Profile) {
+        self.engine.set_config(Config {
+            most_judged: 0,
+            ..config_for(profile)
+        });
+    }
+
     /// Loads the profile's engine, or starts one.
     pub fn load(profile: &Profile) -> Result<Groups, CoreError> {
         let cfg = config_for(profile);
@@ -142,6 +166,7 @@ impl Groups {
             self.kill = None;
             return Err(CoreError::SimulatedCrash(match at {
                 Kill::AfterMlsSave => "after the MLS state was saved",
+                Kill::BeforeLogSave => "before the log was saved",
                 Kill::BeforeSeal => "before sealing a queued message",
                 Kill::BeforeOutboxDone => "before the outbox noted a sent message",
                 Kill::BeforeDrop => "before a private letter was handed over",
@@ -174,14 +199,17 @@ impl Groups {
     }
 
     /// Steps the engine until it has nothing more to say, inserting the
-    /// key-log entries it returns. Returns how many it inserted.
+    /// key-log entries it returns. Returns how many it inserted. `whole`:
+    /// see [`Engine::nothing_missing`].
     pub fn step(
         &mut self,
         node: &mut SyncNode,
         profile: &mut Profile,
+        whole: bool,
         now: u64,
     ) -> Result<usize, CoreError> {
         let identity = profile.config.identity_id()?;
+        self.engine.nothing_missing(whole, now);
         let mut inserted = 0;
         for _ in 0..ROUNDS {
             let bodies = self.engine.step(node.store(), &profile.device, now);
@@ -208,6 +236,9 @@ impl Groups {
             }
         }
         inserted += self.repost(node, profile, now)?;
+        if inserted > 0 {
+            self.maybe_kill(Kill::BeforeLogSave)?;
+        }
         Ok(inserted)
     }
 
@@ -248,6 +279,16 @@ impl Groups {
         self.engine.sendable(store, log).map(|_| ())
     }
 
+    /// Whether this device can seal `body` to `log` now, and why not.
+    pub(crate) fn can_send(
+        &self,
+        store: &CommunityStore,
+        log: &LogId,
+        body: &Body,
+    ) -> Result<(), Blocked> {
+        self.engine.sendable_body(store, log, body).map(|_| ())
+    }
+
     /// The epoch this device would seal to in `log` now, if it can post.
     pub fn post_epoch(&self, store: &CommunityStore, log: &LogId) -> Option<u64> {
         self.engine.sendable(store, log).ok().map(|(_, e)| e)
@@ -269,7 +310,7 @@ impl Groups {
         );
         // Check first, so a refusal doesn't burn a seq.
         self.engine
-            .sendable(node.store(), &log)
+            .sendable_body(node.store(), &log, body)
             .map_err(not_ready)?;
         profile.config.next_seq = seq + 1;
         profile.save_config()?;
@@ -362,6 +403,9 @@ pub fn not_ready(b: Blocked) -> CoreError {
         }
         Blocked::NeedsUpdate => {
             "This community needs a newer version of Pooch. Update it, and what you wrote goes out."
+        }
+        Blocked::AgentsInARow => {
+            "Agents have written several times in a row here. The next one can go out once a person has written."
         }
     };
     if matches!(b, Blocked::UnknownLog | Blocked::NotAllowed) {

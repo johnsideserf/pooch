@@ -26,6 +26,7 @@
 //! | `agent_pause`    | the agent's owner (per its genesis)       | identity is an agent                           |
 //! | `agent_mute`     | admin+                                    | identity is an agent                           |
 //! | `protocol_level` | the community's owner                     | higher than the level so far                   |
+//! | `void`           | the community's owner                     | bans, removals and demotions before it         |
 //!
 //! `server_list`, `channel_members` and `dm_open` are spike 4 kinds;
 //! `profile_set`, `agent_pause` and `agent_mute` are spike 7 kinds.
@@ -60,7 +61,7 @@ use pooch_crypto::PublicKey;
 use pooch_wire::body::{AgentCaps, AgentCert, Ban, Body, MemberRemove, Role};
 use pooch_wire::{ChannelId, EntryId, IdentityId};
 
-use crate::state::CommunityState;
+use crate::state::Standing;
 
 /// A member register value (the state one write sets for its target).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +174,9 @@ pub enum Effect {
         /// To what.
         level: u32,
     },
+    /// Declares entries void. What that does is settled before any
+    /// permission is looked at.
+    Void,
     /// Sets the author's display name and avatar (last-writer-wins per
     /// identity).
     Profile {
@@ -273,6 +277,12 @@ pub enum Reason {
     BadTopic(crate::names::TopicError),
     /// The community has that level already, or a higher one.
     LevelNotHigher,
+    /// The owner declared it void, with this entry (the one with the lowest
+    /// ID, if several did).
+    DeclaredVoid(EntryId),
+    /// A `void` that lists this, which isn't a ban, a removal or a demotion
+    /// before it.
+    NotVoidable(EntryId),
     /// Strong removal: the author was removed or demoted concurrently.
     ConcurrentRemoval(EntryId),
     /// Rank first: a concurrent conflicting action by a higher rank wins.
@@ -297,21 +307,17 @@ pub(crate) struct RuleInput<'a> {
     pub author: IdentityId,
     pub device: PublicKey,
     pub body: &'a Body,
-    /// State folded from the effective entries in `past`.
-    pub state: &'a CommunityState,
+    /// The community where the entry was written.
+    pub state: &'a dyn Standing,
     /// Does this identity have an effective genesis in `past`?
     pub identity_exists: &'a dyn Fn(&IdentityId) -> bool,
     /// The `agent_of` owner named in an identity's genesis.
     pub agent_of: &'a dyn Fn(&IdentityId) -> Option<IdentityId>,
 }
 
-/// An agent author that is paused or muted in `st` can sign nothing in the
-/// membership log (its key-log entries are checked elsewhere).
-fn agent_stopped(st: &CommunityState, author: &IdentityId) -> bool {
-    st.paused.contains(author) || st.muted.contains(author)
-}
-
 /// Applies the permission table. Device validity is checked by the caller.
+/// Whatever this reads from the state has to be in
+/// [`crate::resolver::Resolution::waits_for_past`].
 pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
     let st = input.state;
     let rank = st.role(&input.author).ok_or(Reason::AuthorNotMember)?;
@@ -340,7 +346,9 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
             Ok(())
         }
     };
-    if agent_stopped(st, &input.author) {
+    // An agent that is paused or muted can sign nothing in the membership
+    // log (its key-log entries are checked elsewhere).
+    if st.is_stopped(&input.author) {
         return Err(Reason::AgentStopped);
     }
 
@@ -370,7 +378,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         Body::RoleSet(b) => {
             need(Role::Admin)?;
             let t = b.target;
-            if t == st.owner {
+            if t == st.owner() {
                 return Err(Reason::OwnerImmune);
             }
             if b.role == Role::Owner {
@@ -398,7 +406,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         Body::Ban(Ban { target, .. }) | Body::MemberRemove(MemberRemove { target }) => {
             need(Role::Mod)?;
             let t = *target;
-            if t == st.owner {
+            if t == st.owner() {
                 return Err(Reason::OwnerImmune);
             }
             if t == input.author {
@@ -435,7 +443,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         Body::Unban(b) => {
             need(Role::Mod)?;
             let t = b.target;
-            if t == st.owner {
+            if t == st.owner() {
                 return Err(Reason::OwnerImmune);
             }
             let value = if st.is_banned(&t) {
@@ -458,10 +466,15 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         Body::ProtocolLevel(b) => {
             // Everybody whose app is older has to stop, so nobody else may.
             need(Role::Owner)?;
-            if b.level <= st.level {
+            if b.level <= st.level() {
                 return Err(Reason::LevelNotHigher);
             }
             Ok(facts(false, None, None, Effect::Level { level: b.level }))
+        }
+        Body::Void(_) => {
+            // What it lists was looked at before.
+            need(Role::Owner)?;
+            Ok(facts(false, None, None, Effect::Void))
         }
         Body::ChannelCreate(b) => {
             need(Role::Admin)?;
@@ -478,7 +491,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         }
         Body::ChannelSet(b) => {
             need(Role::Admin)?;
-            if !st.channels.contains_key(&b.channel) {
+            if !st.has_channel(&b.channel) {
                 return Err(Reason::UnknownChannel);
             }
             if b.name.is_none() && b.topic.is_none() {
@@ -541,7 +554,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
             if b.servers.is_empty() {
                 return Err(Reason::BadBody);
             }
-            if b.servers.iter().any(|s| !st.is_member(s)) {
+            if b.servers.iter().any(|s| st.role(s).is_none()) {
                 return Err(Reason::TargetNotMember);
             }
             Ok(facts(
@@ -555,7 +568,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         }
         Body::ChannelMembers(b) => {
             need(Role::Admin)?;
-            if !st.channels.contains_key(&b.channel) {
+            if !st.has_channel(&b.channel) {
                 return Err(Reason::UnknownChannel);
             }
             if let Some(list) = &b.members
@@ -577,7 +590,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
             if b.members.len() < 2 || !b.members.contains(&input.author) {
                 return Err(Reason::BadDmMembers);
             }
-            if b.members.iter().any(|m| !st.is_member(m)) {
+            if b.members.iter().any(|m| st.role(m).is_none()) {
                 return Err(Reason::TargetNotMember);
             }
             Ok(facts(
@@ -652,48 +665,6 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
     }
 }
 
-/// Whether what [`check`] says about `body` by `author` can depend on
-/// `before`, an earlier entry with this ID, having counted. It
-/// has to say yes for everything that `check` reads from the state: the
-/// author's standing, that of whoever the entry is about, the channel, and
-/// the level. If in doubt, yes.
-pub(crate) fn depends(body: &Body, author: &IdentityId, before: &Body, id: &EntryId) -> bool {
-    // Whose membership the earlier entry is about, or which agent it stops.
-    let about = match before {
-        Body::AgentPause(b) | Body::AgentMute(b) => Some(b.agent),
-        _ => match structural_target(before) {
-            Some(TargetKey::Member(t)) => Some(t),
-            _ => None,
-        },
-    };
-    let reads = |who: &IdentityId| about.as_ref() == Some(who);
-    if reads(author) {
-        return true;
-    }
-    match body {
-        Body::MemberAdd(_)
-        | Body::RoleSet(_)
-        | Body::Ban(_)
-        | Body::Unban(_)
-        | Body::MemberRemove(_) => {
-            matches!(structural_target(body), Some(TargetKey::Member(t)) if reads(&t))
-        }
-        Body::ServerList(b) => b.servers.iter().any(reads),
-        Body::DmOpen(b) => b.members.iter().any(reads),
-        Body::ChannelSet(b) => b.channel == *id,
-        Body::ChannelMembers(b) => b.channel == *id,
-        Body::ProtocolLevel(_) => matches!(before, Body::ProtocolLevel(_)),
-        // Who an agent belongs to is in the identity chains, not here.
-        Body::ChannelCreate(_)
-        | Body::AgentCert(_)
-        | Body::AgentCap(_)
-        | Body::AgentPause(_)
-        | Body::AgentMute(_)
-        | Body::ProfileSet(_) => false,
-        _ => true,
-    }
-}
-
 /// The register a body writes, read from the body alone (no state). Used to
 /// find rank-first conflict candidates before any facts exist.
 pub(crate) fn structural_target(body: &Body) -> Option<TargetKey> {
@@ -716,6 +687,16 @@ pub(crate) fn structural_removal(body: &Body) -> Option<IdentityId> {
         Body::MemberRemove(b) => Some(b.target),
         Body::RoleSet(b) => Some(b.target),
         _ => None,
+    }
+}
+
+/// What a `void` can list: a ban, a removal, or a `role_set` to a role that
+/// can be lower than what somebody had.
+pub(crate) fn can_be_void(body: &Body) -> bool {
+    match body {
+        Body::Ban(_) | Body::MemberRemove(_) => true,
+        Body::RoleSet(b) => matches!(b.role, Role::Member | Role::Mod),
+        _ => false,
     }
 }
 

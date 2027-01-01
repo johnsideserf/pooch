@@ -715,7 +715,10 @@ impl CommunityRelay {
         let relay_err = |e: &dyn fmt::Display| IrohError::Relay(e.to_string());
         let listener = tokio::net::TcpListener::bind(bind)
             .await
-            .map_err(|e| relay_err(&e))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AddrInUse => IrohError::PortInUse(e.to_string()),
+                _ => relay_err(&e),
+            })?;
         let addr = listener.local_addr().map_err(|e| relay_err(&e))?;
         let urls = urls(addr);
         let url = urls
@@ -792,6 +795,13 @@ mod tests {
         };
         let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let e = bind(1, taken.local_addr().unwrap()).await.err();
+        assert!(matches!(e, Some(IrohError::PortInUse(_))), "{e:?}");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rules = RelayRules::Community {
+            server: PeerId([1; 32]),
+        };
+        let relay = CommunityRelay::spawn(taken.local_addr().unwrap(), rules);
+        let e = relay.await.err();
         assert!(matches!(e, Some(IrohError::PortInUse(_))), "{e:?}");
         // An address that no computer has (it is for examples in books).
         let e = bind(2, "192.0.2.1:0".parse().unwrap()).await.err();

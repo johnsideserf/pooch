@@ -87,6 +87,13 @@ fn open_new(path: &Path, privacy: Privacy) -> std::io::Result<File> {
 
 /// Replaces `path` with `bytes` atomically and durably.
 pub fn write_atomic(path: &Path, bytes: &[u8], privacy: Privacy) -> Result<(), StoreError> {
+    replace(path, bytes, privacy)?;
+    sync_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+/// The same up to where the new file has the name: if this fails, the old
+/// one is still there. The folder has to be flushed after it.
+pub(crate) fn replace(path: &Path, bytes: &[u8], privacy: Privacy) -> Result<(), StoreError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let suffix = pooch_crypto::random_bytes::<6>()
@@ -99,8 +106,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], privacy: Privacy) -> Result<(), S
             .map_err(|e| StoreError::io(&tmp, "write", e))?;
         f.sync_all().map_err(|e| StoreError::io(&tmp, "flush", e))?;
         drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| StoreError::io(path, "replace", e))?;
-        sync_dir(dir)
+        std::fs::rename(&tmp, path).map_err(|e| StoreError::io(path, "replace", e))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);

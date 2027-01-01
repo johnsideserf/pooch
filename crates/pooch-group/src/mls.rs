@@ -105,7 +105,7 @@ pub(crate) fn parse_key_package(
     parse_under(crypto, bytes, LeafNodeLifetimePolicy::VerifyAt(now / 1000))
 }
 
-fn parse_under(
+pub(crate) fn parse_under(
     crypto: &CryptoProvider,
     bytes: &[u8],
     policy: LeafNodeLifetimePolicy,
@@ -330,18 +330,6 @@ pub(crate) fn period_secret(
         .export_secret(crypto, crate::period::EXPORTER_LABEL, &group.0, 32)
         .map_err(mls_err)?;
     <[u8; 32]>::try_from(s.as_slice()).map_err(|_| GroupError::Crypto)
-}
-
-/// HPKE-seals `plain` to a published key package, also one that has expired:
-/// its device keeps the private key for longer than it lasts.
-pub(crate) fn seal_to(
-    crypto: &CryptoProvider,
-    bytes: &[u8],
-    info: &[u8],
-    plain: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), GroupError> {
-    let kp = parse_under(crypto, bytes, LeafNodeLifetimePolicy::Skip)?;
-    hpke_seal(crypto, &kp, info, b"", plain)
 }
 
 /// HPKE-seals `plain` to a key package's init key.

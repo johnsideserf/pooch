@@ -283,6 +283,23 @@ fn the_loop_limit_counts_agent_posts_in_a_row() {
     }
     let over = w.say(&bot, ch, "one too many", &[last], &[head]);
     assert_eq!(w.status(&over), EntryStatus::Invalid(Invalid::LoopLimit));
+    let row = |w: &World, p: &Person| w.store.agents_in_a_row(&ch, &p.key.public());
+    assert_eq!(row(&w, &bot), AGENT_LOOP_LIMIT);
+    assert_eq!(row(&w, &bot2), AGENT_LOOP_LIMIT, "nothing else to cite");
+    // Somebody who writes at the same time doesn't end the row for the
+    // agent that is in it. The other one leaves the row out, so that an
+    // agent that never stops can't silence it.
+    let meanwhile = w.say(&carol, ch, "meanwhile", &[], &[head]);
+    assert_eq!(row(&w, &bot), AGENT_LOOP_LIMIT);
+    assert_eq!(row(&w, &bot2), 0);
+    let cited = |w: &World, target| w.store.cite_as_agent(&ch, &bot2.key.public(), target);
+    assert_eq!(cited(&w, None), Some(vec![meanwhile]));
+    // But it can't write about something in that row.
+    assert_eq!(cited(&w, Some(&last)), None);
+    assert_eq!(cited(&w, Some(&meanwhile)), Some(vec![meanwhile]));
+    let answer = w.say(&bot2, ch, "answer", &[meanwhile], &[head]);
+    assert_eq!(w.status(&answer), EntryStatus::Valid);
+    assert_eq!(row(&w, &bot2), 1);
     // Merging two runs doesn't reset it: the longest run counts.
     let branch = w.say(&bot2, ch, "side", &[last], &[head]);
     assert_eq!(w.status(&branch), EntryStatus::Invalid(Invalid::LoopLimit));
@@ -290,6 +307,27 @@ fn the_loop_limit_counts_agent_posts_in_a_row() {
     let person = w.say(&carol, ch, "ok, carry on", &[last], &[head]);
     let again = w.say(&bot, ch, "agent again", &[person], &[head]);
     assert_eq!(w.status(&again), EntryStatus::Valid);
+}
+
+/// Rows that split and meet again at every step: sixty entries, each on top
+/// of all sixty before, five times. There are 700 million ways through
+/// them, and an agent's app asks at every try to send.
+#[test]
+fn counting_a_row_takes_each_entry_once() {
+    let (mut w, _owner, _alice, carol, bot, ch, head) = with_agent();
+    let mut before = vec![w.say(&carol, ch, "go", &[], &[head])];
+    for i in 0..AGENT_LOOP_LIMIT {
+        let mut now: Vec<EntryId> = (0..60)
+            .map(|k| w.say(&bot, ch, &format!("{i} {k}"), &before, &[head]))
+            .collect();
+        now.sort();
+        before = now;
+    }
+    assert_eq!(w.status(&before[0]), EntryStatus::Valid);
+    let row = w.store.agents_in_a_row(&ch, &carol.key.public());
+    assert_eq!(row, AGENT_LOOP_LIMIT);
+    let over = w.say(&bot, ch, "one too many", &before, &[head]);
+    assert_eq!(w.status(&over), EntryStatus::Invalid(Invalid::LoopLimit));
 }
 
 // ------------------------------------------------------------ approvals

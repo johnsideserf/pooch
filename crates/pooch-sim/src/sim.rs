@@ -42,7 +42,7 @@ use pooch_transport_mem::{Faults, MemNetwork, MemTransport, SimRng};
 use pooch_wire::body::{
     AgentCaps, AgentCert, AgentFlag, Ban, Body, ChannelCreate, ChannelMembers, ChannelSet,
     DeviceChange, DmOpen, MemberAdd, MemberRemove, Message as Msg, Role as Rank, RoleSet, Scope,
-    ServerList, Unban,
+    ServerList, Unban, Void,
 };
 use pooch_wire::statement::HeadsStatement;
 use pooch_wire::{CommunityId, EntryId, IdentityId, LogId, SignedEntry};
@@ -550,7 +550,7 @@ impl SimBuilder {
             mls: self.mls,
             group_cfg: pooch_group::Config {
                 delay_ms: self.delay_ms,
-                history: None,
+                ..pooch_group::Config::default()
             },
             history_policy: self.history,
             backups: self
@@ -979,6 +979,19 @@ impl Sim {
         self.clock_skip += ms;
     }
 
+    /// Lets `ms` pass for apps that are running: [`Sim::skip_clock`] is a
+    /// leap of the clock, as after sleep, and an app deletes nothing because
+    /// of one before the clock has kept to it for ten minutes. (Those are
+    /// the last of `ms` here.)
+    pub fn pass_time(&mut self, ms: u64) {
+        let step = 300_000;
+        self.skip_clock(ms.saturating_sub(2 * step));
+        for _ in 0..2 {
+            self.run(1);
+            self.skip_clock(step);
+        }
+    }
+
     /// Makes `name`'s clock wrong: ahead of everybody else's by `ms`, or
     /// behind if that is negative. 0 puts it right.
     pub fn set_clock_ahead(&mut self, name: &str, ms: i64) -> Result<(), SimError> {
@@ -1103,7 +1116,13 @@ impl Sim {
         ) else {
             return Err(SimError::NoAuthor(name.into()));
         };
-        let refused = |b: Blocked| matches!(b, Blocked::NotAllowed | Blocked::UnknownLog);
+        let refused = |b: Blocked| {
+            // (An agent's tools refuse at the limit as well.)
+            matches!(
+                b,
+                Blocked::NotAllowed | Blocked::UnknownLog | Blocked::AgentsInARow
+            )
+        };
         if let Err(b) = engine.sendable(view.store(), &log)
             && refused(b)
         {
@@ -1370,6 +1389,26 @@ impl Sim {
         self.act(actor, Body::Unban(Unban { target }))
     }
 
+    /// `actor` declares void every ban, removal and demotion of `target`
+    /// that they know of.
+    pub fn void(&mut self, actor: &str, target: &str) -> Result<EntryId, SimError> {
+        let target = self.identity(target)?;
+        let view = self.store(actor)?.membership();
+        let about = |e: &&SignedEntry| match Body::decode(e.entry().kind, &e.entry().body) {
+            Ok(Body::Ban(b)) => b.target == target,
+            Ok(Body::MemberRemove(b)) => b.target == target,
+            Ok(Body::RoleSet(b)) => b.target == target && b.role < Rank::Admin,
+            _ => false,
+        };
+        let all = view.entries().iter().filter(about);
+        let mut entries: Vec<EntryId> = all.map(SignedEntry::id).collect();
+        entries.sort();
+        if entries.is_empty() {
+            return Err(SimError::NotAllowed);
+        }
+        self.act(actor, Body::Void(Void { entries }))
+    }
+
     /// `actor` adds `target` as a member.
     pub fn add_member(&mut self, actor: &str, target: &str) -> Result<EntryId, SimError> {
         let identity = self.identity(target)?;
@@ -1554,6 +1593,24 @@ impl Sim {
         Ok(())
     }
 
+    /// The server that [`Sim::fork_server`] split is one again, with the
+    /// first group's view: honest, but it has contradicted itself.
+    pub fn unfork_server(&mut self) -> Result<(), SimError> {
+        let s = self.idx("server")?;
+        self.trace.push(format!("{} unfork_server", self.tick));
+        let node = &mut self.nodes[s];
+        node.views.truncate(1);
+        node.view_of.clear();
+        node.censor.clear();
+        node.connected.clear();
+        node.last_dial.clear();
+        // Everybody connects anew.
+        let peer = node.peer;
+        self.net.crash(peer);
+        self.net.restart(peer);
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Running
     // ------------------------------------------------------------------
@@ -1588,6 +1645,7 @@ impl Sim {
         self.tick += 1;
         self.net.advance();
         let now = self.tick;
+        let server = self.peer_of("server");
         for i in 0..self.nodes.len() {
             if !self.nodes[i].up {
                 continue;
@@ -1663,7 +1721,14 @@ impl Sim {
                 }
             }
             let ts = T0 + now * 1000 + self.clock_skip;
-            run_engine(node, ts.saturating_add_signed(node.ahead));
+            let ts = ts.saturating_add_signed(node.ahead);
+            // As the apps do. (A backup server signs too few statements to
+            // know what it lost.)
+            let whole = node.views.first().is_some_and(|v| match node.kind {
+                NodeKind::Server => !v.lost_something(),
+                _ => !self.backups.contains(&node.name) && v.caught_up_with(&server),
+            });
+            run_engine(node, whole, ts);
         }
     }
 
@@ -1940,8 +2005,8 @@ impl Sim {
 
 /// MLS mode: runs a node's engine until it has nothing more to say this
 /// tick, inserting the key-log entries it returns, then sends what the
-/// outbox can seal now.
-fn run_engine(node: &mut SimNode, ts: u64) {
+/// outbox can seal now. `whole`: see [`Engine::nothing_missing`].
+fn run_engine(node: &mut SimNode, whole: bool, ts: u64) {
     if node.views.len() != 1 {
         return;
     }
@@ -1952,6 +2017,7 @@ fn run_engine(node: &mut SimNode, ts: u64) {
     ) else {
         return;
     };
+    engine.nothing_missing(whole, ts);
     for _ in 0..6 {
         let bodies = engine.step(view.store(), author.key(), ts);
         if bodies.is_empty() {
@@ -1976,8 +2042,10 @@ fn run_engine(node: &mut SimNode, ts: u64) {
                 node.outbox.pop_front();
             }
             // No longer a reader (removed meanwhile): drop it, like a
-            // client that tells its user the message can't be sent.
-            Err(Blocked::NotAllowed | Blocked::UnknownLog) => {
+            // client that tells its user the message can't be sent. The same
+            // for an agent at the loop limit: it would wait for a person who
+            // may never write, and nothing would come to rest.
+            Err(Blocked::NotAllowed | Blocked::UnknownLog | Blocked::AgentsInARow) => {
                 node.outbox.pop_front();
             }
             Err(_) => break,

@@ -6,10 +6,15 @@
 
 #![allow(clippy::unwrap_used)]
 
-use pooch_sim::{Sim, SimBuilder, SimError};
-use pooch_wire::body::{Body, ChannelCreate, KeyPackageBody, Message, Role};
+use pooch_group::GroupKind;
+use pooch_log::CommunityStore;
+use pooch_sim::{Author, Sim, SimBuilder, SimError};
+use pooch_wire::body::{
+    Blob, Body, ChannelCreate, ChannelSet, DeviceChange, KeyBlob, KeyPackageBody, Message,
+    MlsCommit, MlsOrder, Role,
+};
 use pooch_wire::codec::Dec;
-use pooch_wire::{Kind, LogId};
+use pooch_wire::{EntryId, Kind, LogId, SignedEntry};
 
 const DAY: u64 = 24 * 3_600_000;
 
@@ -261,6 +266,393 @@ fn a_published_key_package_is_checked_once() {
     assert!(reads(&sim, "bob", log, "hello bob"));
 }
 
+/// Alice writes 50 Commits for the direct message of Bob and Carl, each as
+/// if she knew another state of the community. Whoever orders for it, the
+/// server and the owner's app, may work each state out once, not at every
+/// step.
+#[test]
+fn junk_for_a_dm_is_looked_at_once() {
+    let (mut sim, dm) = junk_in_a_dm(50, 0);
+    settle(&mut sim);
+    sim.run(200);
+    let states = |sim: &Sim, who: &str| sim.engine(who).unwrap().states_worked_out();
+    for who in ["server", "owner"] {
+        let before = states(&sim, who);
+        // Each had its turn: a real one after them doesn't wait for good.
+        assert!(before >= 50, "{who}: {before}");
+        sim.run(5);
+        assert_eq!(states(&sim, who) - before, 0, "{who}");
+    }
+    // After a start it is spread over some steps.
+    let saved = sim.saved_engine("server").unwrap();
+    let mut e = sim.load_engine(&saved).unwrap();
+    let store = sim.store("server").unwrap();
+    let key = sim.author("server").unwrap().key();
+    let now = pooch_sim::T0 + sim.now() * 1000;
+    e.step(store, key, now);
+    assert!(e.states_worked_out() <= 8, "{}", e.states_worked_out());
+    // Nor does it keep anybody out of anything.
+    post(&mut sim, "bob", dm, "hello carl");
+    settle(&mut sim);
+    assert!(reads(&sim, "carl", dm, "hello carl"));
+}
+
+/// A direct message of Bob and Carl with `junk` Commits by Alice for its
+/// next slot, each citing another state of the membership log, after `more`
+/// entries that make that log longer.
+fn junk_in_a_dm(junk: usize, more: usize) -> (Sim, LogId) {
+    let mut sim = SimBuilder::new(9019)
+        .mls()
+        .member("alice", Role::Member)
+        .member("bob", Role::Member)
+        .member("carl", Role::Member)
+        .build();
+    settle(&mut sim);
+    let dm = sim.open_dm("bob", &["carl"]).unwrap();
+    settle(&mut sim);
+    let kind = sim.group_of("bob", &dm).unwrap();
+    let mut heads = Vec::new();
+    for i in 0..more + junk {
+        let name = format!("general {i}");
+        heads.push(sim.rename("owner", "general", &name).unwrap());
+        if i % 50 == 49 {
+            settle(&mut sim);
+        }
+    }
+    settle(&mut sim);
+    // One that would be good if it were Bob's.
+    let body = sim.rogue_commit("bob", kind, &[], None).unwrap();
+    let (c, keys) = (sim.community(), sim.store("alice").unwrap().key_log());
+    for h in &heads[more..] {
+        let parents = sim.store("alice").unwrap().heads(&keys);
+        let alice = sim.author_mut("alice").unwrap();
+        let e = alice.sign(c, keys, &body, &parents, &[*h], pooch_sim::T0);
+        sim.inject("alice", &e).unwrap();
+    }
+    (sim, dm)
+}
+
+/// How long one step of the server's engine takes with 100 junk Commits in
+/// a direct message, and with a longer membership log.
+/// `cargo test -p pooch-sim --release --test key_packages -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn time_of_a_step_with_junk() {
+    // (The server takes some 500 at once from one person.)
+    for more in [0, 350] {
+        let (mut sim, _) = junk_in_a_dm(100, more);
+        settle(&mut sim);
+        let mut e = sim
+            .load_engine(&sim.saved_engine("server").unwrap())
+            .unwrap();
+        let store = sim.store("server").unwrap();
+        let key = sim.author("server").unwrap().key();
+        let now = pooch_sim::T0 + sim.now() * 1000;
+        let mut took = Vec::new();
+        for _ in 0..60 {
+            let t = std::time::Instant::now();
+            e.step(store, key, now);
+            took.push(t.elapsed());
+        }
+        let first: std::time::Duration = took.iter().take(30).sum();
+        let worst = took.iter().max().unwrap();
+        let mut late = took[30..].to_vec();
+        late.sort();
+        println!(
+            "{more} entries more: the first 30 steps {first:.1?}, the slowest {worst:.1?}, later {:.2?} each",
+            late[15]
+        );
+    }
+}
+
+/// Alice, whose tablet adds a phone that nobody has heard of. `cited`
+/// entries of the membership log are there for it to cite.
+fn a_tablet_adds_a_phone(cited: usize) -> (Sim, Author, SignedEntry) {
+    let mut sim = SimBuilder::new(9023)
+        .mls()
+        .member("alice", Role::Member)
+        .device("tablet", "alice")
+        .member("bob", Role::Member)
+        .build();
+    settle(&mut sim);
+    for i in 0..cited {
+        sim.rename("owner", "general", &format!("general {i}"))
+            .unwrap();
+    }
+    settle(&mut sim);
+    let key = pooch_sim::key_from("9023/phone");
+    let device = key.public();
+    let phone = Author::new_device(key, sim.identity("alice").unwrap());
+    let store = sim.store("tablet").unwrap().clone();
+    let tablet = sim.author_mut("tablet").unwrap();
+    let add = Body::DeviceAdd(DeviceChange { device });
+    let add = tablet.membership(&store, &add, pooch_sim::T0);
+    (sim, phone, add)
+}
+
+/// `n` small entries for the key log by `phone`, each citing that it was
+/// added and two other entries of the membership log, late ones first: the
+/// more is in their past, the longer it takes. Every other one is a Commit
+/// that nobody orders.
+fn small_ones(
+    phone: &mut Author,
+    store: &CommunityStore,
+    add: EntryId,
+    n: usize,
+) -> Vec<SignedEntry> {
+    let (c, keys) = (store.community(), store.key_log());
+    let older = store.display_order(&c).unwrap();
+    let older = older.into_iter().rev().filter(|id| *id != add);
+    let older: Vec<EntryId> = older.collect();
+    let pairs = (0..older.len()).flat_map(|i| (0..i).map(move |j| (i, j)));
+    let mut parents = store.heads(&keys);
+    let mut out = Vec::new();
+    for (k, (i, j)) in pairs.take(n).enumerate() {
+        let data = k.to_le_bytes().to_vec();
+        let body = if k % 2 == 0 {
+            Body::KeyBlob(KeyBlob { data })
+        } else {
+            Body::MlsCommit(MlsCommit {
+                group: c,
+                epoch: 0,
+                prev: None,
+                commit: Blob::Inline(data),
+                welcome: None,
+            })
+        };
+        let mut heads = vec![add, older[i], older[j]];
+        heads.sort();
+        let e = phone.sign(c, keys, &body, &parents, &heads, pooch_sim::T0);
+        parents = vec![e.id()];
+        out.push(e);
+    }
+    assert_eq!(out.len(), n);
+    out
+}
+
+/// Alice's stolen tablet adds a phone, which writes 200 small entries for
+/// the key log, each as if it knew another state of the community. Then the
+/// tablet is removed by somebody who hadn't heard of the phone, so that it
+/// never was a device of hers. Nobody works out any of those states: the
+/// entries stay in the log, and it would be all of them at every start.
+#[test]
+fn entries_by_a_device_that_never_counted_cost_nothing() {
+    let (mut sim, mut phone, add) = a_tablet_adds_a_phone(25);
+    let c = sim.community();
+    let before = sim.store("alice").unwrap().heads(&c);
+    let start = sim.now();
+    sim.inject("tablet", &add).unwrap();
+    let small = small_ones(&mut phone, sim.store("tablet").unwrap(), add.id(), 200);
+    for e in &small {
+        sim.inject("tablet", e).unwrap();
+    }
+    let last = small.last().unwrap().id();
+    while !sim.store("server").unwrap().contains(&last) {
+        sim.step();
+        assert!(sim.now() < start + 150, "too late for the removal");
+    }
+    // An order by somebody whose orders don't count changes nothing.
+    for e in small.iter().filter(|e| e.entry().kind == Kind::MLS_COMMIT) {
+        let order = Body::MlsOrder(MlsOrder {
+            group: c,
+            epoch: 0,
+            commit: e.id(),
+        });
+        sim.key_entry("bob", &order).unwrap();
+    }
+    let device = sim.author("tablet").unwrap().key().public();
+    let alice = sim.author_mut("alice").unwrap();
+    let remove = Body::DeviceRemove(DeviceChange { device });
+    let remove = alice.sign(c, c, &remove, &before, &[], pooch_sim::T0);
+    sim.inject("alice", &remove).unwrap();
+    sim.run(200);
+    for who in ["server", "bob"] {
+        let store = sim.store(who).unwrap();
+        assert!(store.contains(&last) && store.contains(&remove.id()));
+        let view = store.membership();
+        let (id, phone) = (phone.id(), phone.key().public());
+        assert!(!view.device_valid_at(&id, &phone, &view.heads()));
+        // And after a start.
+        let fresh = store.clone();
+        let mut e = sim.load_engine(&sim.saved_engine(who).unwrap()).unwrap();
+        let now = pooch_sim::T0 + sim.now() * 1000;
+        e.step(&fresh, sim.author(who).unwrap().key(), now);
+        let states = (store.old_states(), fresh.old_states());
+        assert!(states.0 <= 8 && states.1 <= 8, "{who}: {states:?}");
+    }
+}
+
+/// Entries by the owner until `store` has `n` in its membership log.
+fn grow(sim: &mut Sim, store: &mut CommunityStore, n: usize) {
+    let channel = sim.channel("general").unwrap();
+    let owner = sim.author_mut("owner").unwrap();
+    while store.membership().entries().len() < n {
+        let name = Some(format!("general {}", store.membership().entries().len()));
+        let body = Body::ChannelSet(ChannelSet {
+            channel,
+            name,
+            topic: None,
+        });
+        let e = owner.membership(store, &body, pooch_sim::T0);
+        store.insert_signed(e).unwrap();
+    }
+}
+
+/// `n` Commits by Alice for the next slot of #general that nobody takes,
+/// each citing all of the membership log and one more entry of it. With
+/// `signed`, only what they do is wrong: they put Bob out.
+fn junk_for_general(
+    sim: &mut Sim,
+    store: &CommunityStore,
+    n: usize,
+    signed: bool,
+) -> Vec<SignedEntry> {
+    let (c, keys) = (store.community(), store.key_log());
+    let kind = GroupKind::Channel(sim.channel("general").unwrap());
+    let body = sim.rogue_commit("alice", kind, &["bob"], None).unwrap();
+    let Body::MlsCommit(good) = body else {
+        unreachable!()
+    };
+    let commit = match signed {
+        true => good.commit.clone(),
+        false => Blob::Inline(vec![7; 100]),
+    };
+    let body = Body::MlsCommit(MlsCommit { commit, ..good });
+    let heads = store.heads(&c);
+    let older = store.display_order(&c).unwrap();
+    let older = older.into_iter().filter(|id| !heads.contains(id));
+    let mut parents = store.heads(&keys);
+    let alice = sim.author_mut("alice").unwrap();
+    let mut out = Vec::new();
+    for id in older.take(n) {
+        let mut heads = heads.clone();
+        heads.push(id);
+        heads.sort();
+        let e = alice.sign(c, keys, &body, &parents, &heads, pooch_sim::T0);
+        parents = vec![e.id()];
+        out.push(e);
+    }
+    assert_eq!(out.len(), n);
+    out
+}
+
+/// Alice writes 50 Commits for the next slot of #general that are wrong,
+/// each as if she knew another state of the community. The server, which
+/// can check them, works out a few states at a time and goes on answering
+/// people; and what comes after them has its turn.
+#[test]
+fn junk_for_a_channel_is_looked_at_in_turns() {
+    for (signed, all) in [(false, 0), (true, 50)] {
+        let mut sim = SimBuilder::new(9027)
+            .mls()
+            .member("alice", Role::Member)
+            .member("bob", Role::Member)
+            .build();
+        settle(&mut sim);
+        for i in 0..50 {
+            sim.rename("owner", "general", &format!("general {i}"))
+                .unwrap();
+        }
+        settle(&mut sim);
+        let store = sim.store("server").unwrap().clone();
+        for e in junk_for_general(&mut sim, &store, 50, signed) {
+            sim.inject("server", &e).unwrap();
+        }
+        let states = |sim: &Sim| sim.engine("server").unwrap().states_worked_out();
+        let first = states(&sim);
+        for _ in 0..20 {
+            let before = states(&sim);
+            sim.step();
+            let new = states(&sim) - before;
+            assert!(new <= 8, "signed: {signed}, {new} in one step");
+        }
+        assert_eq!(states(&sim) - first, all, "signed: {signed}");
+        sim.ban("owner", "bob").unwrap();
+        settle(&mut sim);
+        let kind = GroupKind::Channel(sim.channel("general").unwrap());
+        let leaves = sim.engine("server").unwrap().leaves(kind);
+        assert_eq!(leaves.len(), 3, "server, owner and alice");
+    }
+}
+
+/// How long the server takes for 1,000 wrong Commits in a channel, with
+/// 1,100 and with 2,000 entries in the membership log.
+/// `cargo test -p pooch-sim --release --test key_packages -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn time_of_junk_in_a_channel() {
+    for (signed, long) in [(false, 1_100), (true, 1_100), (false, 2_000), (true, 2_000)] {
+        let mut sim = SimBuilder::new(9029)
+            .mls()
+            .member("alice", Role::Member)
+            .member("bob", Role::Member)
+            .build();
+        settle(&mut sim);
+        let mut store = sim.store("server").unwrap().clone();
+        grow(&mut sim, &mut store, long);
+        for e in junk_for_general(&mut sim, &store, 1_000, signed) {
+            store.insert_signed(e).unwrap();
+        }
+        let saved = sim.saved_engine("server").unwrap();
+        let mut e = sim.load_engine(&saved).unwrap();
+        let key = sim.author("server").unwrap().key();
+        let now = pooch_sim::T0 + sim.now() * 1000;
+        let mut took = Vec::new();
+        for _ in 0..200 {
+            let t = std::time::Instant::now();
+            e.step(&store, key, now);
+            took.push(t.elapsed());
+        }
+        let all: std::time::Duration = took.iter().sum();
+        println!(
+            "signed: {signed}, {long} in the membership log: slowest step {:.1?}, last {:.1?}, 200 steps {all:.1?}, {} old states",
+            took.iter().max().unwrap(),
+            took[199],
+            e.states_worked_out()
+        );
+    }
+}
+
+/// How long the first step of an app takes after a start, with 1,000 and
+/// with 5,000 such entries and 2,000 in the membership log.
+/// `cargo test -p pooch-sim --release --test key_packages -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, for a release build"]
+fn time_of_a_start_with_entries_that_never_counted() {
+    let (mut sim, mut phone, add) = a_tablet_adds_a_phone(25);
+    let mut store = sim.store("bob").unwrap().clone();
+    let c = store.community();
+    let before = store.heads(&c);
+    store.insert_signed(add.clone()).unwrap();
+    grow(&mut sim, &mut store, 1_999);
+    let device = sim.author("tablet").unwrap().key().public();
+    let alice = sim.author_mut("alice").unwrap();
+    let remove = Body::DeviceRemove(DeviceChange { device });
+    let remove = alice.sign(c, c, &remove, &before, &[], pooch_sim::T0);
+    let small = small_ones(&mut phone, &store, add.id(), 5_000);
+    for n in [0, 1_000, 5_000] {
+        let mut store = store.clone();
+        for e in &small[..n] {
+            store.insert_signed(e.clone()).unwrap();
+        }
+        store.insert_signed(remove.clone()).unwrap();
+        let mut e = sim.load_engine(&sim.saved_engine("bob").unwrap()).unwrap();
+        let bob = sim.author("bob").unwrap().key();
+        let now = pooch_sim::T0 + sim.now() * 1000;
+        let mut took = Vec::new();
+        for _ in 0..6 {
+            let t = std::time::Instant::now();
+            e.step(&store, bob, now);
+            took.push(t.elapsed());
+        }
+        let (all, old) = (store.membership().entries().len(), store.old_states());
+        println!(
+            "{n} entries, {all} in the membership log: first step {:.1?}, then {:.1?}, {old} old states",
+            took[0], took[5]
+        );
+    }
+}
+
 /// How long one step of the server's engine takes with 20 devices in 5
 /// channels, each with 1 and with 14 key packages.
 /// `cargo test -p pooch-sim --release --test key_packages -- --ignored --nocapture`
@@ -443,6 +835,36 @@ fn whoever_adds_takes_the_newest_key_package_that_is_valid() {
     settle(&mut sim);
     assert!(reads(&sim, "bob", log, "hello bob"));
     assert!(reads(&sim, "bob", general, "before bob was let in"));
+}
+
+/// The server has contradicted itself (its folder was put back from a copy,
+/// say), and nobody takes its statements any more. That its Commits come
+/// after a key package shows as well that the server has it.
+#[test]
+fn a_server_whose_statements_do_not_count_still_gets_key_packages() {
+    let mut sim = pack(9018);
+    sim.fork_server(&[&["owner", "alice"], &["bob"]], &[0, 0])
+        .unwrap();
+    sim.run(20);
+    let general = sim.channel("general").unwrap();
+    for i in 0..4 {
+        post(&mut sim, "alice", general, &format!("a{i}"));
+        post(&mut sim, "bob", general, &format!("b{i}"));
+        sim.run(20);
+    }
+    assert!(!sim.fork_proofs("alice").unwrap().is_empty());
+    sim.unfork_server().unwrap();
+    let before = packages_of(&sim, "alice");
+    for _ in 0..14 {
+        days_pass(&mut sim, 8);
+        sim.run(100);
+    }
+    assert!(packages_of(&sim, "alice") > before + 1);
+    let late = new_channel(&mut sim, "late");
+    sim.run(200);
+    post(&mut sim, "alice", late, "in time");
+    sim.run(200);
+    assert!(reads(&sim, "owner", late, "in time"));
 }
 
 /// Alice adds Bob without a connection, with the last key package she knows

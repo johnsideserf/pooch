@@ -44,7 +44,7 @@ use pooch_wire::dag::BitSet;
 use pooch_wire::statement::HeadsStatement;
 use pooch_wire::{EntryId, Hash, IdentityId};
 
-use crate::anchor::{Side, Word};
+use crate::anchor::{Kept, Side, Word};
 use crate::store::CommunityStore;
 
 /// What there is to know about a letter, besides what it says.
@@ -94,7 +94,7 @@ impl CommunityStore {
             let state = view.state_in(set);
             !state.servers.contains(l.author) && view.standing_in(l.author, l.device, set).is_none()
         };
-        if !view.identities().is_named(l.author, l.device, &seen) {
+        if !view.identities().names(l.author, l.device, &seen) {
             return Standing::Never;
         }
         if !stands(&seen) {
@@ -116,8 +116,7 @@ impl CommunityStore {
                 Side::Undecided => return Standing::Waits,
                 Side::After => {
                     changed = true;
-                    seen.union_with(graph.past(y));
-                    seen.insert(y);
+                    seen.union_with(&graph.closure(&[y]));
                 }
             }
         }
@@ -151,36 +150,53 @@ impl CommunityStore {
     /// `y`, the first one decides that has a statement for it.
     fn waited(&self, y: usize, root: &Hash) -> Side {
         let view = self.membership();
-        let mut at_y = view.graph().past(y).clone();
-        at_y.insert(y);
-        let state = view.state_in(&at_y);
-        for signer in state.servers.iter().filter(|s| state.is_member(s)) {
-            let asked = |_: Option<_>, a| Word::Is(self.on_the_line(a, root));
-            if let Word::Is(side) = self.word(signer, y, &at_y, asked) {
-                return side;
+        let state = view.state_in(&view.graph().closure(&[y]));
+        // (Of those that are asked, the servers come first.)
+        let servers = state.servers.iter().filter(|s| state.is_member(s)).count();
+        let of = self.boundaries(y);
+        let asked = |of: &Kept| match of {
+            Kept::Silent => Word::Nothing,
+            Kept::Unknown => Word::Is(Side::Undecided),
+            Kept::Pair(_, a) => Word::Is(self.on_the_line(a, root)),
+        };
+        let mut each = of
+            .chunk_by(|x, y| x.0 == y.0)
+            .filter(|of| of[0].0 < servers);
+        each.find_map(|of| {
+            match of
+                .iter()
+                .map(|(_, k)| asked(k))
+                .fold(Word::Nothing, Word::and)
+            {
+                Word::Is(side) => Some(side),
+                Word::Nothing | Word::Tie => None,
             }
-        }
-        Side::Undecided
+        })
+        .unwrap_or(Side::Undecided)
     }
 
-    /// Whether `a`, or one of the statements that it leads back to, carries
-    /// `root`.
-    fn on_the_line(&self, a: &HeadsStatement, root: &Hash) -> Side {
-        let mut s = a;
+    /// Whether the statement `id`, or one of those that it leads back to,
+    /// carries `root`. One that isn't here, that had to go, or that is set
+    /// aside leaves it undecided.
+    fn on_the_line(&self, id: &Hash, root: &Hash) -> Side {
+        let book = self.book();
+        let (mut id, mut signer) = (*id, None);
         loop {
+            let Some(s) = book.placed(&id) else {
+                return Side::Undecided;
+            };
+            // Also one of an earlier device. No loop: each names the next by
+            // its hash.
+            if *signer.get_or_insert(s.signer) != s.signer {
+                return Side::After;
+            }
             if s.mail == *root {
                 return Side::Before;
             }
             let Some(step) = s.step else {
                 return Side::After;
             };
-            match self.statement(&step) {
-                // Also one of an earlier device. No loop: each names the
-                // next by its hash.
-                Some(b) if b.signer == s.signer => s = b,
-                Some(_) => return Side::After,
-                None => return Side::Undecided,
-            }
+            id = step;
         }
     }
 }

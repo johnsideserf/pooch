@@ -11,7 +11,7 @@ use pooch_wire::LogId;
 
 use crate::Community;
 use crate::convert::{channel, hex, person, role};
-use crate::types::{ClientError, PeopleLine, PeopleWhat};
+use crate::types::{ClientError, PeopleLine, PeopleWhat, Undone};
 
 /// The line for `e` in `log`, if it has one there. `main`: that is the
 /// community's main channel.
@@ -22,10 +22,23 @@ fn line(core: &MemberCore, log: &LogId, main: bool, e: &PeopleEvent) -> Option<P
     };
     // Being out has a notice of its own.
     let out = matches!(e.what, Happening::Removed | Happening::Banned);
-    if !here || (out && e.who == core.identity() && core.ended().is_some()) {
+    if !here || (out && !e.void && e.who == core.identity() && core.ended().is_some()) {
         return None;
     }
+    let (mut signed_by, mut id) = (None, format!("{}:{}", hex(&e.id), hex(&e.who)));
     let what = match e.what {
+        Happening::DeclaredVoid { entry, by, was } => {
+            signed_by = Some(person(core, &by));
+            // (Two bans of one person can be void by one entry.)
+            id = format!("{}:{}", hex(&e.id), hex(&entry));
+            PeopleWhat::DeclaredVoid {
+                was: match was {
+                    pooch_auth::Undone::Ban => Undone::Ban,
+                    pooch_auth::Undone::Removal => Undone::Removal,
+                    pooch_auth::Undone::Role(_) => Undone::Role,
+                },
+            }
+        }
         Happening::Joined => PeopleWhat::Joined,
         Happening::CameBack => PeopleWhat::CameBack,
         Happening::Removed => PeopleWhat::Removed,
@@ -48,11 +61,13 @@ fn line(core: &MemberCore, log: &LogId, main: bool, e: &PeopleEvent) -> Option<P
         _ => Some(e.by),
     };
     Some(PeopleLine {
-        id: format!("{}:{}", hex(&e.id), hex(&e.who)),
+        id,
         ts: e.ts,
         what,
         who: person(core, &e.who),
         by: by.map(|b| person(core, &b)),
+        signed_by,
+        void: e.void,
     })
 }
 

@@ -14,6 +14,7 @@ use pooch_wire::{EntryId, Hash};
 /// Carol has a phone, which gets stolen and then removed. There is a server.
 struct Theft {
     w: World,
+    owner: Person,
     server: Person,
     alice: Person,
     carol: Person,
@@ -36,6 +37,7 @@ fn theft() -> Theft {
     let removed = w.remove_device(&carol, &phone, &[before]);
     Theft {
         w,
+        owner,
         server,
         alice,
         carol,
@@ -56,11 +58,24 @@ impl Theft {
         head: EntryId,
         mail: Hash,
     ) -> HeadsStatement {
+        self.states_all(by, seq, prev, step, &[head], mail)
+    }
+
+    /// The same with several heads.
+    fn states_all(
+        &mut self,
+        by: &Person,
+        seq: u64,
+        prev: Option<&HeadsStatement>,
+        step: Option<&HeadsStatement>,
+        heads: &[EntryId],
+        mail: Hash,
+    ) -> HeadsStatement {
         let c = self.w.community;
         let id = |s: Option<&HeadsStatement>| s.map(HeadsStatement::id);
         let logs = vec![LogHeads {
             log: c,
-            heads: vec![head],
+            heads: heads.to_vec(),
         }];
         let at = (seq, id(prev), id(step));
         let s = HeadsStatement::sign_with_mail(&by.key, c, by.id, at, mail, logs);
@@ -259,6 +274,27 @@ fn a_long_line_doesnt_break() {
             assert_eq!(stands, Standing::Waits, "this test tests nothing");
         }
     }
+}
+
+/// The server goes on as a new device, and that one says when it had the
+/// phone's removal. The letter waited at an earlier one, which the old
+/// device had stated.
+#[test]
+fn a_line_goes_on_across_devices() {
+    let mut t = theft();
+    let (server, owner) = (dup(&t.server), dup(&t.owner));
+    let new = server.device(91);
+    let tablet = owner.device(77);
+    let has = t.w.add_device(&owner, &tablet, &[t.before]);
+    let earlier = t.w.remove_device(&owner, &tablet, &[has]);
+    let added = t.w.add_device(&server, &new, &[earlier]);
+    let s1 = t.states(&server, 1, None, None, has, other(1));
+    let s2 = t.states(&server, 2, Some(&s1), None, earlier, ROOT);
+    let b1 = t.states(&new, 1, Some(&s2), Some(&s2), added, other(3));
+    let both = [added, t.removed];
+    t.states_all(&new, 2, Some(&b1), Some(&s2), &both, other(4));
+    assert_eq!(t.phones(t.removed, Some(ROOT)), Standing::Counts);
+    assert_eq!(t.phones(t.removed, Some(other(9))), Standing::Refused);
 }
 
 /// What is in between may arrive later. Until then nothing is decided.

@@ -1,7 +1,5 @@
-//! The permission-conflict resolver (protocol-outline §5.4), behind a
-//! [`Resolver`] trait so it can be swapped (like p2panda's `Resolver`).
-//!
-//! The default, [`StrongRemovalResolver`], implements the six rules:
+//! The permission-conflict resolver (protocol-outline §5.4). It implements
+//! six rules:
 //!
 //! 1. **Rank first.** Owner > admin > mod > member, taken from the state in
 //!    the entry's own causal past. A conflicting concurrent write to the
@@ -33,66 +31,111 @@
 //! **Knots** (spike 10). Someone being removed can sign entries that depend
 //! on each other and on their removal, as if they hadn't heard of it: a
 //! cycle that is not a mutual removal. Rank decides there too: the entries
-//! whose authors can have had the lowest rank fall (`at_most`), and the
+//! whose authors can have had the lowest rank fall ([`Conflicts`]), and the
 //! rest is judged without them. **Among equals** who put each other out, the
 //! entries that aren't about that fall first: what is left then is
 //! a mutual removal by rule 3, and waits for the owner. The same
 //! ranks keep honest work apart: two admins who ban the same two people in
 //! opposite order can't harm each other's entries, so neither waits.
 //!
-//! The attack graph is labelled by [`pooch_wire::label::run`], which is
-//! deterministic and independent of delivery order.
+//! **Void from the start.** An entry that wasn't signed by a device of its
+//! author, and what the owner lists in a `void`, counts for nothing. That is
+//! settled before all of the above, from the bodies, the graph and the
+//! identity chains, and everything else is judged as if these had never been
+//! written: they attack nothing, nobody waits for them, and so they are no
+//! part of any knot (protocol-outline §5.4, rules 9 and 10).
+//!
+//! This module says who attacks whom; [`crate::engine`] goes from there to
+//! a verdict for each entry.
+//!
+//! ## One more entry
+//!
+//! A new entry has nothing after it. So if it can't attack anything that is
+//! there already, no verdict but its own can change, and only that is worked
+//! out ([`Resolution::extend`]). Otherwise all of them are worked out anew.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use pooch_identity::Identities;
 use pooch_wire::body::{Body, Role};
-use pooch_wire::dag::CausalGraph;
-use pooch_wire::label::{self, Label, LabelPolicy, Labelling};
-use pooch_wire::{IdentityId, SignedEntry};
+use pooch_wire::dag::{BitSet, CausalGraph, NodeList};
+use pooch_wire::label::Label;
+use pooch_wire::{EntryId, IdentityId, SignedEntry};
 
+use crate::engine;
 use crate::rules::{self, Effect, Facts, MemberValue, Reason, RuleInput, TargetKey};
-use crate::state::{Effective, fold};
+use crate::state::{Effective, Kept, MANY, Registers, Seen, Written};
 
 /// How the resolver sees each membership entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Parsed {
+pub(crate) enum Parsed {
     /// The community genesis.
     Genesis,
     /// An identity-chain entry (resolved by `pooch-identity`).
     Identity,
-    /// A permission-checked entry with its decoded body (boxed: bodies are
-    /// much larger than the other variants).
-    Checked(Box<Body>),
+    /// A permission-checked entry with its decoded body (shared: a view is
+    /// copied to try something out).
+    Checked(Arc<Body>),
     /// A known kind whose body did not decode.
     Bad,
     /// A kind this build does not know.
     Unknown,
 }
 
-/// Everything a resolver gets.
-pub struct ResolverInput<'a> {
+/// Everything the resolver gets.
+pub(crate) struct Input<'a> {
     /// The membership log's causal graph.
-    pub graph: &'a CausalGraph,
+    pub(crate) graph: &'a CausalGraph,
     /// Entries, aligned with graph indices.
-    pub entries: &'a [SignedEntry],
+    pub(crate) entries: &'a [SignedEntry],
     /// Parsed bodies, aligned with graph indices.
-    pub parsed: &'a [Parsed],
+    pub(crate) parsed: &'a [Parsed],
     /// Resolved identity chains.
-    pub identities: &'a Identities,
+    pub(crate) identities: &'a Identities,
     /// The owner identity.
-    pub owner: IdentityId,
+    pub(crate) owner: IdentityId,
 }
 
-/// A resolver's output: a label and (if the past checks passed) facts for
-/// every permission-checked entry; `None` for the other nodes.
-#[derive(Clone, Debug, Default)]
-pub struct Resolution {
-    /// Labels per node.
-    pub labels: Vec<Option<Label<Reason>>>,
-    /// Facts per node.
-    pub facts: Vec<Option<Facts>>,
+impl Input<'_> {
+    pub(crate) fn body(&self, node: usize) -> Option<&Body> {
+        match &self.parsed[node] {
+            Parsed::Checked(b) => Some(b.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn author(&self, node: usize) -> IdentityId {
+        self.entries[node].author_identity()
+    }
+
+    /// Whether the entry gets a label here at all.
+    fn relevant(&self, node: usize) -> bool {
+        matches!(self.parsed[node], Parsed::Checked(_) | Parsed::Bad)
+    }
 }
+
+/// The resolver's output: a label and (if the past checks passed) facts for
+/// every permission-checked entry; `None` for the other nodes. And what it
+/// takes to go on from there.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Resolution {
+    /// Labels per node.
+    pub(crate) labels: Vec<Option<Label<Reason>>>,
+    /// Facts per node.
+    pub(crate) facts: Vec<Option<Facts>>,
+    /// The nodes that take effect.
+    pub(crate) counts: BitSet,
+    pub(crate) written: Written,
+    pub(crate) registers: Registers,
+    pub(crate) conflicts: Conflicts,
+    /// Every `void` with what it lists.
+    voids: Vec<(usize, Listed)>,
+}
+
+/// The entries that a `void` lists, or the first one that can't be void.
+/// Whether it counts is another matter.
+type Listed = Result<Arc<Vec<usize>>, EntryId>;
 
 impl Effective for Resolution {
     fn effective(&self, node: usize) -> Option<(&Facts, bool)> {
@@ -103,220 +146,167 @@ impl Effective for Resolution {
             Label::Out(_) => None,
         }
     }
-}
 
-/// A pluggable permission-conflict resolver.
-pub trait Resolver {
-    /// Labels every permission-checked entry.
-    fn resolve(&self, input: &ResolverInput<'_>) -> Resolution;
-}
+    fn counts(&self) -> &BitSet {
+        &self.counts
+    }
 
-/// The default resolver: rank first, strong removal, mutual removal held
-/// for the owner (§5.4).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StrongRemovalResolver;
-
-impl Resolver for StrongRemovalResolver {
-    fn resolve(&self, input: &ResolverInput<'_>) -> Resolution {
-        let policy = Policy::new(input);
-        let labelling = label::run(input.graph, &policy);
-        let n = input.graph.len();
-        Resolution {
-            labels: (0..n).map(|i| labelling.label(i).cloned()).collect(),
-            facts: (0..n).map(|i| labelling.facts(i).cloned()).collect(),
-        }
+    fn written(&self) -> &Written {
+        &self.written
     }
 }
 
-pub(crate) struct Policy<'a> {
-    input: &'a ResolverInput<'a>,
-    /// Entries that weren't signed by a device of their author
-    /// ([`check_device`]).
-    void: Vec<Option<Reason>>,
-    /// Possible removals (bans, role changes) per target identity.
-    removals_of: HashMap<IdentityId, Vec<usize>>,
-    /// Possible writers per register.
-    writers_of: HashMap<TargetKey, Vec<usize>>,
-    /// The highest rank each entry's author can have had where it was
-    /// written, read from the bodies alone: valid or not, only role changes
-    /// by someone who can have been allowed them count.
-    max_rank: Vec<Role>,
-    /// Whom each entry can put out or demote, by the same reckoning.
-    may_put_out: Vec<Option<IdentityId>>,
-}
-
-/// For each entry: the highest rank its author can have had there, and whom
-/// it can have put out or demoted.
-type AtMost = (Vec<Role>, Vec<Option<IdentityId>>);
-
-fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtMost {
-    let mut ranks = vec![Role::Member; input.graph.len()];
-    let mut puts_out = vec![None; input.graph.len()];
-    let mut grants: HashMap<IdentityId, Vec<(usize, Role)>> = HashMap::new();
-    // Parents come before children.
-    for (n, p) in input.parsed.iter().enumerate() {
-        let rank_of = |who: &IdentityId| {
-            if *who == input.owner {
-                return Role::Owner;
+impl Resolution {
+    /// Labels what came in since the last time. `anew` says that the
+    /// identity chains may say something else about the entries before.
+    /// Gives the same as starting from nothing.
+    pub(crate) fn extend(&mut self, input: &Input<'_>, anew: bool) {
+        let before = self.labels.len();
+        let len = input.graph.len();
+        let voids = self.voids.len();
+        self.read(input);
+        let mut all = anew || before == 0;
+        if !all {
+            for n in before..len {
+                self.conflicts.push(input, n, self.unfit(n));
+                all |= self.conflicts.reaches_back(input, n);
             }
-            let to = grants.get(who).into_iter().flatten();
-            to.filter(|(g, _)| input.graph.before(*g, n))
-                .map(|(_, r)| *r)
-                .max()
-                .unwrap_or(Role::Member)
+            all |= self.voids_more(input, voids);
+        }
+        if all {
+            self.judge_all(input, &(0..len).collect());
+            return;
+        }
+        let new: Vec<usize> = (before..len).filter(|&n| input.relevant(n)).collect();
+        engine::run(input, self, &new);
+    }
+
+    /// The verdicts of somebody who holds only `set`, a causal closure. The
+    /// identities must be what they are for them, too. (Not to be extended.)
+    pub(crate) fn within(&self, input: &Input<'_>, set: &BitSet) -> Resolution {
+        let len = self.labels.len();
+        let mut out = Resolution {
+            labels: vec![None; len],
+            facts: vec![None; len],
+            registers: self.registers.clone(),
+            voids: self.voids.clone(),
+            ..Resolution::default()
         };
-        let rank = rank_of(&input.entries[n].author_identity());
-        ranks[n] = rank;
-        let Parsed::Checked(body) = p else {
-            continue;
-        };
-        puts_out[n] = match body.as_ref() {
-            // Whoever can't have been more than that isn't demoted.
-            Body::RoleSet(b) if rank_of(&b.target) <= b.role => None,
-            // Nothing removes the owner (rule 6), so nothing the owner
-            // writes has to wait to find that out.
-            body => rules::structural_removal(body).filter(|t| *t != input.owner),
-        };
-        if let Body::RoleSet(b) = body.as_ref()
-            && rank >= Role::Admin
-            && rank >= b.role
-            && void[n].is_none()
-        {
-            grants.entry(b.target).or_default().push((n, b.role));
-        }
-    }
-    (ranks, puts_out)
-}
-
-/// Steps 2 and 3: was the entry at `n` signed by a device of its author?
-/// Says nothing about permission, and needs nothing but the identity
-/// chains, so it is settled before any permission is looked at.
-fn check_device(input: &ResolverInput<'_>, n: usize) -> Result<(), Reason> {
-    let signed = &input.entries[n];
-    let author = signed.author_identity();
-    let device = signed.entry().device;
-    let ids = input.identities;
-    // The device was valid in the author's chain at the parents.
-    if !ids.device_valid_in(&author, &device, input.graph.past(n)) {
-        return Err(Reason::DeviceNotValid);
-    }
-    // Device-level strong removal: signed concurrently with the device's
-    // removal (a stolen key backdating).
-    let removals = ids.removals(&author, &device);
-    if removals.iter().any(|&r| input.graph.concurrent(r, n)) {
-        return Err(Reason::DeviceRevokedConcurrently);
-    }
-    // Spike 17: the author used their recovery code, and this wasn't known
-    // then: it was slipped in later.
-    if !ids.stands(input.graph, &author, n) {
-        return Err(Reason::Overruled);
-    }
-    Ok(())
-}
-
-impl<'a> Policy<'a> {
-    pub(crate) fn new(input: &'a ResolverInput<'a>) -> Policy<'a> {
-        let mut removals_of: HashMap<IdentityId, Vec<usize>> = HashMap::new();
-        let mut writers_of: HashMap<TargetKey, Vec<usize>> = HashMap::new();
-        let mut void = vec![None; input.graph.len()];
-        for (n, p) in input.parsed.iter().enumerate() {
-            if matches!(p, Parsed::Checked(_)) {
-                void[n] = check_device(input, n).err();
-            }
-        }
-        let (max_rank, may_put_out) = at_most(input, &void);
-        for (n, p) in input.parsed.iter().enumerate() {
-            // What is void can't attack anything, so nothing waits for it
-            // either. Otherwise anybody could tie valid entries into a cycle
-            // with one that isn't even signed by its author, and take them
-            // down with it: an old device after a recovery, too.
-            if let Parsed::Checked(body) = p
-                && void[n].is_none()
-            {
-                if let Some(t) = may_put_out[n] {
-                    removals_of.entry(t).or_default().push(n);
-                }
-                if let Some(k) = rules::structural_target(body) {
-                    writers_of.entry(k).or_default().push(n);
-                }
-            }
-        }
-        Policy {
-            input,
-            removals_of,
-            writers_of,
-            max_rank,
-            may_put_out,
-            void,
-        }
+        out.read(input);
+        out.judge_all(input, set);
+        out
     }
 
-    fn body(&self, node: usize) -> Option<&Body> {
-        match &self.input.parsed[node] {
-            Parsed::Checked(b) => Some(b.as_ref()),
-            _ => None,
-        }
+    /// If the entry at `n` is a `void`: what it lists that can't be void.
+    fn unfit(&self, n: usize) -> Option<EntryId> {
+        let at = self.voids.binary_search_by_key(&n, |(m, _)| *m).ok()?;
+        self.voids[at].1.as_ref().err().copied()
     }
 
-    /// Spike 10: conflicting writes that rank does **not** decide, because
-    /// the more restrictive one must win (the state fold picks it):
-    ///
-    /// - a ban against a removal: both want the person out, so an admin's
-    ///   removal never undoes a moderator's ban;
-    /// - a `member_add` against a ban or removal: the server signs adds at
-    ///   its own (admin) rank for anyone with a working link, so a re-join
-    ///   must not undo a moderator's concurrent ban or removal.
-    fn rank_yields(&self, attacker: usize, fa: &Facts, fe: &Facts) -> bool {
-        let puts_out = |f: &Facts| {
-            f.removal_of.is_some()
-                && matches!(
-                    f.effect,
-                    Effect::Member {
-                        value: MemberValue::Banned | MemberValue::NotMember,
-                        ..
+    /// Whether the voids that came in since there were `known` of them make
+    /// something void that wasn't. If not, only the reason can change that
+    /// is given for what was void already.
+    fn voids_more(&mut self, input: &Input<'_>, known: usize) -> bool {
+        for (n, listed) in &self.voids[known..] {
+            let Some(listed) = counting(input, *n, listed) else {
+                continue;
+            };
+            let id = input.graph.id(*n);
+            for &i in listed.iter() {
+                match &mut self.conflicts.void[i] {
+                    Some(Reason::DeclaredVoid(first)) if id < *first => {
+                        *first = id;
+                        if let Some(label) = &mut self.labels[i] {
+                            *label = Label::Out(Reason::DeclaredVoid(id));
+                        }
                     }
-                )
+                    Some(_) => {}
+                    None if self.conflicts.may_put_out[i].is_some() => return true,
+                    None => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Notes what the entries that came in since can write.
+    fn read(&mut self, input: &Input<'_>) {
+        for n in self.labels.len()..input.graph.len() {
+            if let Some(body) = input.body(n) {
+                let (id, author) = (input.graph.id(n), input.author(n));
+                self.registers.push(n, id, author, body);
+                if let Body::Void(b) = body {
+                    self.voids.push((n, listed(input, n, &b.entries)));
+                }
+            }
+            self.labels.push(None);
+            self.facts.push(None);
+        }
+    }
+
+    /// Labels everything in `set`, and nothing else.
+    fn judge_all(&mut self, input: &Input<'_>, set: &BitSet) {
+        let len = input.graph.len();
+        *self = Resolution {
+            labels: vec![None; len],
+            facts: vec![None; len],
+            registers: std::mem::take(&mut self.registers),
+            voids: std::mem::take(&mut self.voids),
+            ..Resolution::default()
         };
-        puts_out(fe) && (puts_out(fa) || matches!(self.body(attacker), Some(Body::MemberAdd(_))))
+        // What is declared void, by the first of those that do, by their IDs.
+        let mut declared: Vec<Option<EntryId>> = vec![None; len];
+        for (n, listed) in self.voids.iter().filter(|(n, _)| set.contains(*n)) {
+            let id = input.graph.id(*n);
+            for &i in counting(input, *n, listed).into_iter().flatten() {
+                let first = declared[i].get_or_insert(id);
+                *first = id.min(*first);
+            }
+        }
+        for (n, declared) in declared.into_iter().enumerate() {
+            if set.contains(n) {
+                let about = self.unfit(n).or(declared);
+                self.conflicts.push(input, n, about);
+            } else {
+                self.conflicts.skip();
+            }
+        }
+        let new: Vec<usize> = set.iter().filter(|&n| input.relevant(n)).collect();
+        engine::run(input, self, &new);
     }
-}
 
-impl LabelPolicy for Policy<'_> {
-    type Facts = Facts;
-    type Reason = Reason;
-
-    fn relevant(&self, node: usize) -> bool {
-        matches!(self.input.parsed[node], Parsed::Checked(_) | Parsed::Bad)
-    }
-
-    fn check(&self, node: usize, st: &Labelling<Facts, Reason>) -> Result<Facts, Reason> {
-        let Some(body) = self.body(node) else {
+    /// Past-only checks (step 4). Asked once everything that it goes by
+    /// ([`Resolution::waits_for_past`]) is labelled, and not about what is
+    /// void from the start.
+    pub(crate) fn check(
+        &self,
+        input: &Input<'_>,
+        node: usize,
+        kept: &Kept,
+    ) -> Result<Facts, Reason> {
+        let Some(body) = input.body(node) else {
             return Err(Reason::BadBody);
         };
-        // Step 3.
-        if let Some(e) = &self.void[node] {
-            return Err(e.clone());
-        }
-        let inp = self.input;
-        let signed = &inp.entries[node];
-        let author = signed.author_identity();
-        let device = signed.entry().device;
-        let past = inp.graph.past(node);
-
-        // Step 4: permission in the state at the entry's own heads.
-        let state = fold(inp.graph, inp.owner, st, past);
-        let exists = |id: &IdentityId| inp.identities.exists_in(inp.graph, id, past);
+        let signed = &input.entries[node];
+        let past = input.graph.past(node);
+        let state = Seen {
+            graph: input.graph,
+            owner: input.owner,
+            registers: &self.registers,
+            src: self,
+            past: &past,
+            kept: Some(kept),
+        };
+        let ids = input.identities;
+        let exists = |id: &IdentityId| ids.exists_in(input.graph, id, &past);
         let agent_of = |id: &IdentityId| {
-            if inp.identities.exists_in(inp.graph, id, past) {
-                inp.identities.agent_of(inp.graph, id)
-            } else {
-                None
-            }
+            let there = ids.exists_in(input.graph, id, &past);
+            there.then(|| ids.agent_of(input.graph, id)).flatten()
         };
         rules::check(&RuleInput {
             id: signed.id(),
-            author,
-            device,
+            author: signed.author_identity(),
+            device: signed.entry().device,
             body,
             state: &state,
             identity_exists: &exists,
@@ -324,87 +314,532 @@ impl LabelPolicy for Policy<'_> {
         })
     }
 
-    fn candidates(&self, node: usize) -> Vec<usize> {
-        let Some(body) = self.body(node) else {
-            return Vec::new();
-        };
-        if !rules::is_authority_kind(body) {
-            return Vec::new();
-        }
-        let graph = self.input.graph;
-        let author = self.input.entries[node].author_identity();
-        let removals = self.removals_of.get(&author).into_iter().flatten();
-        let writers = rules::structural_target(body)
-            .and_then(|k| self.writers_of.get(&k))
-            .into_iter()
-            .flatten();
-        let all: BTreeSet<usize> = removals.chain(writers).copied().collect();
-        let mut out: Vec<usize> = all.into_iter().collect();
-        out.retain(|&a| graph.concurrent(a, node));
-        out
-    }
-
-    fn attacks(&self, attacker: usize, fa: &Facts, _target: usize, fe: &Facts) -> Option<Reason> {
-        let id = self.input.graph.id(attacker);
-        // Rule 2 (and 3): strong removal.
-        if fe.authority && fa.removal_of == Some(fe.author) && fa.rank >= fe.rank {
-            return Some(Reason::ConcurrentRemoval(id));
-        }
-        // Rule 1: rank first, for conflicting writes to the same register.
-        if fa.target.is_some()
-            && fa.target == fe.target
-            && fa.rank > fe.rank
-            && fa.effect != fe.effect
-            && !self.rank_yields(attacker, fa, fe)
-        {
-            return Some(Reason::Outranked(id));
-        }
-        None
-    }
-
-    /// The same two rules, with the most the attacker's author can have been.
-    fn might_attack(&self, attacker: usize, _target: usize, fe: &Facts) -> bool {
-        let Some(body) = self.body(attacker) else {
-            return false;
-        };
-        let rank = self.max_rank[attacker];
-        let removes = self.may_put_out[attacker] == Some(fe.author);
-        let same = fe.target.is_some() && rules::structural_target(body) == fe.target;
-        (fe.authority && removes && rank >= fe.rank) || (same && rank > fe.rank)
-    }
-
-    /// Rank first here too: whoever is being put out can't take a higher
-    /// rank's decision down by tying it into a cycle.
-    fn seniority(&self, node: usize, facts: Option<&Facts>) -> u8 {
-        facts.map_or(self.max_rank[node], |f| f.rank) as u8
-    }
-
-    fn depends(&self, node: usize, earlier: usize) -> bool {
-        let (Some(body), Some(before)) = (self.body(node), self.body(earlier)) else {
-            return false;
-        };
-        let e = &self.input.entries[node];
-        rules::depends(
-            body,
-            &e.author_identity(),
-            before,
-            &self.input.graph.id(earlier),
-        )
-    }
-
-    fn people(
+    /// One of `among` in the past of `node` that what [`Resolution::check`]
+    /// says about `node` can depend on. That has to be everything it reads
+    /// from the state: the author's standing, that of whoever the entry is
+    /// about, the channel, and the level. If in doubt, yes. Saying no when
+    /// it can't keeps entries from waiting for nothing: somebody who is
+    /// being removed could otherwise tie the removal into a cycle with any
+    /// two entries of their own.
+    pub(crate) fn waits_for_past(
         &self,
+        input: &Input<'_>,
         node: usize,
-        facts: Option<&Facts>,
-    ) -> Option<(IdentityId, Option<IdentityId>)> {
-        let whom = match facts {
-            Some(f) => f.removal_of,
-            None => self.may_put_out[node],
+        among: &BitSet,
+    ) -> Option<usize> {
+        let body = input.body(node)?;
+        let past = input.graph.past(node);
+        let list = |l: Option<&NodeList>| l.and_then(|l| l.last_in(&past, among));
+        let about = |who: &IdentityId| list(self.registers.about(who));
+        let one = |id: &EntryId| {
+            let n = input.graph.idx(id)?;
+            let there = among.contains(n) && past.contains(n) && input.body(n).is_some();
+            there.then_some(n)
         };
-        Some((self.input.entries[node].author_identity(), whom))
+        about(&input.author(node)).or_else(|| match body {
+            Body::MemberAdd(_)
+            | Body::RoleSet(_)
+            | Body::Ban(_)
+            | Body::Unban(_)
+            | Body::MemberRemove(_) => match rules::structural_target(body) {
+                Some(TargetKey::Member(t)) => about(&t),
+                _ => None,
+            },
+            Body::ServerList(b) => b.servers.iter().find_map(about),
+            Body::DmOpen(b) => b.members.iter().find_map(about),
+            Body::ChannelSet(b) => one(&b.channel),
+            Body::ChannelMembers(b) => one(&b.channel),
+            Body::ProtocolLevel(_) => list(Some(self.registers.levels())),
+            // Who an agent belongs to is in the identity chains, not here.
+            // What a `void` lists is settled before.
+            Body::Void(_)
+            | Body::ChannelCreate(_)
+            | Body::AgentCert(_)
+            | Body::AgentCap(_)
+            | Body::AgentPause(_)
+            | Body::AgentMute(_)
+            | Body::ProfileSet(_) => None,
+            _ => past.last_of(&[among], usize::MAX, true),
+        })
     }
 
-    fn cycle_reason(&self) -> Reason {
-        Reason::AuthorityCycle
+    /// One of `among` that attacks the entry at `node`, of which `fe` is
+    /// known: they have to be labelled as effective or not at all. Of those
+    /// whose own facts aren't known yet: one that could still turn out to.
+    pub(crate) fn attacker(
+        &self,
+        input: &Input<'_>,
+        node: usize,
+        fe: &Facts,
+        among: &BitSet,
+    ) -> Option<usize> {
+        let mut found = None;
+        self.attackers(input, node, fe, among, |a| {
+            found = Some(a);
+            true
+        });
+        found
     }
+
+    /// The effective attacker with the lowest entry ID: its reason is the
+    /// one that is given.
+    pub(crate) fn first_attacker(
+        &self,
+        input: &Input<'_>,
+        node: usize,
+        fe: &Facts,
+        sorted: &mut Sorted,
+    ) -> Option<Reason> {
+        let graph = input.graph;
+        let mut best: Option<usize> = None;
+        let mut take = |a: usize| {
+            if best.is_none_or(|b| graph.id(a) < graph.id(b)) {
+                best = Some(a);
+            }
+        };
+        for (rule, list) in self.conflicts.against(fe) {
+            if list.bits().is_none() {
+                let here = |a: &usize| {
+                    self.counts.contains(*a)
+                        && graph.concurrent(*a, node)
+                        && self.hits(rule, *a, fe)
+                };
+                list.nodes()
+                    .iter()
+                    .copied()
+                    .filter(here)
+                    .for_each(&mut take);
+                continue;
+            }
+            let first = (list as *const NodeList, Question::of(rule, fe));
+            let all = sorted.0.entry(first).or_insert_with(|| {
+                let counts = |a: &usize| self.counts.contains(*a) && self.hits(rule, *a, fe);
+                let mut all: Vec<usize> = list.nodes().iter().copied().filter(counts).collect();
+                all.sort_unstable_by_key(|&a| graph.id(a));
+                all
+            });
+            let first = all.iter().copied().find(|&a| graph.concurrent(a, node));
+            first.into_iter().for_each(&mut take);
+        }
+        let a = best?;
+        let id = graph.id(a);
+        let removes = fe.authority && self.hits(Rule::StrongRemoval, a, fe);
+        Some(if removes {
+            Reason::ConcurrentRemoval(id)
+        } else {
+            Reason::Outranked(id)
+        })
+    }
+
+    /// Whether `a`, one of the list that [`Conflicts::against`] gives for
+    /// this rule, attacks an entry with the facts `fe`. If its own aren't
+    /// known: whether it could, with the most its author can have been.
+    fn hits(&self, rule: Rule, a: usize, fe: &Facts) -> bool {
+        let Some(fa) = &self.facts[a] else {
+            let rank = self.conflicts.max_rank[a];
+            return match rule {
+                Rule::StrongRemoval => rank >= fe.rank,
+                Rule::RankFirst => rank > fe.rank,
+            };
+        };
+        match rule {
+            Rule::StrongRemoval => fa.removal_of == Some(fe.author) && fa.rank >= fe.rank,
+            Rule::RankFirst => {
+                // Conflicting writes that rank does **not** decide, because
+                // the more restrictive one must win (the state fold picks
+                // it, spike 10):
+                //
+                // - a ban against a removal: both want the person out, so an
+                //   admin's removal never undoes a moderator's ban;
+                // - a `member_add` against a ban or removal: the server
+                //   signs adds at its own (admin) rank for anyone with a
+                //   working link, so a re-join must not undo a moderator's
+                //   concurrent ban or removal.
+                let yields = puts_out(fe) && (puts_out(fa) || self.conflicts.sets.adds.contains(a));
+                fa.target == fe.target && fa.rank > fe.rank && fa.effect != fe.effect && !yields
+            }
+        }
+    }
+
+    /// Calls `see` with attackers as [`Resolution::attacker`] has them until
+    /// it says that is enough.
+    fn attackers(
+        &self,
+        input: &Input<'_>,
+        node: usize,
+        fe: &Facts,
+        among: &BitSet,
+        mut see: impl FnMut(usize) -> bool,
+    ) {
+        let (graph, sets) = (input.graph, &self.conflicts.sets);
+        for (rule, list) in self.conflicts.against(fe) {
+            let long = |of: &[&BitSet]| {
+                let bits = list.bits()?;
+                let mut all = vec![bits, among];
+                all.extend(of);
+                list.apart_in(graph, node, &all)
+            };
+            let rank = fe.rank as usize;
+            let found = match (rule, list.bits(), class_of(fe)) {
+                (Rule::StrongRemoval, Some(_), _) => long(&[&sets.at_least[rank], &sets.removing]),
+                (Rule::RankFirst, Some(_), Some(class)) => {
+                    let above = &sets.at_least[rank + 1];
+                    let differs = &sets.differs[class];
+                    let known = if puts_out(fe) {
+                        long(&[above, differs, &sets.decides])
+                    } else {
+                        long(&[above, differs])
+                    };
+                    known.or_else(|| long(&[above, &sets.unknown]))
+                }
+                _ => {
+                    let mut all = list.nodes().iter().rev().copied();
+                    all.find(|&a| {
+                        among.contains(a) && self.hits(rule, a, fe) && graph.concurrent(a, node)
+                    })
+                }
+            };
+            if found.is_some_and(&mut see) {
+                return;
+            }
+        }
+    }
+
+    /// Notes what is known of `node` now.
+    pub(crate) fn learn(&mut self, node: usize, facts: Facts) {
+        debug_assert!(facts.rank <= self.conflicts.max_rank[node]);
+        self.conflicts.sets.learn(node, &facts);
+        self.facts[node] = Some(facts);
+    }
+
+    /// The rank of whoever signed `node`, or the most it can have been.
+    /// Whoever is being put out can't take a higher rank's decision down by
+    /// tying it into a cycle.
+    pub(crate) fn seniority(&self, node: usize) -> Role {
+        let facts = self.facts[node].as_ref();
+        facts.map_or(self.conflicts.max_rank[node], |f| f.rank)
+    }
+
+    /// Who signed `node`, and whom it puts out, if it does that. Read from
+    /// the facts once they are known, and from the body alone before.
+    pub(crate) fn people(
+        &self,
+        input: &Input<'_>,
+        node: usize,
+    ) -> (IdentityId, Option<IdentityId>) {
+        let whom = match &self.facts[node] {
+            Some(f) => f.removal_of,
+            None => self.conflicts.may_put_out[node],
+        };
+        (input.author(node), whom)
+    }
+}
+
+/// A ban or a removal, not a lower role.
+fn puts_out(f: &Facts) -> bool {
+    let out = MemberValue::Banned;
+    f.removal_of.is_some()
+        && matches!(f.effect, Effect::Member { value, .. }
+            if value == out || value == MemberValue::NotMember)
+}
+
+/// Member registers can only be written in six ways.
+const CLASSES: usize = 6;
+
+/// Which of them it is; `None` if it writes something else.
+fn class_of(f: &Facts) -> Option<usize> {
+    match f.effect {
+        Effect::Member { value, .. } => match value {
+            MemberValue::Member(r) => Some(r as usize),
+            MemberValue::Banned => Some(4),
+            MemberValue::NotMember => Some(5),
+            MemberValue::PendingBan | MemberValue::PendingRemove => None,
+        },
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Rule {
+    /// Rule 2 (and 3).
+    StrongRemoval,
+    /// Rule 1, for conflicting writes to the same register.
+    RankFirst,
+}
+
+/// Entries of which the same ones are attackers, but for what they have
+/// seen.
+#[derive(PartialEq, Eq, Hash)]
+struct Question {
+    rule: Rule,
+    who: TargetKey,
+    rank: Role,
+    class: Option<usize>,
+    puts_out: bool,
+    /// Caps can be anything.
+    caps: Option<Vec<u8>>,
+}
+
+impl Question {
+    fn of(rule: Rule, fe: &Facts) -> Question {
+        let whole = rule == Rule::RankFirst;
+        let author = TargetKey::Member(fe.author);
+        let caps = match &fe.effect {
+            Effect::AgentCap { agent, caps } if whole => {
+                let body = pooch_wire::body::AgentCap {
+                    agent: *agent,
+                    caps: caps.clone(),
+                };
+                Some(Body::AgentCap(body).encode())
+            }
+            _ => None,
+        };
+        Question {
+            rule,
+            who: fe.target.filter(|_| whole).unwrap_or(author),
+            rank: fe.rank,
+            class: class_of(fe).filter(|_| whole),
+            puts_out: whole && puts_out(fe),
+            caps,
+        }
+    }
+}
+
+/// Attackers by their IDs, for [`Resolution::first_attacker`].
+#[derive(Default)]
+pub(crate) struct Sorted(HashMap<(*const NodeList, Question), Vec<usize>>);
+
+/// What of the entries is known, as sets, to ask long lists with.
+#[derive(Clone, Debug, Default)]
+struct Sets {
+    /// By rank: whose author had that rank or a higher one, or could have.
+    at_least: [BitSet; 4],
+    /// What puts somebody out or demotes them, or could.
+    removing: BitSet,
+    /// Those of which that isn't known.
+    unknown: BitSet,
+    /// By [`class_of`]: what is known to write something else.
+    differs: [BitSet; CLASSES],
+    /// Of the known ones, those that rank decides for also against a ban.
+    decides: BitSet,
+    /// Every `member_add`. (An `unban` that keeps a member writes the same.)
+    adds: BitSet,
+}
+
+impl Sets {
+    fn learn(&mut self, node: usize, f: &Facts) {
+        for (rank, set) in self.at_least.iter_mut().enumerate() {
+            if rank <= f.rank as usize {
+                set.insert(node);
+            } else {
+                set.remove(node);
+            }
+        }
+        if f.removal_of.is_some() {
+            self.removing.insert(node);
+        } else {
+            self.removing.remove(node);
+        }
+        self.unknown.remove(node);
+        for (class, set) in self.differs.iter_mut().enumerate() {
+            if class_of(f) != Some(class) {
+                set.insert(node);
+            }
+        }
+        if !puts_out(f) && !self.adds.contains(node) {
+            self.decides.insert(node);
+        }
+    }
+}
+
+/// Who may get in whose way, read from the bodies and the identity chains
+/// alone, before anything is known about permissions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Conflicts {
+    /// Entries that weren't signed by a device of their author
+    /// ([`check_device`]), those that the owner declared void, and each
+    /// `void` that can't count.
+    void: Vec<Option<Reason>>,
+    /// Possible removals (bans, role changes) per target identity.
+    removals_of: HashMap<IdentityId, ByRank>,
+    /// Possible writers per register.
+    writers_of: HashMap<TargetKey, ByRank>,
+    /// What a removal of its author would void.
+    acts_of: HashMap<IdentityId, NodeList>,
+    /// The highest rank each entry's author can have had where it was
+    /// written, read from the bodies alone: valid or not, only role changes
+    /// by someone who can have been allowed them count.
+    max_rank: Vec<Role>,
+    /// Whom each entry can put out or demote, by the same reckoning.
+    may_put_out: Vec<Option<IdentityId>>,
+    /// The role changes that count for that, by the role they give.
+    grants: HashMap<IdentityId, [NodeList; 4]>,
+    all: BitSet,
+    sets: Sets,
+}
+
+impl Conflicts {
+    /// Adds the next entry. `about` is the `void` that lists it, or if it is
+    /// one itself, what it lists that can't be void.
+    fn push(&mut self, input: &Input<'_>, n: usize, about: Option<EntryId>) {
+        let body = input.body(n);
+        let mut void = body.and_then(|_| check_device(input, n).err());
+        let is_void = matches!(body, Some(Body::Void(_)));
+        if is_void && void.is_none() {
+            void = if input.author(n) == input.owner {
+                about.map(Reason::NotVoidable)
+            } else {
+                Some(Reason::InsufficientRank)
+            };
+        }
+        let past = input.graph.past(n);
+        let rank_of = |who: &IdentityId| {
+            if *who == input.owner {
+                return Role::Owner;
+            }
+            let Some(to) = self.grants.get(who) else {
+                return Role::Member;
+            };
+            let given = |r: &Role| to[*r as usize].last_in(&past, &self.all).is_some();
+            let ranks = [Role::Owner, Role::Admin, Role::Mod];
+            ranks.into_iter().find(given).unwrap_or(Role::Member)
+        };
+        let author = input.author(n);
+        let rank = rank_of(&author);
+        let puts_out = body.and_then(|body| match body {
+            // Whoever can't have been more than that isn't demoted.
+            Body::RoleSet(b) if rank_of(&b.target) <= b.role => None,
+            // Nothing removes the owner (rule 6), so nothing the owner
+            // writes has to wait to find that out.
+            body => rules::structural_removal(body).filter(|t| *t != input.owner),
+        });
+        if void.is_none() && puts_out.is_some() {
+            void = about.map(Reason::DeclaredVoid);
+        }
+        self.all.insert(n);
+        self.max_rank.push(rank);
+        self.may_put_out.push(puts_out);
+        // What is void from the start can't attack anything, and nothing
+        // waits for it either (it has its label before the engine starts).
+        // Otherwise anybody could tie valid entries into a cycle with one
+        // that isn't even signed by its author, and take them down with it:
+        // an old device after a recovery, too.
+        if let Some(body) = body.filter(|_| void.is_none()) {
+            if let Body::RoleSet(b) = body
+                && rank >= Role::Admin
+                && rank >= b.role
+            {
+                self.grants.entry(b.target).or_default()[b.role as usize].push(n, MANY);
+            }
+            if let Some(t) = puts_out {
+                self.removals_of.entry(t).or_default()[rank as usize].push(n, MANY);
+                self.sets.removing.insert(n);
+            }
+            if let Some(k) = rules::structural_target(body) {
+                self.writers_of.entry(k).or_default()[rank as usize].push(n, MANY);
+            }
+            if rules::is_authority_kind(body) {
+                self.acts_of.entry(author).or_default().push(n, MANY);
+            }
+            self.sets.unknown.insert(n);
+            if matches!(body, Body::MemberAdd(_)) {
+                self.sets.adds.insert(n);
+            }
+            for set in &mut self.sets.at_least[..=rank as usize] {
+                set.insert(n);
+            }
+        }
+        self.void.push(void);
+    }
+
+    /// Leaves the next entry out.
+    fn skip(&mut self) {
+        self.void.push(None);
+        self.max_rank.push(Role::Member);
+        self.may_put_out.push(None);
+    }
+
+    /// Why the entry at `n` is void whatever its author may do: that is
+    /// settled before anybody's permission is looked at.
+    pub(crate) fn void_from_the_start(&self, n: usize) -> Option<&Reason> {
+        self.void[n].as_ref()
+    }
+
+    /// Whether the entry at `n`, the last one, can attack another one here.
+    fn reaches_back(&self, input: &Input<'_>, n: usize) -> bool {
+        let graph = input.graph;
+        let Some(body) = input.body(n) else {
+            return false;
+        };
+        if self.void[n].is_some() || graph.past(n).full() == n {
+            return false;
+        }
+        let apart = |l: &NodeList| l.apart(graph, n, &self.all).is_some();
+        let target = rules::structural_target(body);
+        let acts = self.may_put_out[n].and_then(|t| self.acts_of.get(&t));
+        let writers = target.and_then(|k| self.writers_of.get(&k));
+        acts.is_some_and(apart) || writers.is_some_and(|w| w.iter().any(apart))
+    }
+
+    /// The lists in which those are that can attack an entry with these
+    /// facts, each by one of the rules. Nobody ranks higher than they can
+    /// have, so the lists of those who can't have been enough are left out.
+    fn against(&self, fe: &Facts) -> impl Iterator<Item = (Rule, &NodeList)> + use<'_> {
+        let removals = fe.authority.then(|| self.removals_of.get(&fe.author));
+        let writers = fe.target.and_then(|k| self.writers_of.get(&k));
+        let rank = fe.rank as usize;
+        fn from(lists: Option<&ByRank>, rank: usize) -> std::slice::Iter<'_, NodeList> {
+            lists.map_or(&[][..], |l| &l[rank..]).iter()
+        }
+        let removals = from(removals.flatten(), rank).map(|l| (Rule::StrongRemoval, l));
+        removals.chain(from(writers, rank + 1).map(|l| (Rule::RankFirst, l)))
+    }
+}
+
+/// Entries by the most that their authors can have been.
+type ByRank = [NodeList; 4];
+
+/// Finds what the `void` at `n` lists: bans, removals and demotions before
+/// it. That never changes, whatever comes in later.
+fn listed(input: &Input<'_>, n: usize, entries: &[EntryId]) -> Listed {
+    let past = input.graph.past(n);
+    let find = |id: &EntryId| {
+        let i = input.graph.idx(id).filter(|&i| past.contains(i));
+        i.filter(|&i| input.body(i).is_some_and(rules::can_be_void))
+            .ok_or(*id)
+    };
+    let all: Result<Vec<usize>, EntryId> = entries.iter().map(find).collect();
+    all.map(Arc::new)
+}
+
+/// The same if the `void` at `n` counts: the owner signed it, and all that
+/// it lists can be void.
+fn counting<'a>(input: &Input<'_>, n: usize, listed: &'a Listed) -> Option<&'a Vec<usize>> {
+    let owners = input.author(n) == input.owner && check_device(input, n).is_ok();
+    listed.as_deref().ok().filter(|_| owners)
+}
+
+/// Steps 2 and 3: was the entry at `n` signed by a device of its author?
+/// Says nothing about permission, and needs nothing but the identity
+/// chains, so it is settled before any permission is looked at.
+fn check_device(input: &Input<'_>, n: usize) -> Result<(), Reason> {
+    let signed = &input.entries[n];
+    let author = signed.author_identity();
+    let device = signed.entry().device;
+    let (graph, ids) = (input.graph, input.identities);
+    // The device was valid in the author's chain at the parents.
+    if !ids.device_valid_in(graph, &author, &device, &graph.past(n)) {
+        return Err(Reason::DeviceNotValid);
+    }
+    // Device-level strong removal: signed concurrently with the device's
+    // removal (a stolen key backdating).
+    if ids.removed_meanwhile(graph, &author, &device, n) {
+        return Err(Reason::DeviceRevokedConcurrently);
+    }
+    // Spike 17: the author used their recovery code, and this wasn't known
+    // then: it was slipped in later.
+    if !ids.stands(graph, &author, n) {
+        return Err(Reason::Overruled);
+    }
+    Ok(())
 }

@@ -67,6 +67,7 @@
 //! rejected.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 
 use pooch_crypto::PublicKey;
 use pooch_log::{CommunityStore, InsertError, LogRef, Receipt, StatementAdded, StatementChange};
@@ -204,6 +205,9 @@ pub enum NotTaken {
     /// [`KEY_BURST`]), or the person left too many loose ends
     /// ([`LOOSE_ENDS`]). It is taken later.
     TooMuch,
+    /// The first entry in a log, by somebody who has started as many as they
+    /// may ([`pooch_log::LogLimits`]). Everything else of theirs is taken.
+    NoRoom,
 }
 
 // How much one person may add to each kind of log. All of it
@@ -229,6 +233,16 @@ pub const PERSON_BURST: u64 = 2 * DEVICE_BURST;
 /// Ticks (20 minutes) until a device gets one point back; a person gets one
 /// in half that time, 144 a day. Honest people change a few things a day.
 pub const POINT_EVERY: u64 = 24_000;
+/// How often one person who was let in can recover at once, or replace their
+/// code, whatever else has been used up: a thief who has a stolen device
+/// sign all it may mustn't hold up the recovery that puts it out. Nobody but
+/// whoever has the person's code can use these up. Each recovery names a new
+/// code, so
+/// without a limit one person could go on for ever. Beyond these they cost
+/// the person's points like everything else.
+pub const RECOVERIES: u64 = 10;
+/// Ticks (2.4 hours) until one of these is back: ten a day.
+pub const RECOVERY_EVERY: u64 = 172_800;
 /// Ticks (30 s) for which nothing of one kind is fetched from somebody who
 /// has sent too much of it. What they have waits there, and they say again
 /// and again that they have it. The other kinds go on: a ban doesn't wait
@@ -237,8 +251,8 @@ const PAUSE: u64 = 600;
 
 // What people and agents write: messages, edits, reactions, tasks and
 // threads. (Files have limits of their own.) One point per entry, one more
-// for every full KiB, and THREAD_POINTS more for a thread, whose log is in
-// every list of logs from then on.
+// for every full KiB, one for every four entries it cites, and THREAD_POINTS
+// more for a thread, whose log is in every list of logs from then on.
 
 /// What one person can write at once, one device half of it: what they wrote
 /// in weeks offline, or an agent that brings a history along.
@@ -268,20 +282,23 @@ pub const KEY_BURST: u64 = 10_000;
 pub const KEY_EVERY: u64 = 600;
 
 /// Loose ends that a person's devices may have in all logs together, not
-/// counting the first of the person in each log. An app cites what it wrote
-/// last, so what one device writes forms a line and has one end, whatever
-/// the others do meanwhile ([`CommunityStore::cite`]). The rest is for what
-/// honest devices can't help: several were offline at once and wrote in the
-/// same logs (three of them in 60 threads each fit), or a backup of one was
-/// put back. Every end goes with the next entry in that log, whoever writes
-/// it.
-pub const LOOSE_ENDS: usize = 200;
+/// counting the oldest end of each log ([`CommunityStore::may_leave_an_end`]).
+/// An app cites what it wrote last, so what one device writes forms a line
+/// and has one end, whatever the others do meanwhile
+/// ([`CommunityStore::cite`]). The rest is for what honest devices can't help:
+/// they wrote at the same moment as somebody else, were offline for weeks and
+/// wrote in many threads (three devices in 60 each fit), or a backup of one
+/// was put back. Every end goes with the next entry in that log, whoever
+/// writes it.
+pub const LOOSE_ENDS: usize = pooch_log::MOST_ENDS;
 
 /// Who pays for an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Payer {
     Person(IdentityId),
     Device(PublicKey),
+    /// Somebody's recoveries ([`RECOVERIES`]).
+    Codes(IdentityId),
 }
 
 /// What a person can add to a kind of log at once, and the ticks until they
@@ -292,6 +309,13 @@ fn allowance(class: LogClass) -> (u64, u64) {
         LogClass::Content => (WRITE_BURST, WRITE_EVERY),
         LogClass::Key => (KEY_BURST, KEY_EVERY),
     }
+}
+
+/// What a message or anything like it costs, but for what is special about
+/// it. What it cites costs too: whoever opens the log follows all of that
+/// to work out what was before what. Honest apps cite the few latest.
+fn points(e: &SignedEntry) -> u64 {
+    1 + e.bytes().len() as u64 / 1024 + e.entry().parents.len() as u64 / 4
 }
 
 /// The ticks that a person can use up at once, and a device too.
@@ -318,6 +342,15 @@ impl Used {
         self.ticks = self.now(time) + ticks;
         self.at = time;
     }
+}
+
+/// The frames of a long message to one peer. Whoever else gets the same
+/// message shares them.
+#[derive(Debug)]
+struct Later {
+    frames: Arc<Vec<Frame>>,
+    /// How many of them have gone out.
+    sent: usize,
 }
 
 /// Counters, for tests and diagnostics.
@@ -392,12 +425,21 @@ struct Peer {
     parts: Parts,
     /// What goes to it and takes more than one frame, as there is room
     /// ([`SyncNode::room`]).
-    later: VecDeque<Vec<Frame>>,
+    later: VecDeque<Later>,
     /// How many more frames it can take now.
     room: usize,
-    /// When it was last sent the lists that a [`Message::Summary`] stands
-    /// for.
+    /// When it was last sent one of the lists that a [`Message::Summary`]
+    /// stands for.
     listed_at: Option<u64>,
+    /// When it was last sent the one of all heads, and the hashes of both
+    /// sides then.
+    heads_at: Option<(u64, [Hash; 2])>,
+    /// Rounds from then until it is sent that again, if it still differs
+    /// and `differs` is set.
+    rest: u64,
+    /// One side holds something back from the other
+    /// ([`SyncNode::holds_back`]).
+    differs: bool,
     /// Its last [`Message::Summary`], while what it had announced before is
     /// still being fetched ([`SyncNode::on_summary`]).
     summary: Option<[Hash; 2]>,
@@ -418,8 +460,31 @@ const LATER: usize = 4;
 /// Rounds in a row in which a peer isn't sent the lists although something
 /// differs, because what it announced is still being fetched.
 const PUT_OFF: u32 = 3;
+/// The most rounds between two times that a peer is sent the list of all
+/// heads, if those keep on differing and nothing has changed (2.7 minutes)...
+const REST: u64 = 128;
+/// ... and if something has (10 seconds).
+const REST_IF_NEW: u64 = 8;
 
 impl Peer {
+    /// Whether it is time to send it the list of all heads again, now that
+    /// the hashes of both sides are `both`. If so, the next time is later.
+    fn may_list_heads(&mut self, now: u64, round: u64, both: [Hash; 2]) -> bool {
+        if !self.differs {
+            return true; // a frame was lost, so it is needed at once
+        }
+        if let Some((at, before)) = self.heads_at {
+            let most = if before == both { REST } else { REST_IF_NEW };
+            let rest = self.rest.min(most);
+            if now < at + rest * round - round / 2 {
+                return false;
+            }
+            self.rest = 2 * rest;
+        }
+        self.heads_at = Some((now, both));
+        true
+    }
+
     fn has_too(&mut self, id: EntryId) {
         if let Some(i) = self.common.iter().position(|c| *c == id) {
             self.common.remove(i);
@@ -450,8 +515,13 @@ struct Missing {
 struct Parked {
     entry: SignedEntry,
     from: PeerId,
+    /// They pay once it is taken in, even if they have left by then.
+    by: Bringer,
     waiting: BTreeSet<EntryId>,
 }
+
+/// Whoever handed an entry over: a person and their device.
+type Bringer = (IdentityId, PublicKey);
 
 enum Inserted {
     New,
@@ -484,8 +554,9 @@ pub struct SyncNode {
     last_statement_at: Option<u64>,
     // Member side.
     statements: BTreeMap<(u64, pooch_wire::Hash), HeadsStatement>,
-    /// Statements to compare, and the entry that each pair waits for.
-    pending_pairs: BTreeMap<Pair, Option<EntryId>>,
+    /// Statements to compare, and the entries that each pair waits for: one
+    /// of each log for which it can't be told yet.
+    pending_pairs: BTreeMap<Pair, Option<BTreeSet<EntryId>>>,
     proofs: Vec<ForkProof>,
     proof_ids: BTreeSet<(pooch_wire::Hash, pooch_wire::Hash)>,
     pending_proofs: Vec<(ForkProof, PeerId)>,
@@ -518,18 +589,36 @@ pub struct SyncNode {
     /// It has signed statements before and holds none of them, or not the
     /// last.
     lost_all: bool,
+    /// So many ticks with somebody connected it still waits before it signs,
+    /// because it lost statements ([`AFTER_A_LOSS`]).
+    after_loss: u64,
     /// Entries that weren't taken, so that nobody is asked for them again.
     turned_away: BTreeSet<EntryId>,
+    /// Entries in logs that nothing is in yet and for which there is no room,
+    /// each with its log. They aren't asked for until somebody else has
+    /// written in it, or there may be room again.
+    no_room: BTreeMap<EntryId, LogId>,
+    /// Who was refused for that since the last [`SyncNode::take_no_room`].
+    refused_a_log: BTreeSet<IdentityId>,
+    /// Whether anybody's room may be another one since the last
+    /// [`SyncNode::take_room_changed`].
+    room_changed: bool,
     // Limits on what one person can add.
     /// Whose device each peer is, and which ([`SyncNode::belongs_to`]).
     people: BTreeMap<PeerId, (IdentityId, PublicKey)>,
     /// What everybody has used up of what they may add ([`allowance`]).
     used: BTreeMap<(LogClass, Payer), Used>,
+    /// How much each has brought of this server's lost history, or of what
+    /// passed for it ([`SyncNode::give_back`]).
+    given_back: BTreeMap<(LogClass, Option<Payer>), u64>,
     /// Peers that nothing of one kind is fetched from for now, and until
     /// when.
     paused: BTreeMap<(PeerId, LogClass), u64>,
     /// Who was paused since the last [`SyncNode::take_limited`].
     limited: BTreeSet<(IdentityId, PublicKey)>,
+    /// By which invite link people came in, as far as a server knows
+    /// ([`SyncNode::came_in_by`]).
+    links: BTreeMap<IdentityId, usize>,
     /// Messages that were too big to send, since the last
     /// [`SyncNode::take_unsent`].
     unsent: Vec<(&'static str, usize)>,
@@ -543,6 +632,14 @@ pub struct SyncNode {
 pub const GRACE: u64 = 200;
 /// Most IDs remembered in `turned_away`.
 const MAX_TURNED_AWAY: usize = 10_000;
+/// Bytes of the lists in the server's last statements that are watched for
+/// forks. In a community with 3,000 threads all 64 of them fit.
+const MAX_STATED: usize = 16 << 20;
+/// Ticks that a signer waits after it lost statements and got one back (5 s,
+/// four rounds). It may have lost entries as well. If it went on without a
+/// later statement, and what that one lists, it would drop what it had
+/// stated and look like a liar.
+const AFTER_A_LOSS: u64 = 100;
 
 /// Two statements, each by its `seq` and ID.
 type Pair = ((u64, Hash), (u64, Hash));
@@ -557,6 +654,16 @@ fn heads_in(s: &HeadsStatement) -> impl Iterator<Item = EntryId> + '_ {
 /// The ID of a log.
 fn log_id(l: &LogRef, community: LogId) -> LogId {
     l.id(community)
+}
+
+/// Who pays for an entry that is refused: whoever brought it, since anybody
+/// can hand in what somebody else signed. If it didn't come by syncing, the
+/// device that signed it.
+fn who_brought(e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
+    let Some((person, device)) = by else {
+        return BTreeSet::from([Payer::Device(e.entry().device)]);
+    };
+    BTreeSet::from([Payer::Person(person), Payer::Device(device)])
 }
 
 /// What the entries of somebody who is held wait for. No entry has this ID.
@@ -587,20 +694,31 @@ impl SyncNode {
     }
 
     /// A node over an existing store.
-    pub fn from_store(cfg: NodeConfig, store: CommunityStore) -> SyncNode {
+    pub fn from_store(cfg: NodeConfig, mut store: CommunityStore) -> SyncNode {
         // Once is enough: what this node signs from now on lists only what
         // it holds, and what others bring is looked at when it comes
         // (`book_statement`).
         let me = cfg.signer.as_ref().map(|s| s.key.public());
+        me.into_iter().for_each(|me| store.signs_with(me));
         let mine = || store.statements().filter(|s| Some(s.device) == me);
         let last = mine().map(|s| s.seq).max().unwrap_or(0);
-        let lost_all = me.is_some() && cfg.stated > 0 && last == 0;
+        let stated = cfg.stated;
+        // (If all of its word was too much to keep, it won't come back, and
+        // the entries aren't lost.)
+        let full = cfg.signer.as_ref();
+        let full = full.is_some_and(|s| store.takes_nothing_of(&s.identity));
+        let lost_all = me.is_some() && cfg.stated > 0 && last == 0 && !full;
         let heads = mine().flat_map(heads_in);
         let lost = heads.filter(|h| !store.contains(h)).collect();
         SyncNode {
             time: None,
             lost,
             lost_all,
+            after_loss: if me.is_some() && stated > last {
+                AFTER_A_LOSS
+            } else {
+                0
+            },
             cfg,
             store,
             now: 0,
@@ -634,12 +752,81 @@ impl SyncNode {
             held: BTreeSet::new(),
             recent: VecDeque::new(),
             turned_away: BTreeSet::new(),
+            no_room: BTreeMap::new(),
+            refused_a_log: BTreeSet::new(),
+            room_changed: true,
             people: BTreeMap::new(),
             used: BTreeMap::new(),
+            given_back: BTreeMap::new(),
             paused: BTreeMap::new(),
             limited: BTreeSet::new(),
+            links: BTreeMap::new(),
             unsent: Vec::new(),
         }
+    }
+
+    /// Says by which invite link each person came in: whoever came in by
+    /// the same one shares some of the limits.
+    pub fn came_in_by(&mut self, links: BTreeMap<IdentityId, usize>) {
+        self.links = links;
+        self.room_changed = true;
+    }
+
+    /// Other limits than the usual ones, for tests.
+    #[doc(hidden)]
+    pub fn limit_logs(&mut self, limits: pooch_log::LogLimits) {
+        self.cfg.limits.logs = limits;
+        self.room_changed = true;
+    }
+
+    /// The same.
+    #[doc(hidden)]
+    pub fn limit_statements(&mut self, limits: pooch_log::StatementLimits) {
+        self.store.limit_statements(limits);
+    }
+
+    /// How many bytes wait for all peers together until they have room, and
+    /// how many are there for that, for tests.
+    #[doc(hidden)]
+    pub fn waiting_bytes(&self) -> (usize, usize) {
+        let all = || self.peers.values().flat_map(|p| &p.later);
+        let bytes = |l: &Later| l.frames.iter().map(|f| f.as_bytes().len()).sum::<usize>();
+        let once: BTreeMap<*const Vec<Frame>, usize> =
+            all().map(|l| (Arc::as_ptr(&l.frames), bytes(l))).collect();
+        (all().map(bytes).sum(), once.values().sum())
+    }
+
+    fn came_in_together(&self) -> impl Fn(&IdentityId, &IdentityId) -> bool + '_ {
+        let link = |who: &IdentityId| self.links.get(who);
+        move |a, b| link(a).is_some() && link(a) == link(b)
+    }
+
+    /// Which of these devices may start another thread or DM, by what this
+    /// node knows. A server also knows who came in together.
+    pub fn may_start_logs(&self, who: &[(IdentityId, PublicKey)]) -> Vec<bool> {
+        let limits = self.cfg.limits.logs;
+        self.store
+            .may_start_logs(who, limits, self.came_in_together())
+    }
+
+    /// The same for one.
+    pub fn may_start_a_log(&self, author: &IdentityId, device: &PublicKey) -> bool {
+        self.may_start_logs(&[(*author, *device)]) == [true]
+    }
+
+    /// Whether another answer than before is possible to
+    /// [`SyncNode::may_start_logs`], since the last call.
+    pub fn take_room_changed(&mut self) -> bool {
+        std::mem::take(&mut self.room_changed)
+    }
+
+    /// Who wanted to start a thread or DM since the last call and had no
+    /// room, and who has used it up: they and everybody who came in with
+    /// them, whoever started the most first.
+    pub fn take_no_room(&mut self) -> Vec<(IdentityId, Vec<(IdentityId, usize)>)> {
+        let who = std::mem::take(&mut self.refused_a_log).into_iter();
+        let used_up = |who| (who, self.store.most_started(&who, self.came_in_together()));
+        who.map(used_up).collect()
     }
 
     /// Says whose device `peer` is, and which, before
@@ -648,6 +835,16 @@ impl SyncNode {
     /// itself.
     pub fn belongs_to(&mut self, peer: PeerId, who: IdentityId, device: PublicKey) {
         self.people.insert(peer, (who, device));
+    }
+
+    /// Says whether the server has no room for a thread or DM of `peer`'s
+    /// person, or, in an app, of ours, after [`SyncNode::peer_up`]. Then the
+    /// two sides can differ for long although no frame was lost.
+    pub fn holds_back(&mut self, peer: &PeerId, something: bool) {
+        if let Some(p) = self.peers.get_mut(peer) {
+            p.differs = something;
+            (p.heads_at, p.rest) = (None, 1);
+        }
     }
 
     /// How many more frames `peer` can take at the moment. Whoever drives
@@ -771,6 +968,31 @@ impl SyncNode {
         &self.proofs
     }
 
+    /// Gives back what [`SyncNode::take_inserted`] took and couldn't be
+    /// written, to be taken again.
+    pub fn put_back_inserted(&mut self, entries: Vec<Vec<u8>>) {
+        if let Some(j) = self.journal.as_mut() {
+            j.splice(..0, entries);
+        }
+    }
+
+    /// Whether the server has contradicted itself, with this device or with
+    /// another one that isn't taken away yet: nothing that it says about the
+    /// order counts then.
+    pub fn server_lied(&self) -> bool {
+        let Some(key) = self.cfg.server_key else {
+            return false;
+        };
+        let (forks, view) = (self.store.statement_forks(), self.store.membership());
+        !self.proofs.is_empty()
+            || forks.iter().any(|f| {
+                let (signer, device) = &f.chain;
+                *device == key
+                    || (view.device_valid_at(signer, &key, &view.heads())
+                        && self.store.is_silent(signer))
+            })
+    }
+
     /// Server statements held (members).
     pub fn statements(&self) -> impl Iterator<Item = &HeadsStatement> {
         self.statements.values()
@@ -813,6 +1035,15 @@ impl SyncNode {
         self.peers.get(peer).is_some_and(|p| p.ready && p.stated)
             && self.missing.is_empty()
             && self.parked.is_empty()
+    }
+
+    /// True once `server` sent a statement on this connection
+    /// ([`SyncNode::heard_statement_from`]) and every head of the latest one
+    /// is stored: nothing that the server announced is missing here.
+    pub fn caught_up_with(&self, server: &PeerId) -> bool {
+        let latest = self.statements.values().max_by_key(|s| s.seq);
+        self.heard_statement_from(server)
+            && latest.is_some_and(|s| heads_in(s).all(|h| self.store.contains(&h)))
     }
 
     /// Entries known to be missing.
@@ -968,6 +1199,9 @@ impl SyncNode {
                 later: VecDeque::new(),
                 room: usize::MAX,
                 listed_at: None,
+                heads_at: None,
+                rest: 1,
+                differs: false,
                 summary: None,
                 put_off: 0,
                 stated: false,
@@ -1101,10 +1335,11 @@ impl SyncNode {
         let time = self.time();
         self.paused.retain(|_, until| time < *until);
         self.used.retain(|_, u| u.now(time) > 0);
-        if !self.turned_away.is_empty() && self.lost_something() {
+        if !(self.turned_away.is_empty() && self.no_room.is_empty()) && self.lost_something() {
             // The others know more of this node's past than itself: what
             // was refused before that came out belongs to it.
             self.turned_away.clear();
+            self.no_room.clear();
         }
         self.expire_requests();
         self.compare_again();
@@ -1112,6 +1347,10 @@ impl SyncNode {
             && self.is_ready(&server)
         {
             self.last_server_session = Some(now);
+        }
+        // Whoever is connected says in every round what they have.
+        if self.after_loss > 0 && !self.lost_all && self.peers.values().any(|p| p.ready) {
+            self.after_loss -= 1;
         }
         self.maybe_sign_statement();
         self.announce();
@@ -1131,11 +1370,13 @@ impl SyncNode {
                 .iter_mut()
                 .find(|(_, p)| p.room > 0 && !p.later.is_empty());
             let (to, p) = ready?;
-            let frames = p.later.front_mut()?;
-            let frame = frames.remove(0);
-            if frames.is_empty() {
+            let l = p.later.front_mut()?;
+            let frame = l.frames.get(l.sent).cloned();
+            l.sent += 1;
+            if l.sent >= l.frames.len() {
                 p.later.pop_front();
             }
+            let frame = frame?;
             p.room = p.room.saturating_sub(usize::from(p.room != usize::MAX));
             Some(Output::Send { to: *to, frame })
         })
@@ -1246,10 +1487,15 @@ impl SyncNode {
         }
         let framed = |m: &Message| self.framed(m.name(), m.encode());
         let frames: Vec<Frame> = msgs.iter().filter_map(framed).collect();
+        // The same for everybody most of the time, and megabytes long.
+        let mut others = self.peers.values().flat_map(|p| &p.later);
+        let same = others.find(|l| *l.frames == frames);
+        let frames = same.map_or_else(|| Arc::new(frames), |l| l.frames.clone());
         if let Some(p) = self.peers.get_mut(&to)
-            && !p.later.contains(&frames)
+            && !frames.is_empty()
+            && !p.later.iter().any(|l| l.sent == 0 && l.frames == frames)
         {
-            p.later.push_back(frames);
+            p.later.push_back(Later { frames, sent: 0 });
         }
     }
 
@@ -1268,7 +1514,7 @@ impl SyncNode {
     /// Part of a message that didn't fit one frame ([`crate::parts`]).
     fn on_part(&mut self, from: PeerId, part: (pooch_wire::Hash, u32, u32), bytes: Vec<u8>) {
         let most = if self.cfg.server_peer == Some(from) {
-            crate::parts::FROM_THE_SERVER
+            self.cfg.limits.from_server
         } else {
             crate::parts::FROM_ANYBODY
         };
@@ -1396,15 +1642,23 @@ impl SyncNode {
     /// row, though, or whoever keeps writing would keep a lost frame from
     /// being noticed. (The statements don't wait: one that only its signer
     /// has is lost with the signer's store.)
+    ///
+    /// The one of all heads goes out less and less often to whoever something
+    /// is held back from ([`SyncNode::holds_back`]): that differs for hours,
+    /// and the list is long. To everybody else it goes in every round, or a
+    /// lost frame would be made up for late.
     fn on_summary(&mut self, from: PeerId, theirs: [Hash; 2]) {
         let mine = self.summary();
         let coming = mine[0] != theirs[0] && self.is_fetching_from(&from);
         // (Half a round, because no two take exactly as long to arrive.)
-        let (now, pause) = (self.now, self.cfg.limits.anti_entropy_every / 2);
+        let (now, round) = (self.now, self.cfg.limits.anti_entropy_every);
         let Some(p) = self.peers.get_mut(&from) else {
             return;
         };
         p.summary = None;
+        if mine[0] == theirs[0] {
+            (p.heads_at, p.rest) = (None, 1);
+        }
         if mine == theirs {
             p.put_off = 0;
             return;
@@ -1414,11 +1668,11 @@ impl SyncNode {
             p.put_off += 1;
             p.summary = Some(theirs);
         }
-        if p.listed_at.is_some_and(|t| now < t + pause) {
+        if p.listed_at.is_some_and(|t| now < t + round / 2) {
             return;
         }
         p.listed_at = Some(now);
-        if mine[0] != theirs[0] && !wait {
+        if mine[0] != theirs[0] && !wait && p.may_list_heads(now, round, [mine[0], theirs[0]]) {
             p.put_off = 0;
             let heads = self.all_heads();
             self.send_heads(from, heads);
@@ -1481,7 +1735,7 @@ impl SyncNode {
     }
 
     fn add_missing(&mut self, id: EntryId, claimed_by: Option<PeerId>, hint: Option<LogId>) {
-        if self.turned_away.contains(&id) {
+        if self.turned_away.contains(&id) || self.no_room.contains_key(&id) {
             return;
         }
         if !self.missing.contains_key(&id) && self.missing.len() >= self.cfg.limits.max_missing {
@@ -1949,7 +2203,7 @@ impl SyncNode {
         if self.store.contains(&id) || self.parked.contains_key(&id) {
             return Inserted::Known;
         }
-        let first = self.insert_one(e, from);
+        let first = self.insert_one(e, from, self.bringer(from));
         if matches!(first, Inserted::New) {
             self.wake(id);
         }
@@ -1975,7 +2229,7 @@ impl SyncNode {
                 let Some(p) = self.unpark(&w) else {
                     continue;
                 };
-                match self.insert_one(p.entry, p.from) {
+                match self.insert_one(p.entry, p.from, p.by) {
                     Inserted::New => queue.push_back(w),
                     Inserted::Invalid(err) => {
                         if self.peers.contains_key(&p.from) {
@@ -2002,24 +2256,32 @@ impl SyncNode {
     /// refusal too: it is as much work. A stolen device mustn't use up the
     /// points that get rid of it. So the removal of a device goes only by
     /// what the one that signed it has used, up to twice as much, if that
-    /// one is the person's now; and a recovery needs no points: a code is
-    /// good for one.
-    fn door(&mut self, e: &SignedEntry, from: Option<PeerId>) -> Option<NotTaken> {
+    /// one is the person's now; and somebody's recoveries have a share of
+    /// their own first ([`SyncNode::pays_for_recovery`]).
+    fn door(&mut self, e: &SignedEntry, by: Option<Bringer>) -> Option<NotTaken> {
         let f = e.entry();
+        let here = |id: &EntryId| self.store.contains(id);
+        let log_here = self.class_of(&f.log) != LogClass::Content || here(&f.log);
         if self.cfg.role != Role::Server
-            || self.store.contains(&e.id())
-            || !f.parents.iter().all(|p| self.store.contains(p))
+            || here(&e.id())
+            || !log_here
+            || !f.parents.iter().chain(&f.auth_heads).all(here)
         {
             return None;
         }
         // It is getting its own history back, or is shown a part of it.
+        // (What has to wait is asked about again, so it isn't paid yet.)
         let mine = self.cfg.signer.as_ref().map(|s| s.key.public());
-        let its_own = self.lost_something() || mine == Some(f.device);
+        let waits = self.held.contains(&f.author)
+            && f.log == self.store.community()
+            && f.kind != Kind::IDENTITY_RECOVER;
+        let its_own =
+            mine == Some(f.device) || (self.lost_something() && (waits || self.give_back(e, by)));
         if f.log != self.store.community() {
             let why = if its_own {
                 None
             } else {
-                self.closed_for(e, from)
+                self.closed_for(e, by)
             };
             self.stats.kept_out += u64::from(why.is_some());
             return why;
@@ -2028,13 +2290,19 @@ impl SyncNode {
             return self.closed_to(e);
         }
         let class = LogClass::Membership;
-        let payers = self.payers(e, from);
+        let payers = match f.kind {
+            Kind::IDENTITY_RECOVER => self.pays_for_recovery(e, by),
+            _ => self.payers(e, by),
+        };
+        let full = |p: &Payer| match p {
+            Payer::Codes(_) => false, // looked at already
+            _ => self.used(class, p) >= most(class),
+        };
         let used_up = match f.kind {
-            Kind::IDENTITY_RECOVER => false,
             Kind::DEVICE_REMOVE if self.is_device_of(&f.device, &f.author) => {
                 self.used(class, &Payer::Device(f.device)) >= 2 * most(class)
             }
-            _ => payers.iter().any(|p| self.used(class, p) >= most(class)),
+            _ => payers.iter().any(full),
         };
         if used_up {
             return Some(NotTaken::TooMuch);
@@ -2043,37 +2311,100 @@ impl SyncNode {
         if closed != Some(NotTaken::Waits) {
             let payers = match closed {
                 None => payers,
-                Some(_) => self.who_brought(e, from),
+                Some(_) => who_brought(e, by),
             };
             self.pay(class, payers, 1 + e.bytes().len() as u64 / 4096);
         }
         closed
     }
 
-    /// Who pays for an entry that is refused: whoever brought it, since
-    /// anybody can hand in what somebody else signed. If it didn't come by
-    /// syncing, the device that signed it.
-    fn who_brought(&self, e: &SignedEntry, from: Option<PeerId>) -> BTreeSet<Payer> {
-        let Some(peer) = from else {
-            return BTreeSet::from([Payer::Device(e.entry().device)]);
+    /// Whether `e` still passes for a part of this server's own history,
+    /// which it is getting back. That can't be told from the entry, and
+    /// whoever keeps one of those back decides how long it takes. So each
+    /// person and device can bring so much of each kind of log
+    /// ([`crate::GivenBack`]), and all of them twice that, once while this
+    /// server runs. What the owner brings doesn't count towards the second:
+    /// others can't use that up first. It isn't taken off what they may add.
+    /// The rest comes in as anything else does, only more slowly.
+    fn give_back(&mut self, e: &SignedEntry, by: Option<Bringer>) -> bool {
+        let class = self.class_of(&e.entry().log);
+        let each = match class {
+            LogClass::Membership => self.cfg.limits.given_back.membership,
+            LogClass::Content => self.cfg.limits.given_back.content,
+            LogClass::Key => self.cfg.limits.given_back.keys,
         };
+        let who = who_brought(e, by);
+        let owner = self.store.membership().owner();
+        let owns = |p: &Payer| match p {
+            Payer::Person(who) => *who == owner,
+            Payer::Device(device) => self.is_device_of(device, &owner),
+            Payer::Codes(_) => false,
+        };
+        let all = (!who.iter().any(owns)).then_some(None);
+        let who = who.into_iter().map(Some).chain(all);
+        let who: Vec<_> = who.map(|p| (class, p)).collect();
+        let full = |p: &(LogClass, Option<Payer>)| {
+            let most = if p.1.is_some() { each } else { 2 * each };
+            self.given_back.get(p).is_some_and(|n| *n >= most)
+        };
+        if who.iter().any(full) {
+            return false;
+        }
+        for p in who {
+            *self.given_back.entry(p).or_default() += points(e);
+        }
+        true
+    }
+
+    /// Who is at the other end of a connection. If nobody has said
+    /// ([`SyncNode::belongs_to`]), one made up from its key.
+    fn bringer(&self, peer: PeerId) -> Bringer {
         let who = self.people.get(&peer).copied();
-        let (person, device) = who.unwrap_or((Hash(peer.0), PublicKey(peer.0)));
-        BTreeSet::from([Payer::Person(person), Payer::Device(device)])
+        who.unwrap_or((Hash(peer.0), PublicKey(peer.0)))
     }
 
     /// Who pays for one that is taken: also the device that signed it, and
     /// the person whose name is on it if that device is theirs now. Whoever
     /// has the key of one that was removed can sign with it for ever, as if
     /// from before; that is nothing its former owner could stop.
-    fn payers(&self, e: &SignedEntry, from: Option<PeerId>) -> BTreeSet<Payer> {
+    fn payers(&self, e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
         let (device, author) = (e.entry().device, e.author_identity());
-        let mut all = self.who_brought(e, from);
+        let mut all = who_brought(e, by);
         all.insert(Payer::Device(device));
         if self.is_device_of(&device, &author) {
             all.insert(Payer::Person(author));
         }
         all
+    }
+
+    /// Who pays for a recovery. While the person has some of their
+    /// [`RECOVERIES`] left, only those: whatever else was used up, by a
+    /// thief too, holds up none. After that everybody who pays for other
+    /// entries, and the person, whose key it was.
+    ///
+    /// The person pays only if the key is one that can speak for them now.
+    /// A server that is getting its history back takes others too, and
+    /// anybody can sign those with somebody else's name on them.
+    ///
+    /// Nor does somebody have that share whom nobody ever let in: anybody
+    /// can make up people with codes, at one point each, and whoever syncs
+    /// those pays. One that is handed over goes by it all the same, or it
+    /// would have no limit: nobody brought it, and its key is a new one
+    /// each time, with nothing used up. (That is also why a restored server
+    /// that doesn't know yet who was let in takes it from its person.)
+    fn pays_for_recovery(&self, e: &SignedEntry, by: Option<Bringer>) -> BTreeSet<Payer> {
+        let f = e.entry();
+        let mut payers = self.payers(e, by);
+        let view = self.store.membership();
+        let real = || by.is_none() || view.was_let_in(&f.author);
+        if view.recovery_key_open(&f.author, &f.device) == Some(true) && real() {
+            let own = Payer::Codes(f.author);
+            if self.used(LogClass::Membership, &own) <= (RECOVERIES - 1) * RECOVERY_EVERY {
+                return BTreeSet::from([own]);
+            }
+            payers.insert(Payer::Person(f.author));
+        }
+        payers
     }
 
     /// What somebody has used up, in ticks until all of it is back.
@@ -2090,6 +2421,7 @@ impl SyncNode {
             let ticks = match p {
                 Payer::Person(_) => points * every,
                 Payer::Device(_) => 2 * points * every,
+                Payer::Codes(_) => RECOVERY_EVERY,
             };
             self.used.entry((class, p)).or_default().add(time, ticks);
         }
@@ -2102,12 +2434,14 @@ impl SyncNode {
     ///   refused for good ([`CommunityStore::never_allowed`]). Otherwise
     ///   anybody could fill a log in the name of keys made up for it.
     /// - Whoever pays must have points left ([`allowance`]).
-    /// - A person may have only [`LOOSE_ENDS`] beyond what honest apps
-    ///   leave. All heads are in the server's list, so that stays short.
+    /// - A person may have only [`LOOSE_ENDS`]. All heads are in the server's
+    ///   list, so that stays short.
+    /// - And so many logs ([`pooch_log::LogLimits`]), for the same reason.
     ///
-    /// What the last two hold back isn't lost: it waits on the device that
-    /// has it, and is taken later.
-    fn closed_for(&mut self, e: &SignedEntry, from: Option<PeerId>) -> Option<NotTaken> {
+    /// What the points and the ends hold back isn't lost: it waits on the
+    /// device that has it, and is taken later. So is the start of a log once
+    /// somebody else has written in it, or there is room again.
+    fn closed_for(&mut self, e: &SignedEntry, by: Option<Bringer>) -> Option<NotTaken> {
         let f = e.entry();
         if !f.auth_heads.iter().all(|h| self.store.contains(h)) {
             return None; // it is asked again once they are there
@@ -2117,7 +2451,7 @@ impl SyncNode {
             let mut who = who.iter();
             who.any(|p| n.used(class, p) >= most(class))
         };
-        let brought = self.who_brought(e, from);
+        let brought = who_brought(e, by);
         if full(self, &brought) {
             return Some(NotTaken::TooMuch);
         }
@@ -2126,14 +2460,23 @@ impl SyncNode {
             self.pay(class, brought, REFUSED_POINTS);
             return Some(NotTaken::NeverCounted);
         }
-        let payers = self.payers(e, from);
-        if full(self, &payers) || self.leaves_too_many_ends(e) {
+        let payers = self.payers(e, by);
+        let limits = self.cfg.limits.logs;
+        if full(self, &payers) || !self.store.may_leave_an_end(e, limits) {
             if looked_back {
                 self.pay(class, brought, REFUSED_POINTS);
             }
             return Some(NotTaken::TooMuch);
         }
-        let mut points = 1 + e.bytes().len() as u64 / 1024;
+        if self.store.is_unstarted(&f.log) && !self.may_start_a_log(&e.author_identity(), &f.device)
+        {
+            // Whoever hands in their own had no way to know, perhaps. The
+            // rest of what they write has to go on.
+            let own = by.is_some_and(|(_, device)| device == f.device);
+            self.pay(class, brought, if own { 1 } else { REFUSED_POINTS });
+            return Some(NotTaken::NoRoom);
+        }
+        let mut points = points(e);
         if f.kind == Kind::THREAD_OPEN {
             points += THREAD_POINTS;
         }
@@ -2142,40 +2485,6 @@ impl SyncNode {
         }
         self.pay(class, payers, points);
         None
-    }
-
-    /// Whether with `e` its author would have more than [`LOOSE_ENDS`]
-    /// beyond their first in each log, however many devices they have. What
-    /// was signed with devices that aren't theirs any more is counted by
-    /// itself: it isn't them who does that.
-    fn leaves_too_many_ends(&self, e: &SignedEntry) -> bool {
-        let (f, author) = (e.entry(), e.author_identity());
-        let ends = |log: &LogId| {
-            let heads = self.store.heads(log).into_iter();
-            // Nothing here builds on a head, so an entry has one in its past
-            // only by citing it.
-            let loose = heads.filter(|h| !f.parents.contains(h));
-            let entries = loose.filter_map(|h| self.store.get(&h));
-            let theirs = entries.filter(|h| h.author_identity() == author);
-            theirs.map(|h| h.entry().device).collect::<Vec<_>>()
-        };
-        if ends(&f.log).is_empty() {
-            return false; // nearly always
-        }
-        let devices = self.store.membership().devices_of(&author);
-        let devices: BTreeSet<PublicKey> = devices.into_iter().map(|(k, _)| k).collect();
-        let now = devices.contains(&f.device);
-        let of = |log: &LogId| {
-            let of = ends(log).into_iter();
-            of.filter(|d| devices.contains(d) == now).count()
-        };
-        if of(&f.log) == 0 {
-            return false;
-        }
-        let community = self.store.community();
-        let logs = self.store.content_logs();
-        let logs = logs.iter().map(|l| log_id(l, community));
-        logs.map(|l| of(&l).saturating_sub(1)).sum::<usize>() >= LOOSE_ENDS
     }
 
     fn is_device_of(&self, device: &PublicKey, who: &IdentityId) -> bool {
@@ -2288,6 +2597,16 @@ impl SyncNode {
         self.let_go(id);
     }
 
+    /// Lets go of an entry in `log`, for which there is no room yet, and of
+    /// what waited for it.
+    fn hold_back(&mut self, id: EntryId, log: LogId) {
+        if self.no_room.len() >= MAX_TURNED_AWAY {
+            self.no_room.clear();
+        }
+        self.no_room.insert(id, log);
+        self.let_go(id);
+    }
+
     /// Forgets that `id` is wanted, and what waited for it, until somebody
     /// says again that they have it.
     fn let_go(&mut self, id: EntryId) {
@@ -2298,7 +2617,7 @@ impl SyncNode {
     }
 
     /// Sets an entry aside until everything in `deps` is there.
-    fn park(&mut self, e: SignedEntry, from: PeerId, deps: BTreeSet<EntryId>) -> bool {
+    fn park(&mut self, e: SignedEntry, from: PeerId, by: Bringer, deps: BTreeSet<EntryId>) -> bool {
         if self.parked.len() >= self.cfg.limits.max_parked {
             self.stats.parked_overflow += 1;
             return false;
@@ -2319,6 +2638,7 @@ impl SyncNode {
         let parked = Parked {
             entry,
             from,
+            by,
             waiting,
         };
         self.parked.insert(id, parked);
@@ -2326,9 +2646,9 @@ impl SyncNode {
     }
 
     /// One insert attempt, parking on missing dependencies.
-    fn insert_one(&mut self, e: SignedEntry, from: PeerId) -> Inserted {
+    fn insert_one(&mut self, e: SignedEntry, from: PeerId, by: Bringer) -> Inserted {
         let id = e.id();
-        match self.door(&e, Some(from)) {
+        match self.door(&e, Some(by)) {
             None => {}
             Some(NotTaken::TooMuch) => {
                 let class = self.class_of(&e.entry().log);
@@ -2336,9 +2656,15 @@ impl SyncNode {
                 self.pause(from, class);
                 return Inserted::Known;
             }
+            Some(NotTaken::NoRoom) => {
+                self.refused_a_log.insert(e.author_identity());
+                self.room_changed = true; // their app doesn't know yet
+                self.hold_back(id, e.entry().log);
+                return Inserted::Known;
+            }
             Some(NotTaken::Waits) => {
                 let mark = hold_mark(&e.entry().author);
-                if self.park(e, from, BTreeSet::from([mark])) {
+                if self.park(e, from, by, BTreeSet::from([mark])) {
                     // It is here: nobody has to be asked for it again.
                     self.missing.remove(&id);
                 }
@@ -2380,7 +2706,7 @@ impl SyncNode {
                 }
                 let (log, community) = (e.entry().log, self.store.community());
                 let parents = e.entry().parents.clone();
-                if !self.park(e, from, deps.iter().copied().collect()) {
+                if !self.park(e, from, by, deps.iter().copied().collect()) {
                     return Inserted::Parked;
                 }
                 for d in &deps {
@@ -2392,6 +2718,11 @@ impl SyncNode {
                     }
                 }
                 Inserted::Parked
+            }
+            Err(InsertError::UnknownLog(_)) => {
+                // Until this app is a newer one: that starts afresh.
+                self.turn_away(id);
+                Inserted::Known
             }
             Err(err) => Inserted::Invalid(err),
         }
@@ -2440,13 +2771,33 @@ impl SyncNode {
         self.missing.remove(&e.id());
         self.lost.remove(&e.id());
         if self.cfg.role == Role::Server && e.entry().log == self.store.community() {
+            // These change whom a log counts for.
+            if [
+                Kind::BAN,
+                Kind::UNBAN,
+                Kind::VOID,
+                Kind::DEVICE_REMOVE,
+                Kind::IDENTITY_RECOVER,
+            ]
+            .contains(&e.entry().kind)
+            {
+                self.no_room.clear();
+                self.room_changed = true;
+            }
             let now = self.time();
             self.recent.retain(|(at, _)| now < at + GRACE);
             self.recent.push_back((now, e.id()));
         }
-        self.dirty_logs.insert(e.entry().log);
+        let log = e.entry().log;
+        if self.cfg.role == Role::Server && self.store.heads(&log) == [e.id()] {
+            // Perhaps the first in it. What was held back in it no longer
+            // starts it.
+            self.no_room.retain(|_, l| *l != log);
+            self.room_changed |= e.entry().parents.is_empty();
+        }
+        self.dirty_logs.insert(log);
         for on in self.pending_pairs.values_mut() {
-            if *on == Some(e.id()) {
+            if on.as_ref().is_some_and(|on| on.contains(&e.id())) {
                 *on = None;
                 self.checks_dirty = true;
             }
@@ -2476,16 +2827,10 @@ impl SyncNode {
         }
         if self.cfg.role != Role::Server {
             // An admin sequences only without the server for a while, or
-            // once the server's chain is proven forked (it then anchors
+            // once the server has contradicted itself (it then anchors
             // nothing, so someone else must).
-            let server_forked = !self.fork_proofs().is_empty()
-                || self
-                    .store
-                    .statement_forks()
-                    .iter()
-                    .any(|f| Some(f.chain.1) == self.cfg.server_key);
             if self.cfg.server_peer.is_some()
-                && !server_forked
+                && !self.server_lied()
                 && self.now < self.last_server_session.unwrap_or(0) + lim.admin_statement_after
             {
                 return;
@@ -2513,10 +2858,9 @@ impl SyncNode {
         // none of its statements) or does not yet hold what its last
         // statement listed waits for sync: signing now would drop heads its
         // chain already stated, which every peer would take for a fork.
-        if self.lost_something() {
+        if self.lost_something() || self.after_loss > 0 {
             return;
         }
-        let community = self.store.community();
         let last = latest.as_ref().map_or(0, |s| s.seq);
         let seq = last.max(self.cfg.stated) + 1;
         // The first one of a device builds on what another device of the
@@ -2538,7 +2882,7 @@ impl SyncNode {
         };
         let s = HeadsStatement::sign_with_mail(
             &signer.key,
-            community,
+            self.store.community(),
             signer.identity,
             (seq, before.as_ref().map(HeadsStatement::id), step),
             mail,
@@ -2560,15 +2904,16 @@ impl SyncNode {
             }
             return;
         }
-        let kept = matches!(
-            self.store.add_statement(s.clone()),
-            StatementAdded::Kept | StatementAdded::Held
-        );
-        // A server states its view for fork detection (spike 2) even when
-        // it is not a sequencer (then nobody anchors on it); anyone else
-        // only speaks as a sequencer.
-        if !kept && self.cfg.role != Role::Server {
-            return;
+        match self.store.add_statement(s.clone()) {
+            StatementAdded::Kept | StatementAdded::Held => {}
+            // A server states its view even if nobody listed it (then nobody
+            // anchors on it): until it was heard, nobody sends anything.
+            _ if self.cfg.role == Role::Server => {}
+            _ => {
+                // Not again on every tick.
+                self.last_statement_at = Some(self.now);
+                return;
+            }
         }
         self.stmt_seq = seq;
         self.stats.statements_signed += 1;
@@ -2723,19 +3068,28 @@ impl SyncNode {
             };
             s
         };
+        if s.list_bytes() > self.cfg.limits.from_server {
+            // Each can add to the one before, and two are always kept. No
+            // people can make a list that long.
+            return;
+        }
         if let Some(p) = self.peers.get_mut(&from) {
             // Don't echo it back.
             p.sent_statements.insert(id);
         }
+        // Spike 2: the server's own chain, watched for forks. Whether nothing
+        // is missing here goes by it too, and without that nobody writes. So
+        // it comes before any limit on what is kept.
+        if self.cfg.role != Role::Server && self.cfg.server_key == Some(s.device) {
+            self.on_server_statement(from, s.clone());
+        }
         if self.store.lists_too_much(&s) {
-            // Perhaps not any more, once this node has more of the logs.
+            // Perhaps not any more, once this node has more of the logs. The
+            // store notes that there is one.
+            self.store.add_statement(s);
             self.wanted_statements.remove(&id);
             self.skip_statement(id);
             return;
-        }
-        // Spike 2: the server's own chain, watched for forks.
-        if self.cfg.role != Role::Server && self.cfg.server_key == Some(s.device) {
-            self.on_server_statement(from, s.clone());
         }
         // Spike 8: every sequencer's statements anchor entries.
         self.book_statement(s, Some(from));
@@ -2774,7 +3128,15 @@ impl SyncNode {
             );
         }
         self.statements.insert(k, s.clone());
-        while self.statements.len() > self.cfg.limits.max_statements {
+        let bytes = |n: &Self| {
+            n.statements
+                .values()
+                .map(HeadsStatement::list_bytes)
+                .sum::<usize>()
+        };
+        while self.statements.len() > self.cfg.limits.max_statements
+            || (self.statements.len() > 2 && bytes(self) > MAX_STATED)
+        {
             self.statements.pop_first();
         }
         // Check against the neighbours in seq order; monotonicity is
@@ -2834,8 +3196,9 @@ impl SyncNode {
                 continue;
             };
             match self.store.rollback(earlier, later) {
-                // Asked again when that one arrives.
+                // Asked again when one of those arrives.
                 Err(missing) => {
+                    let missing = missing.into_iter().map(|(_, e)| e).collect();
                     self.pending_pairs.insert((a, b), Some(missing));
                 }
                 Ok(found) => {
@@ -3016,6 +3379,99 @@ mod tests {
         // One of its own turns up, and it has all that this one lists.
         lost.book_statement(s, None);
         assert!(!lost.lost_something());
+    }
+
+    /// It has lost its entries as well, and the first who comes back brings
+    /// only an older statement. It doesn't sign on top of that: a moment
+    /// later somebody has the last one, and what that one lists.
+    #[test]
+    fn a_signer_that_lost_everything_waits_for_later_statements() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind, ProfileSet};
+        let key = SigningKey::from_seed([1; 32]);
+        let body = Body::CommunityGenesis(CommunityGenesis {
+            name: "pack".into(),
+            community_kind: CommunityKind::Standard,
+            expires_at: None,
+            recovery: SigningKey::from_seed([2; 32]).public(),
+        });
+        let g = pooch_wire::Entry {
+            kind: body.kind(),
+            body: body.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&key);
+        let c = g.id();
+        let name = Body::ProfileSet(ProfileSet {
+            name: "Ana".into(),
+            avatar: None,
+        });
+        let e = pooch_wire::Entry {
+            community: c,
+            log: c,
+            kind: name.kind(),
+            author: c,
+            seq: 1,
+            parents: vec![c],
+            body: name.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&key);
+        let mut server = SyncNode::new(NodeConfig::server(c, key.duplicate()), g.bytes()).unwrap();
+        (1..50).for_each(|now| server.tick(now));
+        let first = server.last_statement().unwrap().clone();
+        server.add_local(e.bytes()).unwrap();
+        (50..100).for_each(|now| server.tick(now));
+        let second = server.last_statement().unwrap().clone();
+        assert_eq!((first.seq, second.seq), (1, 2));
+        let mut cfg = NodeConfig::server(c, key);
+        cfg.stated = 100;
+        let mut lost = SyncNode::new(cfg, g.bytes()).unwrap();
+        lost.book_statement(first, None);
+        (1..50).for_each(|now| lost.tick(now));
+        assert!(lost.last_statement().is_none(), "there may be more");
+        lost.book_statement(second, None);
+        (50..1000).for_each(|now| lost.tick(now));
+        assert!(lost.last_statement().is_none(), "it lacks an entry");
+        assert!(lost.store().statement_forks().is_empty());
+    }
+
+    /// Everything that it had said was more than is kept, so nobody has one
+    /// of its statements to give back. It doesn't wait for that: without its
+    /// word nobody could write.
+    #[test]
+    fn a_server_whose_word_is_gone_still_states_what_it_has() {
+        use pooch_crypto::SigningKey;
+        use pooch_wire::body::{CommunityGenesis, CommunityKind};
+        let key = SigningKey::from_seed([1; 32]);
+        let body = Body::CommunityGenesis(CommunityGenesis {
+            name: "pack".into(),
+            community_kind: CommunityKind::Standard,
+            expires_at: None,
+            recovery: SigningKey::from_seed([2; 32]).public(),
+        });
+        let g = pooch_wire::Entry {
+            kind: body.kind(),
+            body: body.encode(),
+            ..pooch_wire::Entry::default()
+        }
+        .sign(&key);
+        let mut store = CommunityStore::new(g.bytes()).unwrap();
+        store.restore_forgotten(g.id(), None);
+        let mut cfg = NodeConfig::server(g.id(), key);
+        cfg.stated = 100;
+        let mut node = SyncNode::from_store(cfg, store);
+        // (It waits a moment with somebody there.)
+        let peer = PeerId([5; 32]);
+        node.peer_up(peer);
+        let hello = Message::Hello {
+            community: g.id(),
+            role: Role::Member,
+            direct: false,
+        };
+        node.handle_frame(peer, &hello.encode());
+        (1..200).for_each(|now| node.tick(now));
+        assert_eq!(node.last_statement().map(|s| s.seq), Some(101));
     }
 
     /// A server that goes on as a new device starts with number 1, on top of

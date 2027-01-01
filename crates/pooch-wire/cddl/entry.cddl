@@ -56,7 +56,7 @@ kind = &(
   server_list: 24, channel_members: 26, dm_open: 28,
   member_remove: 34,      ; spike 10
   identity_recover: 36,   ; spike 17
-  protocol_level: 38,
+  protocol_level: 38, void: 40,
   message: 64, edit: 66, delete: 68,
   react: 65, thread_open: 67, task_set: 69,
   ; key log (spike 4): log = derive_key("pooch key log id v1", community)
@@ -86,6 +86,8 @@ ban = [target: hash, reason: tstr / null]
 unban = [target: hash]
 member-remove = [target: hash]                   ; spike 10; no reason, on purpose
 protocol-level = [level: uint .size 4]           ; by the owner
+void = [entries: [1*100 hash]]                   ; by the owner; sorted set of
+                                                 ;   bans, removals, demotions
 channel-create = [name: tstr, topic: tstr]
 channel-set = [channel: hash, name: tstr / null, topic: tstr / null]
 agent-cert = [agent: hash, provider: tstr, memory: bool, requested: caps,

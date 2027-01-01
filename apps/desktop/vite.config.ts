@@ -61,6 +61,7 @@ export default defineConfig(() => ({
   test: {
     environment: 'jsdom',
     include: ['tests/**/*.test.ts'],
+    setupFiles: ['tests/setup.ts'],
     // The first test that opens the whole window also pays for loading it:
     // about 5 s on the Windows machines in CI, which is the usual limit.
     testTimeout: 20_000,

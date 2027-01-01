@@ -35,6 +35,7 @@
 
 pub mod blob;
 pub mod chain;
+mod clock;
 mod engine;
 pub mod history;
 pub mod ids;
@@ -43,6 +44,7 @@ pub mod period;
 mod persist;
 mod provider;
 pub mod roster;
+mod sealed;
 pub mod storage;
 
 pub use engine::{

@@ -73,16 +73,32 @@ impl Created {
     }
 }
 
+/// The ports to choose from. The system gives those from 32768 (Linux) or
+/// 49152 (Windows, macOS) to whatever program connects somewhere, and the
+/// server is to have the same one for years.
+const PORTS: std::ops::Range<u16> = 20_000..32_768;
+
+/// A port that nobody has right now, from [`PORTS`]; any free one if a
+/// hundred of those are taken.
 fn free_port(ip: IpAddr, tcp: bool) -> Result<u16, CoreError> {
-    let addr = SocketAddr::new(ip, 0);
-    let port = if tcp {
-        std::net::TcpListener::bind(addr).and_then(|l| l.local_addr())
-    } else {
-        std::net::UdpSocket::bind(addr).and_then(|s| s.local_addr())
+    let try_port = |port: u16| {
+        let addr = SocketAddr::new(ip, port);
+        if tcp {
+            std::net::TcpListener::bind(addr).and_then(|l| l.local_addr())
+        } else {
+            std::net::UdpSocket::bind(addr).and_then(|s| s.local_addr())
+        }
+    };
+    for _ in 0..100 {
+        let r = pooch_crypto::random_bytes().map_err(|e| CoreError::Network(e.to_string()))?;
+        let port = PORTS.start + u16::from_be_bytes(r) % (PORTS.end - PORTS.start);
+        if try_port(port).is_ok() {
+            return Ok(port);
+        }
     }
-    .map_err(|e| CoreError::Network(format!("no free port on {ip}: {e}")))?
-    .port();
-    Ok(port)
+    let any = try_port(0);
+    let any = any.map_err(|e| CoreError::Network(format!("no free port on {ip}: {e}")))?;
+    Ok(any.port())
 }
 
 /// The address the host itself (and the owner on the same machine) uses
@@ -150,13 +166,12 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
         identity: founded.server_identity.to_hex(),
         server: server_info.clone(),
         next_seq: founded.server_next_seq,
+        stated: Default::default(),
         device_name: "community server".into(),
         host: Some(HostConfig {
             relay_port,
             quic_port,
             bind_ip: setup.bind_ip.to_string(),
-            stmt_seq_reserved: 0,
-            statements_lost: false,
             settings: setup.settings.clone(),
             backup_relay: setup.backup_relay.clone(),
             port_mapping: setup.port_mapping,
@@ -194,6 +209,7 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
         identity: founded.community.to_hex(),
         server: server_info,
         next_seq: founded.owner_next_seq,
+        stated: Default::default(),
         device_name: setup.device_name.clone(),
         max_file: None,
         ended: None,
@@ -303,6 +319,7 @@ pub fn create_member_profile(
         community_name: community_name(&welcomed.genesis),
         identity: welcomed.identity.to_hex(),
         server,
+        stated: Default::default(),
         // A joiner signed its identity_genesis with seq 1 and its key
         // package entry with seq 2.
         next_seq: match (&welcomed.identity_genesis, &welcomed.key_package) {
@@ -387,5 +404,23 @@ pub fn pick_community(data: &Path, want: Option<&str>) -> Result<String, CoreErr
         None => Err(CoreError::NotFound(
             "You're in more than one community; say which with --community.".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server's port isn't one that the system hands to any program that
+    /// connects somewhere: from 32768 on Linux, from 49152 on Windows and
+    /// macOS.
+    #[test]
+    fn a_port_is_none_that_the_system_hands_out() {
+        for tcp in [true, false] {
+            for _ in 0..50 {
+                let p = free_port(Ipv4Addr::LOCALHOST.into(), tcp).unwrap();
+                assert!((20_000..32_768).contains(&p), "{p}");
+            }
+        }
     }
 }

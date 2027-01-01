@@ -22,9 +22,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use pooch_crypto::PublicKey;
 use pooch_log::CommunityStore;
 use pooch_wire::body::{Body, GroupRef};
-use pooch_wire::{EntryId, Hash, IdentityId};
+use pooch_wire::{EntryId, Hash, IdentityId, Kind};
 
 use crate::blob::resolve;
+use crate::roster::sequencers;
 
 /// A published key package.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +62,9 @@ pub struct CommitRec {
     /// Membership heads the author cited: membership checks use the state
     /// there, so a Commit's validity never changes later.
     pub auth_heads: Vec<EntryId>,
+    /// Whether the entry counts by what is known today. If not, it may have
+    /// been allowed by what its author knew: see [`KeyLog::read_for`].
+    pub counts: bool,
 }
 
 /// A sequencer's order.
@@ -109,23 +113,61 @@ pub struct KeyLog {
     pub commits: BTreeMap<EntryId, CommitRec>,
     /// Commit IDs per slot, sorted.
     pub slots: BTreeMap<Slot, Vec<EntryId>>,
-    /// Orders.
+    /// Orders, sorted by the Commit that they are for.
     pub orders: Vec<OrderRec>,
     /// Grants.
     pub grants: Vec<GrantRec>,
 }
 
 impl KeyLog {
-    /// Collects the store's accepted key-log entries.
+    /// Collects the store's accepted key-log entries, and ordered Commits
+    /// that may have been allowed when they were made
+    /// ([`KeyLog::read_for`] a device that has applied none).
     pub fn read(store: &CommunityStore) -> KeyLog {
+        let view = store.membership();
+        let seqs = sequencers(view, &view.state());
+        KeyLog::read_for(store, &seqs, &BTreeSet::new())
+    }
+
+    /// [`KeyLog::read`] for a device that has applied the Commits in
+    /// `applied`.
+    ///
+    /// A Commit whose author doesn't count any more, or never did, still
+    /// counts if it was allowed by what they knew. Others may have built on
+    /// it: without it the chain would end there for everybody, the server
+    /// included. (The next Commit takes the author out.) So one that is
+    /// ordered is listed, and one that this device has applied: its order
+    /// may have fallen with an admin, and then whoever has it orders it
+    /// again. No other can be in a chain.
+    ///
+    /// Whether it was allowed isn't asked here. To find out, an old state of
+    /// the community has to be worked out, and thousands of such Commits can
+    /// be ordered: an admin orders what they like, and in a direct message
+    /// the server can't tell. The engine asks when it comes to the slot, a
+    /// few at a time, and remembers the answer.
+    ///
+    /// `applied` differs between devices, but [`KeyLog::ranked`] doesn't: it
+    /// lists only what is ordered.
+    pub fn read_for(
+        store: &CommunityStore,
+        seqs: &[IdentityId],
+        applied: &BTreeSet<EntryId>,
+    ) -> KeyLog {
         let mut k = KeyLog::default();
         let mut bodies = Vec::new();
+        let mut out = Vec::new();
         let mut pieces: HashMap<Hash, Vec<u8>> = HashMap::new();
         for e in store.key_entries() {
-            if !store.status(&e.id()).is_some_and(|s| s.is_accepted()) {
+            let f = e.entry();
+            let accepted = store.status(&e.id()).is_some_and(|s| s.is_accepted());
+            if !accepted && f.kind == Kind::MLS_COMMIT {
+                out.push(e);
+            }
+            // Pieces are found by the hash of what is in them, so it doesn't
+            // matter whose they are.
+            if !accepted && f.kind != Kind::KEY_BLOB {
                 continue;
             }
-            let f = e.entry();
             let Ok(body) = Body::decode(f.kind, &f.body) else {
                 continue;
             };
@@ -135,7 +177,24 @@ impl KeyLog {
                 bodies.push((e, body));
             }
         }
-        for (e, body) in bodies {
+        let ordered: BTreeSet<EntryId> = bodies
+            .iter()
+            .filter(|(e, _)| seqs.contains(&e.author_identity()))
+            .filter_map(|(_, b)| match b {
+                Body::MlsOrder(o) => Some(o.commit),
+                _ => None,
+            })
+            .collect();
+        let counted = bodies.len();
+        for e in out {
+            let id = e.id();
+            if (ordered.contains(&id) || applied.contains(&id))
+                && let Ok(body) = Body::decode(e.entry().kind, &e.entry().body)
+            {
+                bodies.push((e, body));
+            }
+        }
+        for (i, (e, body)) in bodies.into_iter().enumerate() {
             let f = e.entry();
             match body {
                 Body::KeyPackage(b) => k.kps.entry(f.device).or_default().push(KpRec {
@@ -173,6 +232,7 @@ impl KeyLog {
                             commit,
                             welcome,
                             auth_heads: f.auth_heads.clone(),
+                            counts: i < counted,
                         },
                     );
                 }
@@ -198,6 +258,7 @@ impl KeyLog {
         for ids in k.slots.values_mut() {
             ids.sort();
         }
+        k.orders.sort_by_key(|o| o.commit);
         k
     }
 
@@ -213,25 +274,28 @@ impl KeyLog {
     /// order one per committer, and members then take the lowest valid
     /// one. Either way the ranking is the same everywhere.
     pub fn ranked(&self, slot: &Slot, sequencers: &[IdentityId]) -> Vec<(usize, EntryId)> {
-        let mut best: BTreeMap<EntryId, usize> = BTreeMap::new();
-        for o in &self.orders {
-            let Some(c) = self.commits.get(&o.commit) else {
+        let mut out: Vec<(usize, EntryId)> = Vec::new();
+        for id in self.candidates(slot) {
+            let Some(c) = self.commits.get(id) else {
                 continue;
             };
-            if (c.group, c.epoch, c.prev) != *slot || o.group != c.group || o.epoch != c.epoch {
-                continue;
-            }
-            let Some(p) = sequencers.iter().position(|s| *s == o.author) else {
-                continue;
-            };
-            let e = best.entry(o.commit).or_insert(p);
-            if p < *e {
-                *e = p;
-            }
+            let orders = self.orders_for(id).iter();
+            let best = orders
+                .filter(|o| o.group == c.group && o.epoch == c.epoch)
+                .filter_map(|o| sequencers.iter().position(|s| *s == o.author))
+                .min();
+            out.extend(best.map(|p| (p, *id)));
         }
-        let mut out: Vec<(usize, EntryId)> = best.into_iter().map(|(c, p)| (p, c)).collect();
         out.sort();
         out
+    }
+
+    /// The orders for a Commit. (Every device asks this for each slot of
+    /// each chain at every step, so it can't go through all orders.)
+    pub fn orders_for(&self, commit: &EntryId) -> &[OrderRec] {
+        let from = self.orders.partition_point(|o| o.commit < *commit);
+        let rest = &self.orders[from..];
+        &rest[..rest.partition_point(|o| o.commit == *commit)]
     }
 
     /// True if any sequencer ordered something at this slot.
@@ -279,6 +343,7 @@ mod tests {
             commit: vec![id],
             welcome: None,
             auth_heads: Vec::new(),
+            counts: true,
         }
     }
 
@@ -305,6 +370,7 @@ mod tests {
             ids.sort();
         }
         k.orders = orders.to_vec();
+        k.orders.sort_by_key(|o| o.commit);
         k
     }
 

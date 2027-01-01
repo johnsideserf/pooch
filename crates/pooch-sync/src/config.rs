@@ -61,6 +61,44 @@ pub struct Limits {
     pub max_proofs: usize,
     /// Proofs waiting for entries before they can be checked.
     pub max_pending_proofs: usize,
+    /// What a server that is getting its lost history back takes from each
+    /// person and each device beside what they may add anyway.
+    pub given_back: GivenBack,
+    /// How many threads and DMs people can start, as a server sees it.
+    pub logs: pooch_log::LogLimits,
+    /// The most bytes in what the community's server sends in parts, and in
+    /// one of its lists.
+    pub from_server: usize,
+}
+
+/// How much of each kind of log somebody can give back, in points: one per
+/// entry, one for every full KiB of it, and one for every four it cites.
+/// Everybody together gets twice that, and the owner what one gets beside it.
+///
+/// All of it is kept in memory, at about 1.7 kB a point (measured), so
+/// 1.6 GB if everybody does their worst, and 2.3 GB if a device of the
+/// owner's helps them: a server with 4 GB survives that. One device alone
+/// can give back 200,000 messages with as many edits and reactions. (Files
+/// aren't in these logs.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GivenBack {
+    /// The membership log. Everybody goes through all of it again with each
+    /// change, for good (up to 0.2 s for 20,000 entries).
+    pub membership: u64,
+    /// Messages and what goes with them.
+    pub content: u64,
+    /// The key log.
+    pub keys: u64,
+}
+
+impl Default for GivenBack {
+    fn default() -> Self {
+        GivenBack {
+            membership: crate::PERSON_BURST,
+            content: 400_000,
+            keys: 50_000,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -87,6 +125,9 @@ impl Default for Limits {
             max_statements: 64,
             max_proofs: 16,
             max_pending_proofs: 16,
+            given_back: GivenBack::default(),
+            logs: pooch_log::LogLimits::default(),
+            from_server: crate::parts::FROM_THE_SERVER,
         }
     }
 }

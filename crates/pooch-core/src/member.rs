@@ -549,6 +549,9 @@ pub struct MemberCore {
     /// Presence messages the server hasn't answered yet
     /// ([`MemberCore::code_heard`]).
     unanswered: u32,
+    /// The server said that there is no room for a thread or DM of ours
+    /// ([`Control::Room`]).
+    pub(crate) no_room: bool,
     pub(crate) clock: fn() -> u64,
     pub(crate) groups: Groups,
     group_due: bool,
@@ -616,7 +619,7 @@ impl MemberCore {
     /// A member over an open profile. `connected` is true when an
     /// [`Enroll`] just authenticated on the current connection.
     pub fn new(
-        profile: Profile,
+        mut profile: Profile,
         store: CommunityStore,
         local: PeerId,
         server: DialInfo,
@@ -629,9 +632,13 @@ impl MemberCore {
         // statements) while the server is out of reach; the node checks
         // the role itself.
         let identity = profile.config.identity_id()?;
-        let cfg = NodeConfig::member(server.peer, statement_key)
+        let mut cfg = NodeConfig::member(server.peer, statement_key)
             .with_max_frame(MAX_FRAME - 1)
             .with_signer(identity, profile.device.duplicate());
+        cfg.stated = profile.stated(&store);
+        if cfg.stated > 0 {
+            profile.save_config()?;
+        }
         let mut node = SyncNode::from_store(cfg, store);
         node.enable_journal();
         node.enable_statement_journal();
@@ -692,6 +699,7 @@ impl MemberCore {
             invite: None,
             connect_count: 0,
             unanswered: 0,
+            no_room: false,
             clock: now_ms,
             groups,
             group_due: true,
@@ -717,6 +725,11 @@ impl MemberCore {
         Ok(m)
     }
 
+    /// The key of this device.
+    pub fn device(&self) -> PublicKey {
+        self.profile.device.public()
+    }
+
     /// The group engine.
     pub fn groups(&self) -> &Groups {
         &self.groups
@@ -733,7 +746,9 @@ impl MemberCore {
     /// Runs the group engine (after sync and on ticks).
     fn run_groups(&mut self) -> Result<(), CoreError> {
         let now = (self.clock)();
-        self.groups.step(&mut self.node, &mut self.profile, now)?;
+        let whole = self.caught_up();
+        self.groups
+            .step(&mut self.node, &mut self.profile, whole, now)?;
         self.keys_seen = self.node.store().len();
         Ok(())
     }
@@ -1043,16 +1058,7 @@ impl MemberCore {
     /// don't count. The outbox sends only in this state, so it never seals
     /// without a membership change the server already announced.
     pub fn caught_up(&self) -> bool {
-        if self.auth != AuthState::Ready || !self.node.heard_statement_from(&self.server.peer) {
-            return false;
-        }
-        let Some(latest) = self.node.statements().max_by_key(|s| s.seq) else {
-            return false;
-        };
-        latest
-            .logs
-            .iter()
-            .all(|l| l.heads.iter().all(|h| self.node.store().contains(h)))
+        self.auth == AuthState::Ready && self.node.caught_up_with(&self.server.peer)
     }
 
     /// True when the server's latest statement covers every head we hold:
@@ -1160,7 +1166,7 @@ impl MemberCore {
     /// anything: there is no limit then.)
     pub(crate) fn room_for(&self, changes: usize) -> Result<(), CoreError> {
         let waiting = self.unconfirmed(&self.profile.config.identity_id()?);
-        if waiting + changes <= MAX_UNCONFIRMED || !self.node.fork_proofs().is_empty() {
+        if waiting + changes <= MAX_UNCONFIRMED || self.node.server_lied() {
             return Ok(());
         }
         Err(CoreError::NotReady(format!(
@@ -1441,11 +1447,18 @@ impl MemberCore {
     }
 
     pub(crate) fn persist(&mut self) -> Result<(), CoreError> {
+        let new = self.node.take_inserted();
+        // The entries before the statements that name them, now or later.
+        if !new.is_empty()
+            && let Err(e) = self.profile.persist(&new)
+        {
+            self.node.put_back_inserted(new);
+            return Err(e);
+        }
         let changes = self.node.take_statement_changes();
         self.profile.persist_statements(changes)?;
-        let new = self.node.take_inserted();
+        self.profile.note_stated(&self.node)?;
         if !new.is_empty() {
-            self.profile.persist(&new)?;
             let entries: Vec<pooch_wire::SignedEntry> = new
                 .iter()
                 .filter_map(|b| pooch_wire::SignedEntry::decode(b).ok())
@@ -1602,6 +1615,8 @@ impl Core for MemberCore {
                                 self.rejoined = Some(Ok(()));
                             }
                             self.connect_count += 1;
+                            // (If there still is none, it says so next.)
+                            self.no_room = false;
                             self.node.peer_up(self.server.peer);
                             self.files.reconnected();
                             // Spike 7: say how we appear (the server keeps
@@ -1634,6 +1649,10 @@ impl Core for MemberCore {
                                 // A refusal of a request (an invite), not of us.
                                 self.invite = Some(Err(CoreError::Refused { code, message }));
                             }
+                        }
+                        Ok(Control::Room { left }) => {
+                            self.no_room = !left;
+                            self.node.holds_back(&self.server.peer, !left);
                         }
                         Ok(Control::InvitesRevoked { count }) => self.links_answered(Ok(count)),
                         Ok(Control::InviteCreated { link }) => self.invite = Some(Ok(link)),

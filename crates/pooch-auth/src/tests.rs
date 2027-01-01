@@ -13,6 +13,8 @@ use pooch_wire::{Entry, EntryId, Hash, IdentityId, Kind, SignedEntry};
 
 use crate::*;
 
+#[expect(clippy::pedantic, reason = "kept as it was")]
+mod before;
 mod devices;
 mod junk;
 mod moderation;
@@ -20,7 +22,9 @@ mod people;
 mod props;
 mod quarrels;
 mod recovery;
+mod same;
 mod servers;
+mod voids;
 
 /// A participant: a device key and the identity it signs for.
 pub(crate) struct Who {
@@ -89,17 +93,29 @@ impl Log {
         parents: &[EntryId],
         ts: u64,
     ) -> EntryId {
+        self.write_raw(signer, author, (body.kind(), body.encode()), parents, ts)
+    }
+
+    /// The same with any kind and any bytes.
+    pub fn write_raw(
+        &mut self,
+        signer: &SigningKey,
+        author: IdentityId,
+        (kind, body): (Kind, Vec<u8>),
+        parents: &[EntryId],
+        ts: u64,
+    ) -> EntryId {
         let seq = self.seq.entry(signer.public()).or_insert(0);
         *seq += 1;
         let e = Entry {
             community: self.community,
             log: self.community,
-            kind: body.kind(),
+            kind,
             author,
             seq: *seq,
             parents: parents.to_vec(),
             ts,
-            body: body.encode(),
+            body,
             ..Entry::default()
         }
         .sign(signer);

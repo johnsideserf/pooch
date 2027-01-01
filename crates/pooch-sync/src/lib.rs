@@ -25,11 +25,12 @@ pub mod msg;
 mod node;
 mod parts;
 
-pub use config::{Limits, NodeConfig, Signer};
+pub use config::{GivenBack, Limits, NodeConfig, Signer};
 pub use msg::{ForkKind, ForkProof, HeadsStatement, LogHeads, Message, Role, StatementDelta};
 pub use node::{
     CloseReason, DEVICE_BURST, GRACE, KEY_BURST, LOOSE_ENDS, LocalError, NotTaken, Output,
-    PERSON_BURST, POINT_EVERY, RejectReason, SyncNode, SyncStats, WRITE_BURST, WRITE_EVERY,
+    PERSON_BURST, POINT_EVERY, RECOVERIES, RECOVERY_EVERY, RejectReason, SyncNode, SyncStats,
+    WRITE_BURST, WRITE_EVERY,
 };
 
 use pooch_transport::Transport;

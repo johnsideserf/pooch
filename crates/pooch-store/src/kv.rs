@@ -22,7 +22,7 @@
 //!
 //! **Compaction.** Overwritten values stay in the file until it grows to
 //! several times the live data; then the live map is written to a new
-//! file with [`crate::files::write_atomic`] (temporary file, `fsync`,
+//! file by replacing it (temporary file, `fsync`,
 //! rename, directory `fsync`), so a crash leaves either the old file or
 //! the new one.
 //!
@@ -41,7 +41,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crate::StoreError;
-use crate::files::{Privacy, PrivacyCheck, check_private, make_private, sync_dir, write_atomic};
+use crate::files::{Privacy, PrivacyCheck, check_private, make_private, replace, sync_dir};
 use crate::log::{RECORD_HEADER, Repair, frame_max, parse_max};
 
 const MAGIC: &[u8; 8] = b"POOCHKV1";
@@ -73,6 +73,12 @@ pub struct KvStore {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
     file_len: u64,
     live: u64,
+    /// The file was replaced and the new one couldn't be opened: nothing may
+    /// be appended to `file`.
+    replaced: bool,
+    /// The next compaction fails once it has replaced the file.
+    #[cfg(test)]
+    fail_once: bool,
 }
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), &'static str> {
@@ -232,6 +238,9 @@ impl KvStore {
                 map,
                 file_len: data.len() as u64,
                 live,
+                replaced: false,
+                #[cfg(test)]
+                fail_once: false,
             },
             repair,
         ))
@@ -267,12 +276,17 @@ impl KvStore {
 
     /// Applies `ops` as one transaction. On `Ok` they survive a crash; on
     /// `Err` none of them took effect, in memory or (after a restart) on
-    /// disk.
+    /// disk. If they are too large for one record, the file is written anew
+    /// ([`KvStore::commit_and_compact`]).
     pub fn commit(&mut self, ops: Vec<KvOp>) -> Result<(), StoreError> {
         if ops.is_empty() {
             return Ok(());
         }
         let txn = encode_txn(&ops).map_err(|what| self.corrupt(what))?;
+        if self.replaced || txn.len() > MAX_TXN {
+            drop(txn);
+            return self.commit_and_compact(ops);
+        }
         let mut buf = Vec::with_capacity(txn.len() + RECORD_HEADER);
         frame_max(&txn, MAX_TXN, &mut buf).map_err(|what| self.corrupt(what))?;
         let written = self
@@ -289,7 +303,18 @@ impl KvStore {
         self.file_len += buf.len() as u64;
         apply(&mut self.map, ops);
         self.live = self.map.iter().map(|(k, v)| size(k, v)).sum();
-        if self.file_len > COMPACT_MIN && self.file_len > 4 * self.live {
+        // (`ops` are on the disk, whatever becomes of this. If it can't be
+        // done now, a later commit tries again.)
+        let _ = self.compact_over(4);
+        Ok(())
+    }
+
+    /// Writes the file anew if it is more than `times` as long as what is
+    /// live. That happens by itself at four times. A file that is large is
+    /// read as a whole when it is opened, so a smaller number saves memory.
+    /// If it fails, nothing is lost: everything committed is on the disk.
+    pub fn compact_over(&mut self, times: u64) -> Result<(), StoreError> {
+        if self.file_len > COMPACT_MIN && self.file_len > times * self.live {
             self.compact()?;
         }
         Ok(())
@@ -333,12 +358,20 @@ impl KvStore {
             chunk.push(KvOp::Put(k.clone(), v.clone()));
         }
         flush(&mut chunk, &mut out).map_err(|w| self.corrupt(w))?;
-        write_atomic(&self.path, &out, Privacy::OwnerOnly)?;
+        replace(&self.path, &out, Privacy::OwnerOnly)?;
+        // From here on `self.file` is the old one, which has no name.
+        self.replaced = true;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_once) {
+            return Err(self.corrupt("a test"));
+        }
+        sync_dir(self.path.parent().unwrap_or_else(|| Path::new(".")))?;
         let mut file =
             open_owner_only(&self.path).map_err(|e| StoreError::io(&self.path, "open", e))?;
         file.seek(SeekFrom::End(0))
             .map_err(|e| StoreError::io(&self.path, "seek in", e))?;
         self.file = file;
+        self.replaced = false;
         self.file_len = out.len() as u64;
         Ok(())
     }
@@ -388,6 +421,24 @@ pub fn apply_ops(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<KvOp>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asked to, it keeps the file closer to what is live, and loses nothing.
+    #[test]
+    fn a_file_is_written_anew_when_asked() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        let value = |n: u8| vec![n; 1 << 20];
+        for n in 0..3 {
+            kv.commit(vec![KvOp::Put(b"a".to_vec(), value(n))]).unwrap();
+        }
+        assert!(kv.file_len() > 3 << 20);
+        kv.compact_over(2).unwrap();
+        assert!(kv.file_len() < 2 << 20);
+        drop(kv);
+        let (kv, repair) = KvStore::open(&p).unwrap();
+        assert!(repair.is_none());
+        assert_eq!(kv.map()[&b"a"[..]], value(2));
+    }
 
     fn put(k: &str, v: &str) -> KvOp {
         KvOp::Put(k.as_bytes().to_vec(), v.as_bytes().to_vec())
@@ -498,6 +549,30 @@ mod tests {
         assert_eq!(names.len(), 1, "no temporary files left: {names:?}");
     }
 
+    /// A group's state for each of many channels, all in one save: more than
+    /// one record of the file holds. It is written anew then, in pieces, and
+    /// still in one go.
+    #[test]
+    fn a_transaction_larger_than_a_record_is_written_too() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.commit(vec![put("old", "1"), put("stays", "2")]).unwrap();
+        let big = vec![7; 4 << 20];
+        let name = |i: usize| format!("big/{i:02}").into_bytes();
+        let n = MAX_TXN / big.len() + 1;
+        let mut ops = vec![KvOp::Delete(b"old".to_vec())];
+        ops.extend((0..n).map(|i| KvOp::Put(name(i), big.clone())));
+        kv.commit(ops).unwrap();
+        kv.commit(vec![put("later", "3")]).unwrap();
+        let live = kv.map().clone();
+        assert_eq!(live.len(), n + 2);
+        drop(kv);
+        let (kv, r) = KvStore::open(&p).unwrap();
+        assert!(r.is_none());
+        assert!(*kv.map() == live);
+        assert_eq!(kv.get(b"old"), None);
+    }
+
     #[test]
     fn a_deleted_secret_is_gone_from_the_file() {
         let (_d, p) = scratch();
@@ -522,6 +597,48 @@ mod tests {
         assert!(r.is_none());
         assert_eq!(kv.map(), &live);
         assert_eq!(kv.get(b"b"), Some(&b"2"[..]));
+    }
+
+    /// The new file is there, and then something fails: what is committed
+    /// later must go into it, and not into the old one, which is deleted.
+    #[test]
+    fn a_failure_after_the_file_was_replaced_loses_nothing_later() {
+        for way in 0..4 {
+            let (_d, p) = scratch();
+            let (mut kv, _) = KvStore::open(&p).unwrap();
+            kv.commit(vec![put("a", "1")]).unwrap();
+            kv.fail_once = true;
+            match way {
+                0 => assert!(kv.compact().is_err()),
+                1 => assert!(kv.commit_and_compact(vec![put("a", "2")]).is_err()),
+                // When asked to keep the file short.
+                2 => {
+                    for _ in 0..3 {
+                        let big = vec![7; COMPACT_MIN as usize / 2];
+                        kv.commit(vec![KvOp::Put(b"big".to_vec(), big)]).unwrap();
+                    }
+                    assert!(kv.compact_over(2).is_err());
+                    kv.commit(vec![KvOp::Delete(b"big".to_vec())]).unwrap();
+                }
+                // It compacts by itself. What was committed is there, so
+                // that isn't a failure.
+                _ => {
+                    for _ in 0..5 {
+                        let big = vec![7; COMPACT_MIN as usize / 4];
+                        kv.commit(vec![KvOp::Put(b"big".to_vec(), big)]).unwrap();
+                    }
+                    kv.commit(vec![KvOp::Delete(b"big".to_vec())]).unwrap();
+                    assert!(!kv.fail_once, "it hasn't compacted");
+                }
+            }
+            kv.commit(vec![put("b", "3")]).unwrap();
+            let live = kv.map().clone();
+            assert_eq!(live.len(), 2);
+            drop(kv);
+            let (kv, r) = KvStore::open(&p).unwrap();
+            assert!(r.is_none());
+            assert_eq!(kv.map(), &live, "{way}");
+        }
     }
 
     #[cfg(unix)]

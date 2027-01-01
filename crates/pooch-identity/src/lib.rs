@@ -66,21 +66,21 @@
 //! mixes both kinds can't exist either: the chains are settled first, and
 //! `pooch-auth` builds on the answer.
 
-use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::rc::Rc;
 
 use pooch_crypto::PublicKey;
 use pooch_wire::body::{Body, CommunityGenesis, IdentityGenesis};
-use pooch_wire::dag::{BitSet, CausalGraph};
+use pooch_wire::dag::{BitSet, CausalGraph, NodeList, Nodes};
 use pooch_wire::label::Label;
 use pooch_wire::{EntryId, IdentityId, Kind, SignedEntry};
 
 mod code;
+mod ops;
 mod recovery;
 
 pub use code::{CodeError, CodeText, GROUPS, RecoveryCode};
-use recovery::{Anew, Recs};
+use ops::{Ops, Views, put};
+use recovery::{Anew, Recs, Settled};
 
 /// What an identity-chain entry does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,33 +209,22 @@ impl fmt::Display for IdReason {
     }
 }
 
-type Parsed = Option<Result<IdOp, IdReason>>;
-
-/// The chain entries and where to find them.
-#[derive(Clone, Debug)]
-struct Ops {
-    ops: Vec<Parsed>,
-    /// Every op of an identity, in index order.
-    by_identity: BTreeMap<IdentityId, Vec<usize>>,
-    /// Geneses and additions per device key, of any identity.
-    adds: HashMap<PublicKey, Vec<usize>>,
-    /// Removals per (identity, removed device).
-    removes: HashMap<(IdentityId, PublicKey), Vec<usize>>,
-    /// Recoveries per device key they name, of any identity (spike 17).
-    named: HashMap<PublicKey, Vec<usize>>,
-    /// Who names a key as an identity's recovery key: its genesis and those
-    /// of its recoveries that count. (Anybody can write one that doesn't.)
-    codes: HashMap<(IdentityId, PublicKey), Vec<usize>>,
-}
+type Parsed = ops::Parsed;
 
 /// The resolved identity chains of one community's membership log.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Identities {
     ops: Ops,
     recs: Recs,
-    /// Every entry of the log.
+    /// Every entry of the log, or those that somebody holds
+    /// ([`Identities::within`]).
     all: BitSet,
+    /// What its own past says about each removal, and about each recovery
+    /// that doesn't count. That is so for good.
+    settled: Settled,
     labels: Vec<Option<Label<IdReason>>>,
+    /// The entries whose label says that they count.
+    counts: BitSet,
 }
 
 /// Parses the identity op of an entry, if it is an identity-chain kind.
@@ -296,432 +285,150 @@ fn parse_op(entry: &SignedEntry) -> Parsed {
     })
 }
 
-fn at<'a, K: std::hash::Hash + Eq>(map: &'a HashMap<K, Vec<usize>>, key: &K) -> &'a [usize] {
-    map.get(key).map(Vec::as_slice).unwrap_or(&[])
-}
-
-/// What [`Ops::judge_for`] remembers from one removal to the next.
-///
-/// Whether an addition counts depends on which removals the viewer holds,
-/// and only a few of those can matter to it. Two viewers who hold the same
-/// ones of those get the same answer, so it isn't worked out twice.
-struct Views {
-    /// Per op that was judged: the removals its answer can turn on, and the
-    /// removal it was last judged for.
-    last: Vec<Option<(Rc<[usize]>, usize)>>,
-    /// Per op: the removal it was last asked about for.
-    asked: Vec<usize>,
-}
-
-impl Views {
-    fn new(len: usize) -> Views {
-        Views {
-            last: vec![None; len],
-            // Index 0 is the community genesis, never a removal.
-            asked: vec![0; len],
-        }
-    }
-
-    /// Is the last answer for `m` right for someone who holds `past` too?
-    fn same(&self, graph: &CausalGraph, m: usize, past: &BitSet) -> bool {
-        self.last[m].as_ref().is_some_and(|(turns_on, then)| {
-            let then = graph.past(*then);
-            turns_on
-                .iter()
-                .all(|&r| then.contains(r) == past.contains(r))
-        })
-    }
-}
-
-impl Ops {
-    fn new(entries: &[SignedEntry]) -> Ops {
-        let mut out = Ops {
-            ops: entries.iter().map(parse_op).collect(),
-            by_identity: BTreeMap::new(),
-            adds: HashMap::new(),
-            removes: HashMap::new(),
-            named: HashMap::new(),
-            codes: HashMap::new(),
-        };
-        for (n, op) in out.ops.iter().enumerate() {
-            let Some(Ok(op)) = op else { continue };
-            out.by_identity.entry(op.identity()).or_default().push(n);
-            match op {
-                IdOp::Genesis { device, .. } | IdOp::Add { device, .. } => {
-                    out.adds.entry(*device).or_default().push(n);
-                }
-                IdOp::Remove {
-                    identity, device, ..
-                } => out.removes.entry((*identity, *device)).or_default().push(n),
-                IdOp::Recover { devices, .. } => {
-                    for d in devices.iter().flatten() {
-                        out.named.entry(*d).or_default().push(n);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn get(&self, node: usize) -> Option<&IdOp> {
-        self.ops.get(node)?.as_ref()?.as_ref().ok()
-    }
-
-    /// Every op that says `device` belongs to an identity, and to which,
-    /// whether it counts or not.
-    fn claims(&self, device: &PublicKey) -> impl Iterator<Item = (usize, IdentityId)> + '_ {
-        let named = at(&self.named, device).iter();
-        at(&self.adds, device)
-            .iter()
-            .chain(named)
-            .filter_map(|&n| Some((n, self.get(n)?.identity())))
-    }
-
-    /// Is `key` one of `identity`'s recovery keys, as far as `past` says?
-    fn is_code(&self, identity: &IdentityId, key: &PublicKey, past: &BitSet) -> bool {
-        let named = at(&self.codes, &(*identity, *key));
-        named.iter().any(|&n| past.contains(n))
-    }
-
-    /// Was `device` ever added to `identity`, and ever removed from it, by
-    /// the ops in `set` that count?
-    fn device_state(
-        &self,
-        counts: &impl Fn(usize) -> bool,
-        identity: &IdentityId,
-        device: &PublicKey,
-        set: &BitSet,
-    ) -> (bool, bool) {
-        let here = |n: &usize| set.contains(*n) && counts(*n);
-        let mine = |n: &&usize| self.get(**n).is_some_and(|op| op.identity() == *identity);
-        let added = at(&self.adds, device).iter().filter(mine).any(here);
-        let removed = at(&self.removes, &(*identity, *device)).iter().any(here);
-        (added, removed)
-    }
-
-    /// What an entry's own past says about it. `counts` answers for the
-    /// ops in that past.
-    fn check(
-        &self,
-        graph: &CausalGraph,
-        counts: &impl Fn(usize) -> bool,
-        node: usize,
-    ) -> Result<(), IdReason> {
-        let op = match &self.ops[node] {
-            Some(Ok(op)) => op,
-            Some(Err(r)) => return Err(r.clone()),
-            None => return Err(IdReason::BadBody),
-        };
-        let past = graph.past(node);
-        let identity = op.identity();
-        // True if another identity uses this key.
-        let taken = |device: &PublicKey| {
-            at(&self.adds, device).iter().any(|&n| {
-                past.contains(n)
-                    && counts(n)
-                    && self.get(n).is_some_and(|op| op.identity() != identity)
-            })
-        };
-        let device = match op {
-            IdOp::Genesis { device, .. } => {
-                return if taken(device) {
-                    Err(IdReason::DeviceKeyInUse)
-                } else {
-                    Ok(())
-                };
-            }
-            IdOp::Add { device, .. } | IdOp::Remove { device, .. } => device,
-            // Judged by its key (`recovery`), never here.
-            IdOp::Recover { .. } => return Err(IdReason::BadBody),
-        };
-        // The identity's genesis must be an ancestor that counts.
-        let genesis_ok = graph
-            .idx(&identity)
-            .is_some_and(|g| past.contains(g) && counts(g));
-        if !genesis_ok {
-            return Err(IdReason::MissingGenesis);
-        }
-        let current = |s: (bool, bool)| s.0 && !s.1;
-        if !current(self.device_state(counts, &identity, &op.signer(), past)) {
-            return Err(IdReason::SignerNotValid);
-        }
-        let state = self.device_state(counts, &identity, device, past);
-        if matches!(op, IdOp::Remove { .. }) {
-            return if current(state) {
-                Ok(())
-            } else {
-                Err(IdReason::DeviceNotInIdentity)
-            };
-        }
-        if state != (false, false) {
-            Err(IdReason::DeviceAlreadyKnown)
-        } else if taken(device) {
-            Err(IdReason::DeviceKeyInUse)
-        } else if self.is_code(&identity, device, past) {
-            Err(IdReason::KeyOfBothKinds)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Removals of the device that signed `node` that neither saw it nor
-    /// were seen by it.
-    fn meanwhile<'a>(
-        &'a self,
-        graph: &'a CausalGraph,
-        node: usize,
-    ) -> impl Iterator<Item = usize> + 'a {
-        self.get(node)
-            .map(|op| at(&self.removes, &(op.identity(), op.signer())))
-            .unwrap_or(&[])
-            .iter()
-            .copied()
-            .filter(move |&r| graph.concurrent(r, node))
-    }
-
-    /// Judges the geneses and additions among `nodes` that are in `set`
-    /// (all of them if `None`), as someone who holds just `set` does.
-    /// `counts` already has the answer for every removal in `set`, and gets
-    /// the ones for the rest. `nodes` must list parents before children.
-    fn judge(
-        &self,
-        graph: &CausalGraph,
-        nodes: &[usize],
-        set: Option<&BitSet>,
-        counts: &mut [bool],
-    ) -> Vec<(usize, Result<(), IdReason>)> {
-        let holds = |n: usize| set.is_none_or(|s| s.contains(n));
-        let mut out = Vec::new();
-        for &n in nodes {
-            if !holds(n) || matches!(self.get(n), Some(IdOp::Remove { .. })) {
-                continue;
-            }
-            let mut verdict = self.check(graph, &|i| counts[i], n);
-            let add = matches!(self.get(n), Some(IdOp::Add { .. }));
-            if verdict.is_ok() && add && self.meanwhile(graph, n).any(|r| holds(r) && counts[r]) {
-                verdict = Err(IdReason::ConcurrentRevocation);
-            }
-            counts[n] = verdict.is_ok();
-            out.push((n, verdict));
-        }
-        out
-    }
-
-    /// The geneses and additions in the past of `node` that [`Ops::check`]
-    /// asks about for it: who its signer is, and what is known of the
-    /// device it names.
-    fn leans_on<'a>(
-        &'a self,
-        graph: &'a CausalGraph,
-        node: usize,
-    ) -> impl Iterator<Item = usize> + 'a {
-        let past = graph.past(node);
-        let op = self.get(node);
-        let (signer, device) = match op {
-            Some(IdOp::Genesis { device, .. }) => (None, Some(device)),
-            Some(IdOp::Add { signer, device, .. } | IdOp::Remove { signer, device, .. }) => {
-                (Some(signer), Some(device))
-            }
-            Some(IdOp::Recover { .. }) | None => (None, None),
-        };
-        let genesis = op
-            .and_then(|op| graph.idx(&op.identity()))
-            .filter(|&g| matches!(self.get(g), Some(IdOp::Genesis { .. })));
-        let of = |key: Option<&PublicKey>| key.map_or(&[][..], |k| at(&self.adds, k));
-        // Who else has the key matters only to whoever claims it (`taken`).
-        // Asking about others for a removal would lead into a chain of
-        // another group, which may not have been worked out yet.
-        let claims = matches!(op, Some(IdOp::Genesis { .. } | IdOp::Add { .. }));
-        let own = move |n: &usize| self.get(*n).map(IdOp::identity) == op.map(IdOp::identity);
-        let about_signer = of(signer).iter().copied().filter(own);
-        let about_device = of(device).iter().copied();
-        let about_device = about_device.filter(move |n| claims || own(n));
-        genesis
-            .into_iter()
-            .chain(about_signer)
-            .chain(about_device)
-            .filter(move |&n| past.contains(n))
-    }
-
-    /// Brings `counts` up to date for whatever [`Ops::check`] asks about
-    /// removal `node`, as its signer saw it, and leaves out what it doesn't
-    /// ask about (spike 16: a long chain used to be judged from its start
-    /// for every removal in it).
-    fn judge_for(&self, graph: &CausalGraph, node: usize, counts: &mut [bool], views: &mut Views) {
-        let past = graph.past(node);
-        let mut wanted: Vec<usize> = Vec::new();
-        // Not a recursion: a chain can be longer than the stack is deep.
-        let mut open = vec![node];
-        while let Some(n) = open.pop() {
-            for m in self.leans_on(graph, n) {
-                if views.asked[m] != node && !views.same(graph, m, past) {
-                    views.asked[m] = node;
-                    wanted.push(m);
-                    open.push(m);
-                }
-            }
-        }
-        // Lower indices are parents: in order.
-        wanted.sort_unstable();
-        self.judge(graph, &wanted, Some(past), counts);
-        for m in wanted {
-            let turns_on = match views.last[m].take() {
-                Some((on, _)) => on,
-                None => self.turns_on(graph, m, views),
-            };
-            views.last[m] = Some((turns_on, node));
-        }
-    }
-
-    /// The removals the answer for `node` can turn on: those of its signer
-    /// that happened meanwhile, and the same for all it leans on.
-    fn turns_on(&self, graph: &CausalGraph, node: usize, views: &Views) -> Rc<[usize]> {
-        let mut all: Vec<usize> = self.meanwhile(graph, node).collect();
-        let mut from: Option<Rc<[usize]>> = None;
-        for d in self.leans_on(graph, node) {
-            if let Some((on, _)) = &views.last[d]
-                && !on.is_empty()
-                && !from.as_ref().is_some_and(|f| Rc::ptr_eq(f, on))
-            {
-                all.extend(on.iter());
-                from.get_or_insert_with(|| on.clone());
-            }
-        }
-        all.sort_unstable();
-        all.dedup();
-        // A chain usually hands on the same ones: keep them once.
-        from.filter(|f| **f == *all).unwrap_or_else(|| all.into())
-    }
-
-    /// The identities whose chains can depend on each other, because they
-    /// name the same device key: usually each one by itself. Per group, its
-    /// ops in index order (parents first).
-    fn groups(&self) -> Vec<Vec<usize>> {
-        let ids: Vec<&IdentityId> = self.by_identity.keys().collect();
-        let place: HashMap<&IdentityId, usize> =
-            ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-        let mut group: Vec<usize> = (0..ids.len()).collect();
-        fn root(group: &mut [usize], mut i: usize) -> usize {
-            while group[i] != i {
-                group[i] = group[group[i]];
-                i = group[i];
-            }
-            i
-        }
-        for nodes in self.adds.keys().chain(self.named.keys()).map(|k| {
-            let named = at(&self.named, k).iter();
-            at(&self.adds, k).iter().chain(named)
-        }) {
-            let mut first = None;
-            for op in nodes.filter_map(|&n| self.get(n)) {
-                let Some(&i) = place.get(&op.identity()) else {
-                    continue;
-                };
-                let r = root(&mut group, i);
-                let f = *first.get_or_insert(r);
-                let f = root(&mut group, f);
-                group[r] = f;
-            }
-        }
-        let mut out: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (i, id) in ids.iter().enumerate() {
-            let r = root(&mut group, i);
-            out.entry(r).or_default().extend(&self.by_identity[*id]);
-        }
-        out.into_values()
-            .map(|mut nodes| {
-                nodes.sort_unstable();
-                nodes
-            })
-            .collect()
-    }
-}
-
 impl Identities {
     /// Resolves every identity chain in a membership log. `entries[i]` must
     /// be the entry at index `i` of `graph`.
     pub fn resolve(graph: &CausalGraph, entries: &[SignedEntry]) -> Identities {
+        let mut out = Identities::default();
+        out.extend(graph, entries);
+        out
+    }
+
+    /// The same with the entries that came in since. Gives what
+    /// [`Identities::resolve`] would; only what can't change is kept.
+    /// Returns whether what is said about any entry that was here before
+    /// can be another one now.
+    pub fn extend(&mut self, graph: &CausalGraph, entries: &[SignedEntry]) -> bool {
+        let before = self.ops.len();
+        (before..entries.len()).for_each(|n| self.all.insert(n));
+        if !self.read(graph, entries) {
+            self.labels.resize(entries.len(), None);
+            return false;
+        }
+        self.judge_all(graph);
+        // A removal or a recovery can touch what somebody else signed.
+        (before..entries.len()).any(|n| {
+            let op = self.ops.get(n);
+            matches!(op, Some(IdOp::Remove { .. } | IdOp::Recover { .. }))
+        })
+    }
+
+    /// The chains as somebody has them who holds only `set`, a causal
+    /// closure: what [`Identities::resolve`] gives for just those entries,
+    /// at the same places. What an entry's own past says needn't be worked
+    /// out again. (Not to be extended.)
+    pub fn within(&self, graph: &CausalGraph, entries: &[SignedEntry], set: &BitSet) -> Identities {
+        let mut out = Identities {
+            ops: self.ops.clone(),
+            recs: self.recs.clone(),
+            all: set.clone(),
+            settled: self.settled.clone(),
+            ..Identities::default()
+        };
+        out.read(graph, entries);
+        out.judge_all(graph);
+        out
+    }
+
+    /// Reads the entries that came in since, and says if any is about a
+    /// chain.
+    fn read(&mut self, graph: &CausalGraph, entries: &[SignedEntry]) -> bool {
         debug_assert_eq!(graph.len(), entries.len());
-        let mut ops = Ops::new(entries);
-        let mut labels: Vec<Option<Label<IdReason>>> = ops
-            .ops
-            .iter()
-            .map(|op| match op {
-                Some(Err(r)) => Some(Label::Out(r.clone())),
+        let before = self.ops.len();
+        let mut news = false;
+        for (n, entry) in entries.iter().enumerate().skip(before) {
+            let op = parse_op(entry);
+            news |= op.is_some();
+            let recovers = match &op {
+                Some(Ok(op @ IdOp::Recover { .. })) => Some(op.identity()),
                 _ => None,
-            })
-            .collect();
+            };
+            self.ops.push(op);
+            // 0. Recoveries, by their own past (spike 17).
+            let void = recovers.and_then(|id| self.recs.add(graph, &mut self.ops, id, n).err());
+            self.settled.push(void.map(Err));
+        }
+        if news {
+            self.recs.grew();
+        }
+        news
+    }
+
+    /// Works out the label of everything in `all`.
+    fn judge_all(&mut self, graph: &CausalGraph) {
+        let (ops, recs, len) = (&self.ops, &self.recs, self.ops.len());
         let label = |v: Result<(), IdReason>| match v {
             Ok(()) => Label::In,
             Err(r) => Label::Out(r),
         };
-        // 0. Recoveries, by their own past (spike 17).
-        let recs = Recs::find(graph, &ops, &mut labels);
-        ops.codes = recs.codes(&ops);
-        let mut all = BitSet::default();
-        (0..entries.len()).for_each(|n| all.insert(n));
-        // Which ops count. For removals that is settled once and for all;
-        // for the others it is worked out anew for each view that matters.
-        let mut counts = vec![false; entries.len()];
-        let mut views = Views::new(entries.len());
-        for mut nodes in ops.groups() {
-            let anew = |n: &usize| ops.get(*n).is_some_and(|op| recs.any(&op.identity()));
-            if nodes.iter().any(anew) {
-                let verdicts = Anew::new(graph, &ops, &recs, &nodes).resolve(&all);
-                for (n, verdict) in verdicts {
-                    counts[n] = verdict.is_ok();
-                    labels[n] = Some(label(verdict));
+        let bad = |op: &Parsed| match op {
+            Some(Err(r)) => Some(Label::Out(r.clone())),
+            _ => None,
+        };
+        let here = |n: &usize| self.all.contains(*n);
+        let all = ops.parsed().iter().enumerate();
+        let mut labels: Vec<Option<Label<IdReason>>> =
+            all.map(|(n, op)| bad(op).filter(|_| here(&n))).collect();
+        // Which ops count, and which removals do. For those that is settled
+        // once and for all, unless a recovery came later.
+        let (mut counts, mut gone) = (BitSet::default(), BitSet::default());
+        let (groups, rest) = ops.groups(&self.all, |id| recs.any(id, &self.all));
+        for nodes in &groups {
+            let group = Anew::new(graph, ops, recs, nodes);
+            for (n, verdict) in group.resolve(&self.all, &mut self.settled) {
+                put(&mut counts, n, verdict.is_ok());
+                if ops.is_removal(n) {
+                    put(&mut gone, n, verdict.is_ok());
                 }
-            } else {
-                // Nobody here started anew: what is left of recoveries only
-                // replaces a code, and touches no device.
-                nodes.retain(|&n| !matches!(ops.get(n), Some(IdOp::Recover { .. })));
-                // 1. Removals, each as its own signer saw things. An index
-                //    is only used to visit parents first.
-                for &n in &nodes {
-                    if !matches!(ops.get(n), Some(IdOp::Remove { .. })) {
-                        continue;
-                    }
-                    ops.judge_for(graph, n, &mut counts, &mut views);
-                    let verdict = ops.check(graph, &|i| counts[i], n);
-                    counts[n] = verdict.is_ok();
-                    labels[n] = Some(label(verdict));
-                }
-                // 2. The rest, knowing everything.
-                for (n, verdict) in ops.judge(graph, &nodes, None, &mut counts) {
-                    labels[n] = Some(label(verdict));
-                }
-            }
-            // 3. A removal whose signer was removed meanwhile stands all
-            //    the same, and says so.
-            for &n in &nodes {
-                if matches!(ops.get(n), Some(IdOp::Remove { .. }))
-                    && counts[n]
-                    && ops.meanwhile(graph, n).any(|r| counts[r])
-                {
-                    labels[n] = Some(Label::Contested);
-                }
+                labels[n] = Some(label(verdict));
             }
         }
-        for r in ops.by_identity.keys().flat_map(|id| recs.of(id)) {
-            labels[r.node].get_or_insert(Label::In);
+        // Nobody else started anew: what is left of recoveries only
+        // replaces a code, and touches no device.
+        let recovers = |n: &usize| matches!(ops.get(*n), Some(IdOp::Recover { .. }));
+        let rest: Vec<usize> = rest.into_iter().filter(|n| !recovers(n)).collect();
+        // 1. Removals, each as its own signer saw things. An index is only
+        //    used to visit parents first.
+        let mut views = None;
+        for n in rest.iter().copied().filter(|&n| ops.is_removal(n)) {
+            if self.settled[n].is_none() {
+                let views = views.get_or_insert_with(|| Views::new(len));
+                ops.judge_for(graph, n, &gone, &mut counts, views);
+                self.settled[n] = Some(ops.check(graph, &counts, n));
+            }
+            let verdict = self.settled[n].clone().unwrap_or(Ok(()));
+            put(&mut counts, n, verdict.is_ok());
+            put(&mut gone, n, verdict.is_ok());
+            labels[n] = Some(label(verdict));
+        }
+        // 2. The rest, knowing everything.
+        ops.judge(graph, rest.iter().copied(), &gone, &mut counts, |n, v| {
+            labels[n] = Some(label(v));
+        });
+        // 3. A removal whose signer was removed meanwhile stands all the
+        //    same, and says so.
+        for n in gone.iter() {
+            if ops.meanwhile(graph, n, &gone).is_some() {
+                labels[n] = Some(Label::Contested);
+            }
+        }
+        for n in recs.nodes().iter().filter(here) {
+            labels[n].get_or_insert(Label::In);
+        }
+        for n in ops.recoveries().filter(here) {
+            if let Some(Err(e)) = &self.settled[n] {
+                labels[n] = Some(Label::Out(e.clone()));
+            }
         }
         // The same code, used twice without knowing: both count.
-        for id in ops.by_identity.keys() {
-            for (a, b) in recs.twice(graph, id) {
-                for n in [a, b] {
-                    if labels[n] == Some(Label::In) {
-                        labels[n] = Some(Label::Contested);
-                    }
-                }
+        for n in recs.twice(graph, &self.all) {
+            if labels[n] == Some(Label::In) {
+                labels[n] = Some(Label::Contested);
             }
         }
-        Identities {
-            ops,
-            recs,
-            all,
-            labels,
-        }
+        let count = |n: &usize| labels[*n].as_ref().is_some_and(Label::is_effective);
+        self.counts = (0..len).filter(count).collect();
+        self.labels = labels;
     }
 
     /// The label of an identity-chain entry (`None` for other kinds). A
@@ -738,14 +445,14 @@ impl Identities {
 
     /// True if the entry at `node` is an effective identity-chain entry.
     pub fn is_effective(&self, node: usize) -> bool {
-        self.label(node).is_some_and(Label::is_effective)
+        self.counts.contains(node)
     }
 
     /// True if `identity` has an effective genesis inside `set`.
-    pub fn exists_in(&self, graph: &CausalGraph, identity: &IdentityId, set: &BitSet) -> bool {
+    pub fn exists_in(&self, graph: &CausalGraph, identity: &IdentityId, set: &impl Nodes) -> bool {
         graph
             .idx(identity)
-            .is_some_and(|g| set.contains(g) && self.is_effective(g) && self.is_genesis(g))
+            .is_some_and(|g| set.has(g) && self.is_effective(g) && self.is_genesis(g))
     }
 
     fn is_genesis(&self, node: usize) -> bool {
@@ -772,15 +479,16 @@ impl Identities {
 
     /// Was `device` a current device of `identity` given the chain entries
     /// in `set` (a causal closure)?
-    pub fn device_valid_in(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
-        let counts = |n: usize| self.is_effective(n);
-        if !self.recs.any(identity) {
-            let (added, removed) = self.ops.device_state(&counts, identity, device, set);
-            return added && !removed;
-        }
+    pub fn device_valid_in(
+        &self,
+        graph: &CausalGraph,
+        identity: &IdentityId,
+        device: &PublicKey,
+        set: &impl Nodes,
+    ) -> bool {
         let last = self.recs.last(identity, set);
-        let here = |n: usize| set.contains(n);
-        recovery::current(&self.ops, &last, (identity, device), set, &counts, here)
+        let who = (identity, device);
+        recovery::current((graph, &self.ops), &last, who, set, &self.counts, None)
     }
 
     /// The recoveries of `identity` in `set` that start its devices anew
@@ -833,7 +541,7 @@ impl Identities {
 
     /// True if a recovery of `identity` that counts was signed with `key`.
     pub fn recovery_key_used(&self, identity: &IdentityId, key: &PublicKey) -> bool {
-        self.recs.of(identity).iter().any(|r| r.key == *key)
+        self.recs.used(identity, key)
     }
 
     /// **Was device `device` valid in identity `identity` at these chain
@@ -846,11 +554,16 @@ impl Identities {
         device: &PublicKey,
         heads: &[EntryId],
     ) -> bool {
-        self.device_valid_in(identity, device, &graph.closure_of_ids(heads))
+        self.device_valid_in(graph, identity, device, &graph.closure_of_ids(heads))
     }
 
     /// Current devices of `identity` within `set`, sorted.
-    pub fn devices_in(&self, identity: &IdentityId, set: &BitSet) -> Vec<PublicKey> {
+    pub fn devices_in(
+        &self,
+        graph: &CausalGraph,
+        identity: &IdentityId,
+        set: &BitSet,
+    ) -> Vec<PublicKey> {
         let mut out: Vec<PublicKey> = Vec::new();
         for &n in self
             .ops
@@ -875,7 +588,7 @@ impl Identities {
         }
         out.sort();
         out.dedup();
-        out.retain(|d| self.device_valid_in(identity, d, set));
+        out.retain(|d| self.device_valid_in(graph, identity, d, set));
         out
     }
 
@@ -884,11 +597,22 @@ impl Identities {
     /// signed. What a recovery leaves standing is another question
     /// ([`Identities::stands`]).
     pub fn removals(&self, identity: &IdentityId, device: &PublicKey) -> Vec<usize> {
-        at(&self.ops.removes, &(*identity, *device))
-            .iter()
-            .copied()
-            .filter(|&n| self.is_effective(n))
-            .collect()
+        let all = self.ops.removes(identity, device);
+        let all = all.map_or(&[][..], NodeList::nodes).iter().copied();
+        all.filter(|&n| self.is_effective(n)).collect()
+    }
+
+    /// True if one of [`Identities::removals`] neither saw the entry at
+    /// `node` nor was seen by it.
+    pub fn removed_meanwhile(
+        &self,
+        graph: &CausalGraph,
+        identity: &IdentityId,
+        device: &PublicKey,
+        node: usize,
+    ) -> bool {
+        let all = self.ops.removes(identity, device);
+        all.is_some_and(|r| r.apart(graph, node, &self.counts).is_some())
     }
 
     /// Everything that put `device` out of `identity` (node indices): its
@@ -906,7 +630,7 @@ impl Identities {
             all.filter(|r| r.devices.is_some() && self.is_effective(r.node))
         };
         let brought: Vec<usize> = recs()
-            .filter(|r| r.brought(&self.ops, device))
+            .filter(|r| r.brought(graph, &self.ops, (identity, device)))
             .map(|r| r.node)
             .collect();
         let puts_out = |n: &usize| !brought.iter().any(|&b| graph.concurrent(b, *n));
@@ -941,29 +665,89 @@ impl Identities {
     /// recovery, not because a device removed it (spike 17).
     pub fn put_out_by_recovery(
         &self,
+        graph: &CausalGraph,
         identity: &IdentityId,
         device: &PublicKey,
         set: &BitSet,
     ) -> bool {
         let last = self.recs.last(identity, set);
+        let brought = |r: &recovery::Rec| r.brought(graph, &self.ops, (identity, device));
         !last.is_empty()
-            && self.device_gone(identity, device, set)
-            && !last.iter().any(|r| r.brought(&self.ops, device))
+            && self.device_gone(graph, identity, device, set)
+            && !last.iter().any(|r| brought(r))
     }
 
     /// True if somebody added `device` to `identity`, and it isn't a current
     /// device all the same: it was removed, or the device that added it was
     /// removed at that moment (spike 15). False for a device nobody added.
-    pub fn device_gone(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
-        self.is_named(identity, device, set) && !self.device_valid_in(identity, device, set)
+    pub fn device_gone(
+        &self,
+        graph: &CausalGraph,
+        identity: &IdentityId,
+        device: &PublicKey,
+        set: &BitSet,
+    ) -> bool {
+        self.names(identity, device, set) && !self.device_valid_in(graph, identity, device, set)
     }
 
-    /// True if some entry in `set` says that `device` belongs to `identity`,
-    /// whether that counts or not. Unlike everything else here, entries
-    /// outside `set` don't change the answer.
-    pub fn is_named(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
+    /// Whether something in `set` says that `device` is one of `identity`'s,
+    /// counting or not.
+    pub fn names(&self, identity: &IdentityId, device: &PublicKey, set: &BitSet) -> bool {
         let mut claims = self.ops.claims(device);
         claims.any(|(n, who)| set.contains(n) && who == *identity)
+    }
+
+    /// Whether `device` was one of `identity`'s for whoever has seen `set`
+    /// and no more, if that is plain from what is known now. `None` if it has
+    /// to be worked out ([`Identities::stood`]): after a recovery, or if an
+    /// addition may have stopped counting. (One can also start to count, if
+    /// somebody else had claimed the key first and that claim falls. That
+    /// gives a device a word that it didn't have, and takes none away.)
+    pub fn stood_in(
+        &self,
+        graph: &CausalGraph,
+        identity: &IdentityId,
+        device: &PublicKey,
+        set: &BitSet,
+    ) -> Option<bool> {
+        if !self.names(identity, device, set) {
+            return Some(false);
+        }
+        if self.recs.of(identity).iter().any(|r| r.devices.is_some()) {
+            return None;
+        }
+        if self.device_valid_in(graph, identity, device, set) {
+            return Some(true);
+        }
+        let removals = self.removals(identity, device);
+        let gone = removals.iter().any(|n| set.contains(*n));
+        gone.then_some(false)
+    }
+
+    /// The same, worked out from the chain entries in `set` alone: those of
+    /// `identity`, and of whoever shares a key with it. What arrives later
+    /// never changes that.
+    pub fn stood(
+        &self,
+        graph: &CausalGraph,
+        identity: &IdentityId,
+        device: &PublicKey,
+        set: &BitSet,
+    ) -> bool {
+        let (groups, _) = self.ops.groups(set, |id| id == identity);
+        // What its own past says about a removal is known for all that are
+        // here, so nothing is added to this.
+        let mut settled = self.settled.clone();
+        let mut counts = BitSet::default();
+        for nodes in &groups {
+            let group = Anew::new(graph, &self.ops, &self.recs, nodes);
+            for (n, verdict) in group.resolve(set, &mut settled) {
+                put(&mut counts, n, verdict.is_ok());
+            }
+        }
+        let last = self.recs.last(identity, set);
+        let (who, ops) = ((identity, device), &self.ops);
+        recovery::current((graph, ops), &last, who, set, &counts, None)
     }
 
     /// Every identity with an effective genesis, sorted.
