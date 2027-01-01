@@ -178,6 +178,7 @@ describe('files that were not sent', () => {
 
   it('are asked about before the window closes, and staying is the default', async () => {
     const { backend, box, screen, fireEvent, waitFor, within } = await start();
+    await backend.handle('stop_hosting', { community: backend.order[0] }); // (A host is asked about that first.)
     await fireEvent.paste(box, { clipboardData: { files: [pdf(), pdf('b.pdf')], types: ['Files'] } });
     await waitFor(() => expect(backend.unsent).toBe(true));
     backend.closing();
@@ -195,6 +196,7 @@ describe('files that were not sent', () => {
 
   it('once sent or taken out, closing asks nothing', async () => {
     const { backend, box, screen, fireEvent, waitFor } = await start();
+    await backend.handle('stop_hosting', { community: backend.order[0] });
     await fireEvent.paste(box, { clipboardData: { files: [pdf()], types: ['Files'] } });
     await waitFor(() => expect(backend.unsent).toBe(true));
     await fireEvent.click(await screen.findByRole('button', { name: /Remove plan\.pdf/ }));

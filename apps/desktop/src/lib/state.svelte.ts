@@ -1640,8 +1640,21 @@ export class AppState {
       // At once: the save above waits a moment, and Pooch may be gone.
       await api.setPrefs($state.snapshot(this.prefs));
       if (choice === 'keep') await api.hideWindow();
-      else if (this.unsent.length) this.show({ kind: 'closing' });
-      else await api.closeWindow();
+      else await this.closeNow();
+    } catch (e) {
+      this.error(e);
+    }
+  }
+
+  /** Closes Pooch, unless files in a message box would be lost: then that
+   * is asked first. */
+  async closeNow() {
+    if (this.unsent.length) {
+      this.show({ kind: 'closing' });
+      return;
+    }
+    try {
+      await api.closeWindow();
     } catch (e) {
       this.error(e);
     }
@@ -2018,7 +2031,10 @@ export class AppState {
         }
         // (As above: this tells Rust that the question is on screen.)
         void api.setUnsent(this.unsent.length > 0).catch(() => undefined);
-        this.show({ kind: 'on-close' });
+        // Without a tray only a host is asked, and hosting may have just
+        // stopped.
+        if (!this.tray && !this.hostedNow().length) void this.closeNow();
+        else this.show({ kind: 'on-close' });
         return;
       case 'open':
         void this.openPlace(e.place);

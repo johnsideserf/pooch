@@ -3,8 +3,9 @@
 //!
 //! The window is only ever hidden while an icon exists to bring it back.
 //! There is none on Linux: many desktops show no such icons, the library
-//! can't tell, and it panics where a system library is missing. X closes
-//! there, as before.
+//! can't tell, and it panics where a system library is missing. Closing the
+//! window closes Pooch there. Whoever hosts is asked first, each time
+//! ([`Backend::press_x`]).
 //!
 //! What X does is the person's choice ([`Choice`]). It is kept with the
 //! app's settings, which belong to the window; this side reads it.

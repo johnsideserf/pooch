@@ -569,9 +569,25 @@ fn search_and_kept_files_over_ipc() {
     ok(&w, "set_unsent", json!({"unsent": false}));
     assert!(!backend.ask_before_closing());
 
-    // X, with an icon in the tray: asked until it is chosen.
+    // No icon in the tray (Linux). This used to close at once; but where the
+    // window manager closes windows with a shortcut, that took a community
+    // offline without a word. So a host is asked, each time.
     use pooch_desktop::tray::Press;
-    assert_eq!(backend.press_x(false), Press::Close, "no icon: X closes");
+    assert_eq!(backend.press_x(false), Press::Asked, "it hosts");
+    ok(&w, "set_unsent", json!({"unsent": false}));
+    assert_eq!(backend.press_x(false), Press::Asked, "asks each time");
+    assert_eq!(
+        backend.press_x(false),
+        Press::Close,
+        "a window that hangs can still be closed"
+    );
+    ok(&w, "set_unsent", json!({"unsent": false}));
+    ok(&w, "stop_hosting", json!({"community": id}));
+    assert_eq!(backend.press_x(false), Press::Close, "hosts nothing");
+    ok(&w, "start_hosting", json!({"community": id}));
+    ok(&w, "set_unsent", json!({"unsent": false}));
+
+    // X, with an icon in the tray: asked until it is chosen.
     assert_eq!(backend.press_x(true), Press::Asked);
     ok(&w, "set_unsent", json!({"unsent": false}));
     assert_eq!(backend.press_x(true), Press::Asked, "asks each time");

@@ -91,13 +91,46 @@ test('files that were not sent are asked about when Pooch really closes', async 
   expect(await state(page)).toMatchObject({ closed: false, hidden: false });
 });
 
-test('without an icon in the tray, X closes and Settings offers nothing else', async ({ page }) => {
+test('without an icon in the tray, closing asks only while this computer hosts', async ({ page }) => {
   await openSeeded(page);
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByRole('radiogroup', { name: 'Theme' })).toBeVisible();
   await expect(page.getByRole('radiogroup', { name: 'When you close the window' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
   await pressX(page);
-  expect(await state(page)).toMatchObject({ closed: true, hidden: false });
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(q.getByText('You host Pack on this computer.')).toBeVisible();
+  // Nothing that isn't there is offered.
+  await expect(q.getByText(/clock|minimi|background|Settings/i)).toHaveCount(0);
+  await expect(q.getByRole('button', { name: 'Keep it open' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(q).toHaveCount(0);
+  expect(await state(page)).toEqual({ closed: false, hidden: false, choice: undefined });
+  // Each time: this isn't a setting.
+  await pressX(page);
+  await q.getByRole('button', { name: 'Close Pooch' }).click();
+  await expect.poll(() => state(page)).toEqual({ closed: true, hidden: false, choice: undefined });
+});
+
+test('without an icon in the tray, and hosting nothing, X just closes', async ({ page }) => {
+  await openSeeded(page);
+  await page.evaluate(() => window.__poochMock!.handle('stop_hosting', { community: window.__poochMock!.order[0] }));
+  await expect(page.getByText('Not hosting right now')).toBeVisible();
+  await pressX(page);
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
+test('a host with files that were not sent is asked about both', async ({ page }) => {
+  await openSeeded(page);
+  await addFile(page);
+  await pressX(page);
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await q.getByRole('button', { name: 'Close Pooch' }).click();
+  await expect(q.getByText(/added a file/)).toBeVisible();
+  expect((await state(page)).closed).toBe(false);
+  await q.getByRole('button', { name: 'Close anyway' }).click();
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
 });
 
 test('before there is a community, X just closes', async ({ page }) => {
@@ -119,5 +152,13 @@ for (const theme of ['dark', 'light'] as const) {
     const group = page.getByRole('radiogroup', { name: 'When you close the window' });
     await group.scrollIntoViewIfNeeded();
     await page.screenshot({ path: `${DIR}on-close-settings-${theme}.png` });
+  });
+
+  test(`screens without a tray, ${theme}`, async ({ page }) => {
+    await page.clock.setSystemTime(new Date(2026, 11, 21, 20, 12));
+    await openSeeded(page, `/?theme=${theme}`);
+    await pressX(page);
+    await expect(page.getByRole('dialog', { name: 'Close Pooch?' })).toBeVisible();
+    await page.screenshot({ path: `${DIR}on-close-hosting-${theme}.png` });
   });
 }

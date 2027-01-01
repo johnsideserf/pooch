@@ -2643,9 +2643,10 @@ export class MockBackend {
     this.emit({ kind: 'resync', community: c.info.id });
   }
 
-  /** Someone presses the window's close button (as tray.rs decides). */
+  /** Someone presses the window's close button (as `press_x` decides). */
   closing() {
-    const choice = this.tray ? this.prefs.onClose : 'close';
+    const hosts = [...this.communities.values()].some((c) => c.hosting.running || c.hosting.starting);
+    const choice = this.tray ? this.prefs.onClose : hosts ? undefined : 'close';
     if (choice === 'keep') this.hidden = true;
     else if (!choice) this.emit({ kind: 'ask_close' });
     else this.quit();

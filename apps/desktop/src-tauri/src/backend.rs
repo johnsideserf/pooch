@@ -81,8 +81,9 @@ pub enum UiEvent {
     /// Someone closes the window while a message box holds files that
     /// weren't sent: ask them (spike 11).
     Closing,
-    /// Someone presses X for the first time: ask whether to keep running
-    /// in the background.
+    /// Someone closes the window, and has to be asked first: whether to keep
+    /// running in the background or, where there is no tray, whether to take
+    /// the community they host offline.
     AskClose,
     /// Someone clicked a notification: show what it was about (spike 13).
     Open {
@@ -356,11 +357,17 @@ impl Backend {
         self.ask_with(false)
     }
 
-    /// Someone pressed X. `tray`: there is an icon in the tray
-    /// to bring the window back.
+    /// Someone closes the window, with its X or through the desktop (a
+    /// tiling one has no X). `tray`: there is an icon in the tray to bring
+    /// the window back. Without one, whoever hosts from here is asked, each
+    /// time: a shortcut that closes windows would take the community offline
+    /// without a word. It can't hold up the end of a session: that takes the
+    /// display away or ends the process, and neither comes through here.
     pub fn press_x(&self, tray: bool) -> Press {
         let choice = if tray {
             crate::tray::choice(&self.prefs())
+        } else if self.hosts_something() {
+            Choice::Ask
         } else {
             Choice::Close
         };
@@ -604,6 +611,12 @@ impl Backend {
                 Err(e)
             }
         }
+    }
+
+    /// Whether this computer serves a community now, or is about to. (If the
+    /// list is in use, perhaps: the window knows, and closes if not.)
+    fn hosts_something(&self) -> bool {
+        !self.starting().is_empty() || self.hosts.try_lock().map_or(true, |h| !h.is_empty())
     }
 
     fn starting(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
