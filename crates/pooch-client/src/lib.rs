@@ -279,6 +279,7 @@ impl Client {
                 tunnel_requested: false,
                 mapping_wait: None,
                 lan: None,
+                public_address: None,
             },
         )
         .await?;
@@ -494,6 +495,14 @@ impl Host {
                 max_total: limits.max_total,
             })
             .await?)
+    }
+
+    /// Enters the public address after opening both ports in the router by
+    /// hand, or forgets it (`None`). Links name it from now on, and members
+    /// who are connected are told. Nobody here can check it.
+    pub async fn set_public_address(&self, address: Option<&str>) -> Result<(), ClientError> {
+        let ip = address.map(pooch_core::reach::public_address).transpose()?;
+        Ok(self.running.set_public_address(ip).await?)
     }
 
     /// A new invite link.

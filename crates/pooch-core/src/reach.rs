@@ -18,6 +18,7 @@
 //! every case is tested without a router. [`Router`] is the only part that
 //! talks to the network.
 
+use crate::error::CoreError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::time::Duration;
@@ -48,11 +49,17 @@ pub struct LadderInput {
     pub backup_relay: Option<String>,
     /// `--tunnel` was asked for.
     pub tunnel_requested: bool,
+    /// The public address the host entered, after opening both ports in the
+    /// router by hand.
+    pub public_address: Option<Ipv4Addr>,
 }
 
 /// Which case applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Case {
+    /// The host opened the ports by hand and entered this public address.
+    /// Nobody here can check either.
+    Entered(Ipv4Addr),
     /// Bound to this machine only.
     Loopback,
     /// This machine has a public address.
@@ -93,6 +100,8 @@ pub struct ReachReport {
     pub relay_port: u16,
     /// The port of our connections (UDP), on this computer.
     pub quic_port: u16,
+    /// The public address the host entered, whether or not it counts now.
+    pub entered: Option<Ipv4Addr>,
 }
 
 impl ReachReport {
@@ -104,6 +113,9 @@ impl ReachReport {
     /// A short, plain description for the console and `doctor`.
     pub fn summary(&self) -> String {
         match &self.case {
+            Case::Entered(ip) => format!(
+                "Invite links lead to {ip}, the public address you entered. Pooch can't check from here whether it is right and your router lets people in."
+            ),
             Case::Loopback => "Only this computer can connect (local test mode).".into(),
             Case::PublicIp(ip) => format!("Reachable from the internet at {ip}."),
             Case::Mapped {
@@ -131,9 +143,11 @@ impl ReachReport {
                 Some("Let Pooch ask your router by starting without --no-port-mapping.")
             }
             Case::LanOnly(_) if self.router_silent() => Some(
-                "Your router gave no answer. UPnP may be off in its settings, or a firewall on this computer kept the answer out.",
+                "Your router gave no answer. UPnP may be off in its settings, or a firewall on this computer kept the answer out. Or open both ports in the router by hand, and start with --public-address <your public address>.",
             ),
-            Case::LanOnly(_) => Some("Turn on UPnP in your router's settings."),
+            Case::LanOnly(_) => Some(
+                "Turn on UPnP in your router's settings. Or open both ports in it by hand, and start with --public-address <your public address>.",
+            ),
             _ => None,
         }
     }
@@ -165,6 +179,24 @@ pub fn is_public(ip: Ipv4Addr) -> bool {
         || (o[0] == 198 && (o[1] & 0xFE) == 18))
 }
 
+/// The public address a host types in, as their router or provider names it.
+pub fn public_address(text: &str) -> Result<Ipv4Addr, CoreError> {
+    let Ok(ip) = text.trim().parse::<Ipv4Addr>() else {
+        return Err(CoreError::Cannot(
+            "That isn't an address Pooch can use.".into(),
+            "Enter the public IPv4 address only: four numbers with dots, such as 81.2.3.4. Your router's settings show it. Names, ports and IPv6 addresses don't work here.",
+        ));
+    };
+    // (From 224 on they are for other things.)
+    if !is_public(ip) || ip.octets()[0] >= 224 || ip.octets()[0] == 0 {
+        return Err(CoreError::Cannot(
+            format!("{ip} isn't a public address: it works only on your own network, if at all."),
+            "Look in your router's settings for its address on the internet. If that one begins with 10, 100.64 to 100.127, 172.16 to 172.31 or 192.168, your provider has another router in front, and opening ports can't help.",
+        ));
+    }
+    Ok(ip)
+}
+
 /// Decides the case and the invite addresses.
 pub fn decide(input: &LadderInput, relay_port: u16, quic_port: u16) -> ReachReport {
     let url = |ip: IpAddr, port: u16| format!("http://{}", SocketAddr::new(ip, port));
@@ -176,6 +208,7 @@ pub fn decide(input: &LadderInput, relay_port: u16, quic_port: u16) -> ReachRepo
         tunnel_requested: input.tunnel_requested,
         relay_port,
         quic_port,
+        entered: input.public_address,
     };
     if input.loopback_only {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -195,6 +228,24 @@ pub fn decide(input: &LadderInput, relay_port: u16, quic_port: u16) -> ReachRepo
     };
     if let Some(ip) = input.lan_ip.filter(|ip| is_public(*ip)) {
         report.case = Case::PublicIp(ip);
+        add_lan(&mut report);
+        return report;
+    }
+    // The router's own word counts more than what somebody typed once: it
+    // knows its address now.
+    let opened_all = input.mapping.as_ref().is_some_and(|m| {
+        m.udp.is_some_and(|u| {
+            is_public(*u.ip())
+                && (m.tcp.is_some_and(|t| t.ip() == u.ip())
+                    || input.public_address != Some(*u.ip()))
+        })
+    });
+    if let Some(ip) = input.public_address.filter(|_| !opened_all) {
+        report.case = Case::Entered(ip);
+        report.invite_relays.push(url(ip.into(), relay_port));
+        report
+            .invite_direct
+            .push(SocketAddr::new(ip.into(), quic_port));
         add_lan(&mut report);
         return report;
     }
@@ -358,6 +409,81 @@ mod tests {
 
     fn lan() -> Option<Ipv4Addr> {
         Some(Ipv4Addr::new(192, 168, 1, 20))
+    }
+
+    /// The ports were opened by hand, and the address entered.
+    #[test]
+    fn an_entered_address_counts_where_the_router_says_nothing_better() {
+        let mine = Ipv4Addr::new(81, 2, 3, 4);
+        let with = |mapping: Option<MappingResult>, lan_ip| {
+            decide(
+                &LadderInput {
+                    lan_ip,
+                    mapping,
+                    public_address: Some(mine),
+                    ..Default::default()
+                },
+                4433,
+                4434,
+            )
+        };
+        let at = |ip: [u8; 4], port| Some(SocketAddrV4::new(ip.into(), port));
+        let silent = MappingResult::default();
+        let second_router = MappingResult {
+            udp: at([100, 70, 0, 1], 4434),
+            ..MappingResult::default()
+        };
+        let partly = MappingResult {
+            udp: at([81, 2, 3, 4], 4434),
+            ..MappingResult::default()
+        };
+        for m in [None, Some(silent), Some(second_router), Some(partly)] {
+            let r = with(m.clone(), lan());
+            assert_eq!(r.case, Case::Entered(mine), "{m:?}");
+            assert_eq!(
+                r.invite_relays,
+                ["http://81.2.3.4:4433", "http://192.168.1.20:4433"]
+            );
+            assert_eq!(r.invite_direct[0].to_string(), "81.2.3.4:4434");
+            assert_eq!(r.invite_direct.len(), 2);
+            assert!(r.summary().contains("can't check"), "{}", r.summary());
+        }
+        // The router knows better: it opened the ports, at its address now.
+        let moved = MappingResult {
+            udp: at([81, 9, 9, 9], 50001),
+            tcp: at([81, 9, 9, 9], 50002),
+            ..MappingResult::default()
+        };
+        let r = with(Some(moved), lan());
+        assert!(matches!(r.case, Case::Mapped { .. }));
+        assert!(!r.invite_relays.iter().any(|u| u.contains("81.2.3.4")));
+        let r = with(None, Some(Ipv4Addr::new(203, 0, 114, 7)));
+        assert!(matches!(r.case, Case::PublicIp(_)));
+    }
+
+    #[test]
+    fn only_a_public_address_can_be_entered() {
+        assert_eq!(
+            public_address(" 81.2.3.4 ").unwrap(),
+            Ipv4Addr::new(81, 2, 3, 4)
+        );
+        for no in [
+            "192.168.1.20",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "240.0.0.1",
+            "81.2.3.4:4433",
+            "2001:db8::1",
+            "home.example.org",
+            "",
+        ] {
+            assert!(public_address(no).is_err(), "{no}");
+        }
+        let e = public_address("192.168.1.20").unwrap_err().to_string();
+        assert!(e.contains("only on your own network"), "{e}");
     }
 
     #[test]

@@ -59,6 +59,32 @@ for (const theme of ['dark', 'light']) {
   });
 }
 
+test('a host enters the public address after opening the ports by hand', async ({ page }) => {
+  await openSeeded(page);
+  const dlg = await openPanel(page, 'Pack');
+  // The router did it: nothing to enter.
+  await expect(dlg.getByText('Hosting on this computer')).toBeVisible();
+  await expect(dlg.getByLabel('Public address')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    const m = window.__poochMock!;
+    m.setReach(m.order[0], { case: 'same_network_only', summary: 'Only people on your network.', outside_can_join: false });
+  });
+  await openPanel(page, 'Pack');
+  const field = dlg.getByLabel('Public address');
+  await expect(dlg.getByText(/Pooch can't check whether it works from outside/)).toBeVisible();
+  await field.fill('192.168.1.20');
+  await field.press('Enter');
+  await expect(page.getByText(/isn't a public address/)).toBeVisible();
+  await field.fill('81.2.3.4');
+  await dlg.getByRole('button', { name: 'Save' }).first().click();
+  await expect(dlg.getByText(/Invite links lead to 81\.2\.3\.4/)).toBeVisible();
+  await page.screenshot({ path: `${DIR}connection-address-dark.png` });
+  await dlg.getByRole('button', { name: 'Remove' }).click();
+  await expect(dlg.getByText(/Only people on your own network can join/)).toBeVisible();
+  await expect(field).toHaveValue('');
+});
+
 // The host has a new address: somebody who is in pastes a new link.
 test('a new link for a community you are in only brings its address', async ({ page }) => {
   await openSeeded(page);

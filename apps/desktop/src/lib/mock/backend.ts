@@ -1265,6 +1265,23 @@ export class MockBackend {
         c.limits = { max_file: Number(a.maxFile), max_total: Number(a.maxTotal) };
         return null;
       }
+      case 'set_public_address': {
+        const c = this.c(a.community);
+        if (!c.hosting.running || !c.hosting.reach) throw fail('app.not_host', "This community isn't hosted on this computer.", '');
+        const ip = a.address as string | null;
+        if (ip?.startsWith('192.168.')) {
+          throw fail('input.cannot', `${ip} isn't a public address: it works only on your own network, if at all.`, "Look in your router's settings.");
+        }
+        c.hosting = {
+          ...c.hosting,
+          reach: this.withPorts(
+            ip
+              ? { case: 'address_entered', summary: `Invite links lead to ${ip}, the public address you entered.`, outside_can_join: true, public_address: ip }
+              : { case: 'same_network_only', summary: 'Only people on your own network can join right now.', outside_can_join: false },
+          ),
+        };
+        return null;
+      }
       // ---- Spike 10 ----
       case 'remove_member': {
         const c = this.c(a.community);

@@ -660,6 +660,7 @@ export interface DeviceNews {
 export type ReachCase =
   | 'this_computer'
   | 'internet'
+  | 'address_entered'
   | 'router_opened'
   | 'router_partly'
   | 'double_nat'
@@ -674,6 +675,8 @@ export interface HostReach {
   ports?: HostPorts | null;
   /** The router was asked, and nothing answered. */
   router_silent?: boolean;
+  /** The public address the host entered, whether or not it counts now. */
+  public_address?: string | null;
 }
 
 export interface HostPorts {

@@ -1474,6 +1474,18 @@ export class AppState {
     }
   }
 
+  /** The public address of a host who opened the ports by hand. */
+  async setPublicAddress(cid: string, address: string | null): Promise<boolean> {
+    try {
+      await api.setPublicAddress(cid, address);
+      await this.refreshOnline(cid);
+      return true;
+    } catch (e) {
+      this.error(e);
+      return false;
+    }
+  }
+
   async edit(cid: string, chid: string, target: MessageRef, text: string): Promise<boolean> {
     try {
       this.applyEntry(cid, await api.edit(cid, chid, target, text));

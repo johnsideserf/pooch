@@ -122,6 +122,10 @@ pub struct HostConfig {
     pub backup_relay: Option<String>,
     /// Try UPnP / NAT-PMP / PCP on the local router (ladder step 1).
     pub port_mapping: bool,
+    /// The public IPv4 address the host entered, after opening both ports in
+    /// the router by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_address: Option<std::net::Ipv4Addr>,
     /// Limits on files (spike 9).
     #[serde(default)]
     pub files: crate::files::FileLimits,

@@ -681,6 +681,13 @@ impl Backend {
         Ok(h.set_file_limits(limits).await?)
     }
 
+    /// Changes the public address of a community hosted here.
+    pub async fn set_public_address(&self, id: &str, address: Option<&str>) -> Result<(), UiError> {
+        let hosts = self.hosts.lock().await;
+        let h = hosts.get(id).ok_or_else(UiError::not_hosting)?;
+        Ok(h.set_public_address(address).await?)
+    }
+
     // ---- Files (spike 9) ----
 
     /// Starts attaching a file of `size` bytes, unless it is too big for

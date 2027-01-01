@@ -107,15 +107,17 @@ export function reachAction(r: HostReach): string {
     case 'internet':
     case 'router_opened':
       return 'People can join from anywhere with an invite link.';
+    case 'address_entered':
+      return "If people outside can't connect, look in your router's settings: its internet address must be this one, and both ports must lead to this computer.";
     case 'router_partly':
-      return "Most people can join. If someone can't, open the TCP port below in your router by hand.";
+      return "Most people can join. If someone can't, open the TCP port below in your router by hand, and enter your public address.";
     case 'double_nat':
       return 'Ask your internet provider for a public IPv4 address of your own. Until then, only people on your network can join.';
     case 'backup_server':
       return 'People join through your backup server.';
     case 'same_network_only':
       return r.router_silent
-        ? "Your router gave no answer. UPnP may be off in its settings, or a firewall on this computer kept the answer out. Look at both, then switch hosting off and on again."
-        : "Turn on UPnP in your router's settings, then switch hosting off and on again.";
+        ? "Your router gave no answer. UPnP may be off in its settings, or a firewall on this computer kept the answer out. Look at both, then switch hosting off and on again. Or open the ports by hand."
+        : "Turn on UPnP in your router's settings, then switch hosting off and on again. Or open the ports by hand.";
   }
 }

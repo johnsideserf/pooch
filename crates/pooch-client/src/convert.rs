@@ -616,6 +616,7 @@ pub(crate) fn host_reach(r: &pooch_core::reach::ReachReport) -> HostReach {
     let case = match &r.case {
         Case::Loopback => ReachCase::ThisComputer,
         Case::PublicIp(_) => ReachCase::Internet,
+        Case::Entered(_) => ReachCase::AddressEntered,
         Case::Mapped {
             relay_mapped: true, ..
         } => ReachCase::RouterOpened,
@@ -630,6 +631,7 @@ pub(crate) fn host_reach(r: &pooch_core::reach::ReachReport) -> HostReach {
         outside_can_join: matches!(
             case,
             ReachCase::Internet
+                | ReachCase::AddressEntered
                 | ReachCase::RouterOpened
                 | ReachCase::RouterPartly
                 | ReachCase::BackupServer
@@ -645,6 +647,7 @@ pub(crate) fn host_reach(r: &pooch_core::reach::ReachReport) -> HostReach {
             }
         }),
         router_silent: r.router_silent(),
+        public_address: r.entered.map(|ip| ip.to_string()),
     }
 }
 

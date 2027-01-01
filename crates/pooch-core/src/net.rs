@@ -708,6 +708,9 @@ pub struct HostStart {
     /// This computer's address on its network, for tests that change it;
     /// otherwise the system is asked.
     pub lan: Option<watch::Receiver<Ipv4Addr>>,
+    /// Keeps this public address for the community from now on
+    /// (`Some(None)`: none).
+    pub public_address: Option<Option<Ipv4Addr>>,
 }
 
 /// Where this server is, looked at again and again: a home's address
@@ -720,6 +723,7 @@ struct Whereabouts {
     router: Option<Router>,
     backup_relay: Option<String>,
     tunnel_requested: bool,
+    public_address: Option<Ipv4Addr>,
     lan: Option<watch::Receiver<Ipv4Addr>>,
     lan_ip: Option<Ipv4Addr>,
 }
@@ -748,6 +752,7 @@ impl Whereabouts {
                 mapping: self.router.as_mut().map(Router::now),
                 backup_relay: self.backup_relay.clone(),
                 tunnel_requested: self.tunnel_requested,
+                public_address: self.public_address,
             },
             self.relay_port,
             self.quic_port,
@@ -801,6 +806,13 @@ pub enum HostCmd {
         /// The new limits.
         limits: FileLimits,
         /// Where to answer.
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    /// Change the public address the host entered.
+    SetPublicAddress {
+        /// The new one, or none.
+        ip: Option<Ipv4Addr>,
+        /// Where to answer, once it counts.
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
 }
@@ -886,6 +898,19 @@ impl RunningHost {
             .map_err(|_| CoreError::Network("the host stopped".into()))?
     }
 
+    /// Changes the public address that links name and members are told, for
+    /// a host who opened both ports in the router by hand. Kept for the next
+    /// start. Check it with [`crate::reach::public_address`] first.
+    pub async fn set_public_address(&self, ip: Option<Ipv4Addr>) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(HostCmd::SetPublicAddress { ip, reply: tx })
+            .await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?
+    }
+
     /// Stops the host and waits for it to finish.
     pub async fn stop(mut self) -> Result<(), CoreError> {
         if let Some(s) = self.stop.take() {
@@ -909,6 +934,10 @@ impl RunningHost {
 /// background task.
 pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, CoreError> {
     let (mut profile, store) = Profile::open(dir)?;
+    if let (Some(ip), Some(h)) = (opts.public_address, profile.config.host.as_mut()) {
+        h.public_address = ip;
+        profile.save_config()?;
+    }
     let host = profile
         .config
         .host
@@ -936,6 +965,7 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
         router: None,
         backup_relay: host.backup_relay.clone(),
         tunnel_requested: opts.tunnel_requested,
+        public_address: host.public_address,
         lan: opts.lan,
         lan_ip: None,
     };
@@ -1028,6 +1058,7 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
     let (reach_tx, reach_rx) = watch::channel(reach);
     let task = tokio::spawn(async move {
         let mut next_look = tokio::time::Instant::now() + LOOK_EVERY;
+        let mut entered: Vec<oneshot::Sender<Result<(), CoreError>>> = Vec::new();
         let mut relay_members = RelayMembers::default();
         let mut next_tick = tokio::time::Instant::now();
         let start = Instant::now();
@@ -1069,6 +1100,18 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                     Some(HostCmd::SetFileLimits { limits, reply }) => {
                         let _ = reply.send(core.set_file_limits(limits));
                     }
+                    Some(HostCmd::SetPublicAddress { ip, reply }) => {
+                        match core.settings(|h| h.public_address = ip) {
+                            Ok(()) => {
+                                at.public_address = ip;
+                                next_look = tokio::time::Instant::now();
+                                entered.push(reply);
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                    }
                     None => {}
                 },
                 _ = tokio::time::sleep_until(next_look) => {
@@ -1077,6 +1120,7 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                     let moved = {
                         let was = reach_tx.borrow();
                         was.case != now.case
+                            || was.entered != now.entered
                             || was.invite_relays != now.invite_relays
                             || was.invite_direct != now.invite_direct
                     };
@@ -1098,6 +1142,9 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                         core.set_dials(vec![TransportDial::Iroh(dial)]);
                         let _ = ev_tx.send(HostEvent::Moved { to: now.summary() });
                         reach_tx.send_replace(now);
+                    }
+                    for reply in entered.drain(..) {
+                        let _ = reply.send(Ok(()));
                     }
                 }
                 _ = tokio::time::sleep_until(next_tick) => {

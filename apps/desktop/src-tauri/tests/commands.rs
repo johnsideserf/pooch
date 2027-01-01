@@ -308,6 +308,20 @@ fn files_over_ipc_and_the_picture_scheme() {
             .filter(|e| e["code"] == "file.too_big")
     });
 
+    // The public address, after opening the ports by hand.
+    let enter = |a: serde_json::Value| json!({"community": id, "address": a});
+    for no in ["192.168.1.20", "home.example.org"] {
+        refused(&w, "set_public_address", enter(json!(no)), "input.cannot");
+    }
+    let kept = || {
+        let st = ok(&w, "hosting_status", json!({"community": id}));
+        st["hosting"]["reach"]["public_address"].clone()
+    };
+    ok(&w, "set_public_address", enter(json!("81.2.3.4")));
+    assert_eq!(kept(), "81.2.3.4");
+    ok(&w, "set_public_address", enter(json!(null)));
+    assert_eq!(kept(), json!(null));
+
     // A picture and a document.
     let png = picture();
     let (a, check) = attach(&w, id, "../my cat.png", &png);

@@ -304,9 +304,14 @@ struct HostArgs {
     /// Don't ask the router to open the way in.
     #[arg(long)]
     no_port_mapping: bool,
-    /// A member-run backup relay (from `pooch relay`).
+    /// A member-run backup relay (from `pooch relay`). Only for a new
+    /// community.
     #[arg(long)]
     backup_relay: Option<String>,
+    /// Your public IPv4 address, after you opened both ports in the router
+    /// by hand ("none" to forget it; kept for next time).
+    #[arg(long, value_name = "ADDRESS")]
+    public_address: Option<String>,
     /// Ask for a tunnel (not built yet; explains the options).
     #[arg(long)]
     tunnel: bool,
@@ -1188,6 +1193,11 @@ fn first_link(link: &str) {
 }
 
 async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
+    let public_address = match a.public_address.as_deref() {
+        None => None,
+        Some(t) if t.trim().eq_ignore_ascii_case("none") => Some(None),
+        Some(t) => Some(Some(pooch_core::reach::public_address(t)?)),
+    };
     let host_dir = match existing_host(ctx)? {
         Some(d) => d,
         None => {
@@ -1223,6 +1233,7 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
             tunnel_requested: a.tunnel,
             mapping_wait: None,
             lan: None,
+            public_address,
         },
     )
     .await?;

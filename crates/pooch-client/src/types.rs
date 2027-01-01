@@ -1114,6 +1114,9 @@ pub enum ReachCase {
     ThisComputer,
     /// This computer has a public address.
     Internet,
+    /// The host opened the ports by hand and entered a public address,
+    /// which nobody here can check.
+    AddressEntered,
     /// The router opened the ports.
     RouterOpened,
     /// The router opened one port but not the other.
@@ -1141,6 +1144,10 @@ pub struct HostReach {
     /// The router was asked, and nothing answered.
     #[serde(default)]
     pub router_silent: bool,
+    /// The public address the host entered by hand, whether or not it is
+    /// the one that counts now.
+    #[serde(default)]
+    pub public_address: Option<String>,
 }
 
 /// The ports people come in by, and the firewall in front of them.

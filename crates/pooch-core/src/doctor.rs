@@ -312,6 +312,7 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
                 mapping: mapping.clone(),
                 backup_relay: h.backup_relay.clone(),
                 tunnel_requested: opts.tunnel,
+                public_address: h.public_address,
             },
             h.relay_port,
             h.quic_port,
@@ -329,6 +330,7 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
         facts.reach = Some(match report.case {
             Case::Loopback => ReachFacts::Loopback,
             Case::PublicIp(ip) => ReachFacts::PublicIp(ip.to_string()),
+            Case::Entered(ip) => ReachFacts::Entered(ip.to_string()),
             Case::Mapped {
                 external,
                 relay_mapped,

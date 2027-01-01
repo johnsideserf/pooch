@@ -228,6 +228,8 @@ pub enum ReachFacts {
     Loopback,
     /// This computer has a public address.
     PublicIp(String),
+    /// The host opened the ports by hand and entered this address.
+    Entered(String),
     /// The router forwarded the ports.
     Mapped {
         /// The public address.
@@ -707,6 +709,15 @@ fn reach_findings(
             ActionKind::LeaveTestMode,
             "Run `pooch host` without --local to let others join.",
         ),
+        ReachFacts::Entered(ip) => f(
+            "reach.entered",
+            Level::Note,
+            format!("Invite links lead to {ip}, the public address you entered. Pooch can't check whether it is still yours and your router lets people in."),
+        )
+        .act(
+            ActionKind::OpenPorts,
+            "If people outside can't connect, look in your router's settings: its internet address must be this one, and both ports below must lead to this computer.",
+        ),
         ReachFacts::PublicIp(ip) => f(
             "reach.public",
             Level::Ok,
@@ -735,7 +746,7 @@ fn reach_findings(
         )
         .act(
             ActionKind::OpenPorts,
-            "If somebody can't connect, open the TCP port named below in your router by hand.",
+            "If somebody can't connect, open the TCP port named below in your router by hand, and start with `pooch host --public-address <your public address>`.",
         ),
         ReachFacts::DoubleNat(_) => f(
             "reach.double_nat",
@@ -758,7 +769,7 @@ fn reach_findings(
         )
         .act(
             ActionKind::EnableRouterMapping,
-            "UPnP may be off in the router's settings, or a firewall on this computer kept the answer out. Look at both, then start hosting again.",
+            "UPnP may be off in the router's settings, or a firewall on this computer kept the answer out. Or open both ports below in the router by hand, and start with `pooch host --public-address <your public address>`.",
         ),
         ReachFacts::LanOnly => f(
             "reach.lan_only",
@@ -767,7 +778,7 @@ fn reach_findings(
         )
         .act(
             ActionKind::EnableRouterMapping,
-            "Turn on UPnP in your router's settings, then start hosting again.",
+            "Turn on UPnP in your router's settings. Or open both ports below in it by hand, and start with `pooch host --public-address <your public address>`.",
         ),
     };
     let mut finding = finding;

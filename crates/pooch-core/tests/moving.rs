@@ -12,6 +12,7 @@ use pooch_core::CoreError;
 use pooch_core::net::{HostStart, JoinAs, RunningHost, Session, join, start_host};
 use pooch_core::places::Place;
 use pooch_core::profile::{ProfileConfig, Settings, read_config};
+use pooch_core::reach::Case;
 use pooch_core::setup::{HostSetup, create_community};
 use pooch_invite::{Invite, TransportDial};
 use pooch_store::paths;
@@ -159,6 +160,66 @@ async fn a_new_link_brings_a_member_back_and_only_its_address_counts() {
     assert!(s.was_in);
     s.close().await;
     host.stop().await.unwrap();
+}
+
+/// The ports were opened in the router by hand. (127.0.0.4 stands for the
+/// router's public address; nothing leaves this computer.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entered_address_goes_into_links_and_to_connected_members() {
+    let public = Ipv4Addr::new(127, 0, 0, 4);
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (host, _at) = host(a.path()).await;
+    let mut s = enter(b.path(), &host.link).await.unwrap();
+
+    host.set_public_address(Some(public)).await.unwrap();
+    assert_eq!(host.reach.borrow().case, Case::Entered(public));
+    s.wait(WAIT, "the entered address", |c| {
+        let now = &c.profile().config.server;
+        now.direct.iter().any(|d| d.starts_with("127.0.0.4:"))
+            && now.relays[0].starts_with("http://127.0.0.4:")
+            // And the one at home, for whoever is there.
+            && now.direct.iter().any(|d| d.starts_with("127.0.0.2:"))
+    })
+    .await
+    .unwrap();
+
+    // Somebody outside has nothing but that address.
+    let link = host.create_invite(600, None).await.unwrap();
+    let mut i = Invite::from_link(&link).unwrap();
+    for t in &mut i.transports {
+        if let TransportDial::Iroh(d) = t {
+            d.relays.retain(|r| r.contains("127.0.0.4"));
+            d.direct.retain(|d| d.ip() == public);
+            assert_eq!((d.relays.len(), d.direct.len()), (1, 1));
+        }
+    }
+    enter(c.path(), &i.to_link()).await.unwrap().close().await;
+
+    // It is kept for the next start, until it is taken out.
+    let host_dir = host_dir(a.path());
+    host.stop().await.unwrap();
+    let (host, _at) = start(&host_dir).await;
+    assert_eq!(host.reach.borrow().case, Case::Entered(public));
+    host.set_public_address(None).await.unwrap();
+    assert_eq!(host.reach.borrow().case, Case::LanOnly(Some(FIRST)));
+    s.wait(WAIT, "the address at home only", |c| {
+        c.profile().config.server.direct.len() == 1
+    })
+    .await
+    .unwrap();
+    s.close().await;
+    host.stop().await.unwrap();
+}
+
+fn host_dir(data: &Path) -> PathBuf {
+    let communities = std::fs::read_dir(data.join("communities")).unwrap();
+    let all: Vec<_> = communities.map(|e| e.unwrap().path()).collect();
+    assert_eq!(all.len(), 1);
+    all[0].join("host")
 }
 
 /// Anybody can write a link for a community whose name they know.
