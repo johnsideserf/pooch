@@ -6,6 +6,9 @@ use pooch_wire::codec::Enc;
 
 use super::format::give;
 use super::kinds::{group, message, shown, write};
+use super::lasting::links;
+use pooch_wire::body::{Body, DeviceChange};
+
 use super::*;
 use crate::member::MemberCore;
 use crate::recovery::Recovery;
@@ -148,6 +151,40 @@ fn a_group_message_reaches_somebody_who_recovered() {
         .unwrap();
     let v = c.nodes["alice"].core.private_view_of(&talk, ALL_OF_IT);
     assert_eq!(v.messages.last().unwrap().state, Some(PrivateState::Sent));
+}
+
+/// Bob has only a device that never signed in. Carl has the message, and
+/// still it isn't called sent: Bob can't get it yet.
+#[test]
+fn it_isnt_sent_while_somebody_has_no_device_for_it() {
+    let (_d, mut c, talk) = group(528);
+    links(&mut c, "bob", 88..89);
+    let (id, by) = (c.identity("bob").unwrap(), key(&c, "bob"));
+    for (seq, who) in [(950, "bob2"), (951, "bob")] {
+        let device = device(&c, who);
+        let body = Body::DeviceRemove(DeviceChange { device });
+        let store = c.nodes["bob"].core.store();
+        let (on, community) = (store.membership().heads(), store.community());
+        let now = crate::entries::now_ms();
+        let e = crate::entries::entry_on(on, community, &by, id, seq, &body, now);
+        c.node("bob").unwrap().core.receive_unanchored(e.bytes());
+        steps(&mut c, 100);
+    }
+    let core = &c.nodes["alice"].core;
+    assert_eq!(core.store().membership().devices_of(&id).len(), 1);
+    assert_eq!(core.private_view_of(&talk, ALL_OF_IT).not_yet, [id]);
+    write(&mut c, "alice", &talk, message("see you at eight"));
+    c.run_until(3000, |c| {
+        shown(c, "carl", &talk).last().unwrap() == "see you at eight"
+    })
+    .unwrap();
+    steps(&mut c, 200);
+    let v = c.nodes["alice"].core.private_view_of(&talk, ALL_OF_IT);
+    let state = v.messages.last().unwrap().state.clone();
+    let Some(PrivateState::Sending(Some(why))) = state else {
+        panic!("{state:?}");
+    };
+    assert!(why.contains("haven't signed in"), "{why}");
 }
 
 // ---------------------------------------------------------------------
@@ -712,6 +749,8 @@ fn what_cant_be_told_isnt_called_sent() {
         states(&c, "alice", "bob")[..],
         [PrivateState::NotSent(_)]
     ));
+    let would = c.nodes["alice"].core.private_would_forget(&id);
+    assert_eq!(would, Forgotten::OnItsWay { to_others: true }, "or may be");
 }
 
 // ---------------------------------------------------------------------

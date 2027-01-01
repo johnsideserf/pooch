@@ -778,6 +778,12 @@ impl HostCore {
         }
     }
 
+    /// What the server signed last (tests).
+    #[cfg(test)]
+    pub(crate) fn last_statement(&self) -> Option<&pooch_wire::statement::HeadsStatement> {
+        self.node.last_statement()
+    }
+
     /// Whether the mailbox takes nothing until a statement is signed (tests).
     #[cfg(test)]
     pub(crate) fn mail_is_unstated(&self) -> bool {

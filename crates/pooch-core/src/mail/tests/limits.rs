@@ -463,10 +463,24 @@ fn a_root_is_stated_in_a_quiet_community() {
     let core = &mut c.node("carl").unwrap().core;
     core.remove_device(&carl2, OnPurpose::default()).unwrap();
     steps(&mut c, 300);
+    // The first start has something else to say, and the root goes with it.
+    let said = |c: &MemCommunity| {
+        let s = c.host.last_statement().unwrap();
+        (s.seq, s.logs.clone())
+    };
+    let mut all = Vec::new();
+    for _ in 0..2 {
+        c.restart_host().unwrap();
+        steps(&mut c, 300);
+        all.push(said(&c));
+    }
+    assert_eq!(all[0], all[1], "nothing else is new");
+    let (seq, logs) = all.remove(0);
     c.host.release_lock();
     std::fs::write(&path, before).unwrap();
     c.restart_host().unwrap();
     steps(&mut c, 100);
+    assert_eq!(said(&c), (seq + 1, logs), "only the root is");
     assert!(!c.host.mail_is_unstated());
 }
 

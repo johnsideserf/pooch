@@ -868,7 +868,7 @@ fn an_unsent_change_goes_with_its_message() {
 }
 
 /// Gives `who` devices that never sign in.
-fn links(c: &mut MemCommunity, who: &str, seeds: std::ops::Range<u8>) -> Vec<PublicKey> {
+pub(super) fn links(c: &mut MemCommunity, who: &str, seeds: std::ops::Range<u8>) -> Vec<PublicKey> {
     let id = c.identity(who).unwrap();
     let mut out = Vec::new();
     for (n, seed) in seeds.enumerate() {
