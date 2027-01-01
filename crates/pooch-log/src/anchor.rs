@@ -836,6 +836,13 @@ impl Book {
         here.any(|i| i == id).then_some(s)
     }
 
+    /// The statements of `device` with the number `n`, but for those that are
+    /// set aside.
+    pub(crate) fn numbered(&self, device: &PublicKey, n: u64) -> impl Iterator<Item = &Hash> {
+        let of = self.chains.iter().filter(|(c, _)| c.1 == *device);
+        of.filter_map(move |(_, seqs)| seqs.get(&n)).flatten()
+    }
+
     /// Sets `s` aside until the membership entry `on` is here. Of each signer
     /// only the last [`WINDOW`] are, and no more than there is room for:
     /// whoever has the others will offer them again. (Not so what this device
@@ -2077,10 +2084,12 @@ impl CommunityStore {
     pub fn step_after(&self, last: &HeadsStatement) -> Option<Hash> {
         let community = self.community();
         let heads = last.heads_of(&community);
+        // The one before it may not be kept. Then the last one at which
+        // somebody was put out does as well: it names that.
         let before = last.prev.and_then(|p| self.statement(&p));
+        let before = before.or_else(|| self.statement(&last.step?));
         let before = before.map_or(&[][..], |b| b.heads_of(&community));
-        // If `prev` isn't kept, nothing had changed since.
-        if last.prev.is_some() && (before.is_empty() || before == heads) {
+        if before == heads {
             return last.step;
         }
         let view = self.membership();

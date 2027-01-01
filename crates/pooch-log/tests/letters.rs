@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use pooch_crypto::SigningKey;
-use pooch_log::{Letter, Standing, StatementAdded};
+use pooch_log::{Letter, Standing, StatementAdded, StatementLimits};
 use pooch_wire::body::*;
 use pooch_wire::statement::{HeadsStatement, LogHeads};
 use pooch_wire::{EntryId, Hash};
@@ -350,4 +350,61 @@ fn a_judgement_is_the_same_whenever_it_is_asked_for() {
     std::mem::swap(&mut w.store, &mut taken_back);
     w.ban(&owner, &alice, &[ch]);
     assert_eq!(of(&w, ban), Standing::Counts);
+}
+
+/// The server's statement on the removal was too long to be kept here. It
+/// said something, and nobody knows what: the letter waits. It isn't refused
+/// for what is missing here, and no later word takes the place of that one.
+#[test]
+fn a_word_that_couldnt_be_kept_leaves_a_letter_waiting() {
+    let mut t = theft();
+    let server = dup(&t.server);
+    let (first, gone) = (t.before, t.removed);
+    t.w.store.limit_statements(StatementLimits {
+        longest: 2_000,
+        ..StatementLimits::default()
+    });
+    let s1 = t.states(&server, 1, None, None, first, other(1));
+    let logs = (0..60).map(|n| LogHeads {
+        log: if n == 0 {
+            t.w.community
+        } else {
+            other(100 + n)
+        },
+        heads: vec![if n == 0 { gone } else { other(n) }],
+    });
+    let (c, at) = (t.w.community, (2, Some(s1.id()), None));
+    let long = HeadsStatement::sign_with_mail(&server.key, c, server.id, at, ROOT, logs.collect());
+    t.w.store.add_statement(long);
+    assert_eq!(t.phones(gone, Some(ROOT)), Standing::Waits);
+    assert_eq!(t.phones(gone, Some(other(9))), Standing::Waits);
+    // What needs no word isn't held up.
+    assert_eq!(t.phones(first, None), Standing::Counts);
+}
+
+/// The one before the last statement had to go. What that one says about
+/// its `step` still leads past it to the last removal, and the next one
+/// names it.
+#[test]
+fn a_step_is_found_without_the_statement_before() {
+    let mut t = theft();
+    let (server, owner) = (dup(&t.server), dup(&t.owner));
+    let tablet = owner.device(77);
+    let has = t.w.add_device(&owner, &tablet, &[t.removed]);
+    let later = t.w.remove_device(&owner, &tablet, &[has]);
+    let s1 = t.states(&server, 1, None, None, t.removed, other(1));
+    let c = t.w.community;
+    let list = |head| {
+        vec![LogHeads {
+            log: c,
+            heads: vec![head],
+        }]
+    };
+    let at = (2, Some(s1.id()), Some(s1.id()));
+    let s2 = HeadsStatement::sign_with_mail(&server.key, c, server.id, at, other(2), list(has));
+    // (It never comes here, as if it had been let go of.)
+    let s3 = t.states(&server, 3, Some(&s2), Some(&s1), later, ROOT);
+    assert_eq!(t.w.store.step_after(&s3), Some(s3.id()));
+    t.w.store.add_statement(s2);
+    assert_eq!(t.w.store.step_after(&s3), Some(s3.id()));
 }

@@ -141,8 +141,7 @@ impl CommunityStore {
     /// Whether a statement here contradicts that `device` signed `id` with
     /// the number `n`: another one has that number.
     pub fn told_otherwise(&self, device: &PublicKey, n: u64, id: &Hash) -> bool {
-        let mut all = self.statements();
-        all.any(|s| s.device == *device && s.seq == n && s.id() != *id)
+        self.book().numbered(device, n).any(|s| s != id)
     }
 
     /// Whether an envelope of the tree with `root` waited at the server
