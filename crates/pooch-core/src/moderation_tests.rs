@@ -951,7 +951,7 @@ fn what_founding_did_with_the_server_cant_be_undone() {
     };
     let mut about = owner.my_changes();
     about.retain(|(c, _)| of_server(&c.id));
-    assert_eq!(about.len(), 2, "added, and made an admin: {about:?}");
+    assert_eq!(about.len(), 1, "added, and given no role: {about:?}");
     let len = owner.store().len();
     for (c, undo) in about {
         let Undo::NotYou(why) = &undo else {
@@ -1431,14 +1431,8 @@ fn the_moderation_log_says_who_did_what_to_whom() {
         (owner, mo, role(Role::Member, Role::Mod)),
         (owner, ann, role(Role::Member, Role::Admin)),
     ];
-    // The server becoming an admin when the community was made isn't
-    // something anyone did to a person.
-    let server = t.core("ann").server_identity().unwrap();
-    let mut got: Vec<_> = log
-        .iter()
-        .filter(|l| l.target != server)
-        .map(|l| (l.by, l.target, l.what))
-        .collect();
+    // Nothing about the server: founding gives it no role.
+    let mut got: Vec<_> = log.iter().map(|l| (l.by, l.target, l.what)).collect();
     got.sort_by_key(|x| format!("{x:?}"));
     want.sort_by_key(|x| format!("{x:?}"));
     assert_eq!(got, want);

@@ -12,22 +12,29 @@ pub(crate) fn listing(servers: &[&Who]) -> Body {
 /// can't put themselves there.
 #[test]
 fn only_the_owner_changes_the_server_list() {
-    let (mut log, owner, alice, bob, _carol, head) = community();
-    let first = log.write(&owner, listing(&[&alice]), &[head]);
-    let by_admin = log.write(&bob, listing(&[&bob]), &[first]);
+    let (mut log, owner, alice, bob, carol, head) = community();
+    let dave = log.identity(40, &[head]);
+    let on = log.add(&owner, &dave, &[dave.id]);
+    let first = log.write(&owner, listing(&[&carol]), &[on]);
+    let by_admin = log.write(&bob, listing(&[&dave]), &[first]);
     let view = log.view();
     assert_eq!(invalid(view.verdict(&by_admin)), Reason::InsufficientRank);
-    assert_eq!(view.state().servers, [alice.id]);
+    assert_eq!(view.state().servers, [carol.id]);
     // No server takes it either, and no app signs one.
     let e = log.entries.last().expect("there");
     assert!(!view.counted_when_signed(e));
-    let body = listing(&[&bob]);
+    let body = listing(&[&dave]);
     assert!(view.check_new(&bob.id, &bob.key.public(), &body).is_err());
     // The owner can put another one there at any time.
-    let second = log.write(&owner, listing(&[&bob, &alice]), &[by_admin]);
+    let second = log.write(&owner, listing(&[&dave, &carol]), &[by_admin]);
     let view = log.view();
     assert_eq!(view.verdict(&second), Some(Verdict::Valid));
-    assert_eq!(view.state().servers, [bob.id, alice.id]);
+    assert_eq!(view.state().servers, [dave.id, carol.id]);
+    // But nobody who has a rank.
+    let ranked = log.write(&owner, listing(&[&dave, &alice]), &[second]);
+    let view = log.view();
+    assert_eq!(invalid(view.verdict(&ranked)), Reason::ServerRank);
+    assert_eq!(view.state().servers, [dave.id, carol.id]);
 }
 
 /// What an honest server (Alice here) leaves to the owner: whatever says if

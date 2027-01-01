@@ -27,7 +27,7 @@ Reports against the current `main` are the useful ones. Most of all we want to k
 
 These are open, so you don't need to report them. A better attack than the one described is still worth a report.
 
-- Whoever runs the host can read all channels, and can ban, promote and add people in the server's name. They can also hold messages back, or show different people different histories, and no app warns about that yet.
+- Whoever runs the host can read all channels, and can let in made-up people in the server's name. They can also hold messages back, or show different people different histories, and no app warns about that yet.
 - Every member's device holds names, roles, who is in which direct message or restricted channel, and who wrote where and when. It also holds the encrypted messages of places its owner isn't in, and can't open them. The host has the same.
 - Keys, drafts and waiting messages are in unencrypted files that only the user's own account may open. On Windows that rests on the default rights of the folder.
 - An admin with a modified app can sign a ban of another admin as if it were old. What that admin did since then doesn't count until the owner repairs it: their channels, the roles they gave, whom they banned, and whose ban they lifted. The rules allow the repair, but no app offers it yet.

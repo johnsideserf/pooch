@@ -15,8 +15,8 @@
 //! ```
 //!
 //! - `Join` proves the invite secret with a MAC over the transcript (see
-//!   `pooch-invite`); the host then signs `member_add` with its admin
-//!   device.
+//!   `pooch-invite`); the host then signs `member_add`, which it may for
+//!   being on the server list.
 //! - `DeviceAuth` signs the transcript with a device key that is valid in
 //!   the identity's chain now; agents and new devices use it too.
 //! - `Join` carries the joiner's MLS KeyPackage as a signed `key_package`

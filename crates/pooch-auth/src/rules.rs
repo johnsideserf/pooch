@@ -9,7 +9,7 @@
 //!
 //! | kind             | who may                                   | target rules                                   |
 //! |------------------|-------------------------------------------|------------------------------------------------|
-//! | `member_add`     | mod+                                      | identity exists, not a member, not banned      |
+//! | `member_add`     | mod+, or a server on the list             | identity exists, not a member, not banned      |
 //! | `role_set`       | admin+, rank ≥ target's and ≥ new role    | member; not owner; agents stay `member`        |
 //! | `ban`            | mod+, rank ≥ target's (if they have one)  | identity exists, not banned; not owner or self |
 //! | `member_remove`  | mod+, rank ≥ target's                     | member; not owner; not self                    |
@@ -18,7 +18,7 @@
 //! | `channel_set`    | admin+                                    | channel exists; sets name and/or topic         |
 //! | `agent_cert`     | any member                                | identity's genesis says `agent_of` = author    |
 //! | `agent_cap`      | admin+                                    | identity is an agent                           |
-//! | `server_list`    | the owner                                 | every listed identity is a member              |
+//! | `server_list`    | the owner                                 | every listed identity is a plain member        |
 //! | `channel_members`| admin+                                    | channel exists; listed identities exist        |
 //! | `dm_open`        | any member                                | ≥ 2 members, author among them, all members    |
 //!
@@ -45,10 +45,14 @@
 //! While a member has a ban or removal **pending owner review**, only the
 //! owner may ban, remove, unban or set the role of that member.
 //!
-//! No rule here protects the community's own server (spike 10): no app
-//! puts it out by accident, and an honest server takes that only from the
-//! owner, but a compromised server must stay removable. See
-//! `docs/poc/spike-10.md`.
+//! **Servers.** A server is an ordinary member whom the owner put on the
+//! server list. For that it may let people in, and nothing else here. What
+//! says whether it is in, or as what (`member_add`, `member_remove`, `ban`,
+//! `unban`, `role_set`), counts only from the owner, whatever date or place
+//! in the log it has, unless the list came after it and has seen it. And it
+//! never has a rank. That is settled before any permission is looked at
+//! ([`crate::resolver`]), so nobody can wait for it or tie it into a knot.
+//! The owner can always put out a server that somebody has taken over.
 //!
 //! Every kind except `agent_cert` is an **authority** entry, subject to
 //! strong removal. Every membership entry, `agent_cert` included, is subject
@@ -216,6 +220,12 @@ pub struct Facts {
     /// A ban of someone who wasn't a member where it was written (spike
     /// 10). If it ends up held for the owner, that must not let them in.
     pub was_out: bool,
+    /// A `member_add` by a server on the list, which has no rank for it. It
+    /// weighs as much as an admin's against other entries: a ban or a removal
+    /// beats it whoever signed that, but a moderator who dates a ban back to
+    /// before somebody was let in puts out nobody above them. And if another
+    /// entry from the same time gives the person a role, they have that.
+    pub let_in: bool,
     /// The effect.
     pub effect: Effect,
 }
@@ -251,6 +261,12 @@ pub enum Reason {
     OwnerImmune,
     /// Nobody can set the owner role in spike 1.
     CannotGrantOwner,
+    /// It is about somebody whom the owner put on the server list: whether
+    /// they are in, and as what, is the owner's to say and nobody else's.
+    OnlyTheOwner,
+    /// A server has no rank: nobody gives one to somebody on the server list,
+    /// and nobody with one is put there.
+    ServerRank,
     /// An actor cannot ban themselves.
     SelfTarget,
     /// The target has a ban pending owner review; only the owner may act.
@@ -329,6 +345,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
         target,
         removal_of,
         was_out: false,
+        let_in: false,
         effect,
     };
     let need = |min: Role| {
@@ -354,7 +371,11 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
 
     match input.body {
         Body::MemberAdd(b) => {
-            need(Role::Mod)?;
+            // A server on the list lets people in, without any rank.
+            let server = rank < Role::Mod && st.is_server(&input.author);
+            if !server {
+                need(Role::Mod)?;
+            }
             let t = b.identity;
             if !(input.identity_exists)(&t) {
                 return Err(Reason::UnknownIdentity);
@@ -365,7 +386,7 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
             if st.role(&t).is_some() {
                 return Err(Reason::AlreadyMember);
             }
-            Ok(facts(
+            let add = facts(
                 true,
                 Some(TargetKey::Member(t)),
                 None,
@@ -373,7 +394,12 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
                     target: t,
                     value: MemberValue::Member(Role::Member),
                 },
-            ))
+            );
+            Ok(Facts {
+                rank: if server { Role::Admin } else { rank },
+                let_in: server,
+                ..add
+            })
         }
         Body::RoleSet(b) => {
             need(Role::Admin)?;
@@ -554,8 +580,12 @@ pub(crate) fn check(input: &RuleInput<'_>) -> Result<Facts, Reason> {
             if b.servers.is_empty() {
                 return Err(Reason::BadBody);
             }
-            if b.servers.iter().any(|s| st.role(s).is_none()) {
-                return Err(Reason::TargetNotMember);
+            for s in &b.servers {
+                match st.role(s) {
+                    None => return Err(Reason::TargetNotMember),
+                    Some(Role::Member) => {}
+                    Some(_) => return Err(Reason::ServerRank),
+                }
             }
             Ok(facts(
                 true,
@@ -687,6 +717,20 @@ pub(crate) fn structural_removal(body: &Body) -> Option<IdentityId> {
         Body::MemberRemove(b) => Some(b.target),
         Body::RoleSet(b) => Some(b.target),
         _ => None,
+    }
+}
+
+/// If `body` says whether somebody is in, or as what: who that is, and why it
+/// counts for nothing if the owner put them on the server list. `None` if the
+/// owner may sign it then.
+pub(crate) fn about_a_server(body: &Body, by_owner: bool) -> Option<(IdentityId, Reason)> {
+    let Some(TargetKey::Member(who)) = structural_target(body) else {
+        return None;
+    };
+    let ranks = matches!(body, Body::RoleSet(b) if b.role > Role::Member);
+    match by_owner {
+        false => Some((who, Reason::OnlyTheOwner)),
+        true => ranks.then_some((who, Reason::ServerRank)),
     }
 }
 

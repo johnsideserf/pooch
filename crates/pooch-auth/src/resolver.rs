@@ -39,11 +39,13 @@
 //! opposite order can't harm each other's entries, so neither waits.
 //!
 //! **Void from the start.** An entry that wasn't signed by a device of its
-//! author, and what the owner lists in a `void`, counts for nothing. That is
+//! author, what anybody but the owner says about a server on the owner's list
+//! ([`crate::rules`]), and what the owner lists in a `void`, counts for
+//! nothing. That is
 //! settled before all of the above, from the bodies, the graph and the
 //! identity chains, and everything else is judged as if these had never been
 //! written: they attack nothing, nobody waits for them, and so they are no
-//! part of any knot (protocol-outline §5.4, rules 9 and 10).
+//! part of any knot (protocol-outline §5.4, rules 9 to 11).
 //!
 //! This module says who attacks whom; [`crate::engine`] goes from there to
 //! a verdict for each entry.
@@ -54,12 +56,12 @@
 //! there already, no verdict but its own can change, and only that is worked
 //! out ([`Resolution::extend`]). Otherwise all of them are worked out anew.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use pooch_identity::Identities;
 use pooch_wire::body::{Body, Role};
-use pooch_wire::dag::{BitSet, CausalGraph, NodeList};
+use pooch_wire::dag::{BitSet, CausalGraph, NodeList, Nodes};
 use pooch_wire::label::Label;
 use pooch_wire::{EntryId, IdentityId, SignedEntry};
 
@@ -168,6 +170,10 @@ impl Resolution {
         let mut all = anew || before == 0;
         if !all {
             for n in before..len {
+                let listed = self.conflicts.note_list(input, n);
+                all |= listed && self.list_reaches_back(input, n, before);
+            }
+            for n in before..len {
                 self.conflicts.push(input, n, self.unfit(n));
                 all |= self.conflicts.reaches_back(input, n);
             }
@@ -195,6 +201,25 @@ impl Resolution {
         out.read(input);
         out.judge_all(input, set);
         out
+    }
+
+    /// Whether the owner's list of servers at `n` makes something void that
+    /// wasn't, of the first `known` entries: what somebody else wrote about
+    /// one of the servers, and the list hasn't seen.
+    fn list_reaches_back(&self, input: &Input<'_>, n: usize, known: usize) -> bool {
+        let Some(Body::ServerList(b)) = input.body(n) else {
+            return false;
+        };
+        let falls = |m: &usize| {
+            let by_owner = input.author(*m) == input.owner;
+            let about = input.body(*m);
+            *m < known
+                && self.conflicts.void[*m].is_none()
+                && about.is_some_and(|b| rules::about_a_server(b, by_owner).is_some())
+                && !input.graph.before(*m, n)
+        };
+        let about = b.servers.iter().filter_map(|s| self.registers.about(s));
+        about.flat_map(NodeList::nodes).any(falls)
     }
 
     /// If the entry at `n` is a `void`: what it lists that can't be void.
@@ -261,6 +286,11 @@ impl Resolution {
             for &i in counting(input, *n, listed).into_iter().flatten() {
                 let first = declared[i].get_or_insert(id);
                 *first = id.min(*first);
+            }
+        }
+        for &n in self.registers.servers().nodes() {
+            if set.contains(n) {
+                self.conflicts.note_list(input, n);
             }
         }
         for (n, declared) in declared.into_iter().enumerate() {
@@ -337,14 +367,17 @@ impl Resolution {
             there.then_some(n)
         };
         about(&input.author(node)).or_else(|| match body {
-            Body::MemberAdd(_)
-            | Body::RoleSet(_)
-            | Body::Ban(_)
-            | Body::Unban(_)
-            | Body::MemberRemove(_) => match rules::structural_target(body) {
-                Some(TargetKey::Member(t)) => about(&t),
-                _ => None,
-            },
+            Body::MemberAdd(b) => about(&b.identity).or_else(|| {
+                // Only whoever was listed may do it for being a server.
+                let was = self.conflicts.was_listed(&input.author(node), &past);
+                was.then(|| list(Some(self.registers.servers()))).flatten()
+            }),
+            Body::RoleSet(_) | Body::Ban(_) | Body::Unban(_) | Body::MemberRemove(_) => {
+                match rules::structural_target(body) {
+                    Some(TargetKey::Member(t)) => about(&t),
+                    _ => None,
+                }
+            }
             Body::ServerList(b) => b.servers.iter().find_map(about),
             Body::DmOpen(b) => b.members.iter().find_map(about),
             Body::ChannelSet(b) => one(&b.channel),
@@ -452,9 +485,9 @@ impl Resolution {
                 // - a ban against a removal: both want the person out, so an
                 //   admin's removal never undoes a moderator's ban;
                 // - a `member_add` against a ban or removal: the server
-                //   signs adds at its own (admin) rank for anyone with a
-                //   working link, so a re-join must not undo a moderator's
-                //   concurrent ban or removal.
+                //   signs adds for anyone with a working link, and they weigh
+                //   as much as an admin's, so a re-join must not undo a
+                //   moderator's concurrent ban or removal.
                 let yields = puts_out(fe) && (puts_out(fa) || self.conflicts.sets.adds.contains(a));
                 fa.target == fe.target && fa.rank > fe.rank && fa.effect != fe.effect && !yields
             }
@@ -657,8 +690,9 @@ impl Sets {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Conflicts {
     /// Entries that weren't signed by a device of their author
-    /// ([`check_device`]), those that the owner declared void, and each
-    /// `void` that can't count.
+    /// ([`check_device`]), those about a server that weren't the signer's to
+    /// say ([`rules::about_a_server`]), those that the owner declared void,
+    /// and each `void` that can't count.
     void: Vec<Option<Reason>>,
     /// Possible removals (bans, role changes) per target identity.
     removals_of: HashMap<IdentityId, ByRank>,
@@ -674,6 +708,8 @@ pub(crate) struct Conflicts {
     may_put_out: Vec<Option<IdentityId>>,
     /// The role changes that count for that, by the role they give.
     grants: HashMap<IdentityId, [NodeList; 4]>,
+    /// By each server, the owner's lists that it is on.
+    lists: HashMap<IdentityId, NodeList>,
     all: BitSet,
     sets: Sets,
 }
@@ -692,6 +728,15 @@ impl Conflicts {
                 Some(Reason::InsufficientRank)
             };
         }
+        // What only the owner says about a server. The list can come later in
+        // the log too, as long as it hasn't seen this.
+        if let Some(body) = body.filter(|_| void.is_none())
+            && let Some((who, why)) = rules::about_a_server(body, input.author(n) == input.owner)
+            && let Some(lists) = self.lists.get(&who)
+            && lists.nodes().iter().any(|&l| !input.graph.before(n, l))
+        {
+            void = Some(why);
+        }
         let past = input.graph.past(n);
         let rank_of = |who: &IdentityId| {
             if *who == input.owner {
@@ -705,7 +750,12 @@ impl Conflicts {
             ranks.into_iter().find(given).unwrap_or(Role::Member)
         };
         let author = input.author(n);
-        let rank = rank_of(&author);
+        let mut rank = rank_of(&author);
+        if matches!(body, Some(Body::MemberAdd(_))) && self.was_listed(&author, &past) {
+            // What a server signs to let somebody in weighs as much as an
+            // admin's word (see [`rules::check`]).
+            rank = rank.max(Role::Admin);
+        }
         let puts_out = body.and_then(|body| match body {
             // Whoever can't have been more than that isn't demoted.
             Body::RoleSet(b) if rank_of(&b.target) <= b.role => None,
@@ -750,6 +800,35 @@ impl Conflicts {
             }
         }
         self.void.push(void);
+    }
+
+    /// Notes the entry at `n` if it is a list of servers that the owner
+    /// signed, and says if it is. All of them have to be noted before
+    /// anything that came in with them or after them is pushed.
+    fn note_list(&mut self, input: &Input<'_>, n: usize) -> bool {
+        let Some(Body::ServerList(b)) = input.body(n) else {
+            return false;
+        };
+        if input.author(n) != input.owner || check_device(input, n).is_err() {
+            return false;
+        }
+        for s in b.servers.iter().collect::<BTreeSet<_>>() {
+            self.lists.entry(*s).or_default().push(n, MANY);
+        }
+        true
+    }
+
+    /// Whether the owner ever put `who` on a list of servers.
+    pub(crate) fn ever_listed(&self, who: &IdentityId) -> bool {
+        self.lists.contains_key(who)
+    }
+
+    /// Whether the owner had put `who` on a list of servers, as somebody
+    /// knows it who has seen `past`. Whether that list counts is another
+    /// matter.
+    fn was_listed(&self, who: &IdentityId, past: &impl Nodes) -> bool {
+        let lists = self.lists.get(who);
+        lists.is_some_and(|l| l.last_in(past, &self.all).is_some())
     }
 
     /// Leaves the next entry out.

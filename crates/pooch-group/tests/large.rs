@@ -15,7 +15,7 @@ use pooch_log::CommunityStore;
 use pooch_store::{KvOp, KvStore};
 use pooch_wire::body::{
     Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, KeyPackageBody,
-    MemberAdd, Role, RoleSet, ServerList,
+    MemberAdd, ServerList,
 };
 use pooch_wire::{Entry, Hash, Kind, SignedEntry};
 
@@ -110,14 +110,6 @@ fn community_of(devices: usize, channels: usize, now: u64, want: usize) -> Vec<A
         made.push((k, id));
     }
     let server = made[0].1;
-    let role = Role::Admin;
-    by_owner(
-        &mut store,
-        Body::RoleSet(RoleSet {
-            target: server,
-            role,
-        }),
-    );
     let servers = vec![server];
     by_owner(&mut store, Body::ServerList(ServerList { servers }));
     for i in 0..channels {

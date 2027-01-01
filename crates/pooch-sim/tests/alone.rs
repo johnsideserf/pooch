@@ -287,7 +287,7 @@ fn a_statement_that_comes_before_what_it_states() {
             name: format!("c{i}"),
             topic: String::new(),
         });
-        sim.act("server", body).unwrap();
+        sim.act("owner", body).unwrap();
     }
     days(&mut sim, 21);
     let g = general(&sim);

@@ -23,6 +23,7 @@ mod props;
 mod quarrels;
 mod recovery;
 mod same;
+mod server_rights;
 mod servers;
 mod voids;
 

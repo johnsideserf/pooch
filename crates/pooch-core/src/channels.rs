@@ -119,6 +119,8 @@ pub fn reason_words(r: &Reason) -> &'static str {
         Reason::UnknownChannel => "there's no such channel",
         Reason::BadDmMembers => "a DM needs at least one other member",
         Reason::OwnerImmune => "the owner can't be changed",
+        Reason::OnlyTheOwner => "only the owner decides about the community's own server",
+        Reason::ServerRank => "the community's own server has no role, and needs none",
         Reason::BadName(e) => e.words(),
         Reason::AgentProfile => "an agent's name comes from its owner, not a profile",
         Reason::AgentStopped => "this agent is paused or muted",

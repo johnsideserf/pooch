@@ -4,8 +4,8 @@
 //!
 //! | register             | written by                              | concurrent writes resolve by          |
 //! |----------------------|-----------------------------------------|---------------------------------------|
-//! | member `T`           | `member_add`, `role_set`, `ban`,        | most restrictive, then lowest ID      |
-//! |                      | `unban`, `member_remove` (spike 10)     |                                       |
+//! | member `T`           | `member_add`, `role_set`, `ban`,        | most restrictive, then lowest ID; a   |
+//! |                      | `unban`, `member_remove` (spike 10)     | server's `member_add` last of all     |
 //! | channel `C` name     | `channel_create`, `channel_set`         | last writer: highest entry ID         |
 //! | channel `C` topic    | `channel_create`, `channel_set`         | last writer: highest entry ID         |
 //! | agent `A` cert       | `agent_cert`                            | highest entry ID                      |
@@ -207,6 +207,8 @@ pub(crate) trait Standing {
     fn role(&self, id: &IdentityId) -> Option<Role>;
     /// True if `id` is banned.
     fn is_banned(&self, id: &IdentityId) -> bool;
+    /// True if `id` is on the server list.
+    fn is_server(&self, id: &IdentityId) -> bool;
     /// True if a ban against `id` awaits owner review.
     fn has_pending(&self, id: &IdentityId) -> bool;
     /// True for an agent that is paused or muted.
@@ -226,6 +228,9 @@ impl Standing for CommunityState {
     }
     fn is_banned(&self, id: &IdentityId) -> bool {
         CommunityState::is_banned(self, id)
+    }
+    fn is_server(&self, id: &IdentityId) -> bool {
+        self.servers.contains(id)
     }
     fn has_pending(&self, id: &IdentityId) -> bool {
         CommunityState::has_pending(self, id)
@@ -316,6 +321,11 @@ impl Registers {
         self.about.get(who)
     }
 
+    /// The entries that say which servers there are.
+    pub(crate) fn servers(&self) -> &NodeList {
+        &self.servers
+    }
+
     /// The entries that raise the community's level.
     pub(crate) fn levels(&self) -> &NodeList {
         &self.levels
@@ -341,6 +351,8 @@ pub(crate) struct Written {
     values: [BitSet; 8],
     /// Of those, the ones about somebody who was in.
     was_in: BitSet,
+    /// What a server signed to let somebody in ([`Facts::let_in`]).
+    let_in: BitSet,
     /// What stops an agent.
     on: BitSet,
 }
@@ -361,7 +373,11 @@ impl Written {
     /// Notes that the entry at `n` takes effect.
     pub(crate) fn push(&mut self, n: usize, facts: &Facts, contested: bool) {
         if let Some(v) = value_of(facts, contested) {
-            self.values[v.restrictiveness() as usize].insert(n);
+            if facts.let_in {
+                self.let_in.insert(n);
+            } else {
+                self.values[v.restrictiveness() as usize].insert(n);
+            }
             if !facts.was_out {
                 self.was_in.insert(n);
             }
@@ -535,7 +551,12 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
     fn status(&self, top: &Top) -> Option<MemberStatus> {
         let written = self.src.written();
         let is = |v: &MemberValue| top.any(&written.values[v.restrictiveness() as usize]);
-        match VALUES.into_iter().find(is)? {
+        let Some(value) = VALUES.into_iter().find(is) else {
+            // A server let them in, and nothing else says anything.
+            let in_ = top.any(&written.let_in);
+            return in_.then_some(MemberStatus::Member(Role::Member));
+        };
+        match value {
             MemberValue::Member(r) => Some(MemberStatus::Member(r)),
             // They stay, if anything says they were in: a held ban of
             // someone who was out already doesn't let them in (spike 10).
@@ -727,6 +748,11 @@ impl<S: Effective, P: Nodes> Standing for Seen<'_, S, P> {
 
     fn is_banned(&self, id: &IdentityId) -> bool {
         self.member(id) == Some(MemberStatus::Banned)
+    }
+
+    fn is_server(&self, id: &IdentityId) -> bool {
+        matches!(self.last_writer(Some(&self.registers.servers)),
+            Some(Effect::ServerList { servers }) if servers.contains(id))
     }
 
     fn has_pending(&self, id: &IdentityId) -> bool {

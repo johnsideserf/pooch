@@ -103,7 +103,7 @@ fn no_detour(seed: u64, first: impl Fn(&Town, IdentityId) -> Body) {
     t.steps_of(pooch_sync::GRACE as u32 + 1);
     let ways = [role(server, Role::Member), ban(server), remove(server)];
     let signers = [
-        ("bob", NotTaken::OnlyTheOwner),
+        ("bob", NotTaken::NeverCounted),
         ("owner", NotTaken::HasntSeen),
     ];
     for (who, why) in signers {
@@ -117,7 +117,7 @@ fn no_detour(seed: u64, first: impl Fn(&Town, IdentityId) -> Body) {
 
 #[test]
 fn no_old_ban_of_the_server_after_a_change_of_the_list() {
-    no_detour(4101, |t, _| list(t.id("bob")));
+    no_detour(4101, |t, _| list(t.id("carl")));
 }
 
 #[test]
@@ -181,8 +181,7 @@ impl Town {
         if !has(self).is_member(&server) {
             assert!(self.takes("owner", self.heads(), &add(server)));
         }
-        assert!(self.takes("owner", self.heads(), &role(server, Role::Admin)));
-        assert_eq!(self.role_of(&server), Some(Role::Admin));
+        assert_eq!(self.role_of(&server), Some(Role::Member));
     }
 
     fn eve_joins(&mut self) -> IdentityId {
@@ -217,26 +216,17 @@ type About = fn(IdentityId) -> Body;
 #[test]
 fn only_the_owner_says_whether_the_server_is_in() {
     // What puts it out, and what gets it back from there.
-    let ways: [(About, &[About]); 3] = [
-        (
-            |s| role(s, Role::Member),
-            &[|s| role(s, Role::Mod), |s| role(s, Role::Admin)],
-        ),
-        (ban, &[unban]),
-        (remove, &[add]),
-    ];
+    let ways: [(About, About); 2] = [(ban, unban), (remove, add)];
     for (n, (out, back)) in ways.into_iter().enumerate() {
         let (mut t, server) = two_admins(4112 + n as u64);
         let said = t.door_says("bob", t.heads(), &out(server));
-        assert_eq!(said, Some(NotTaken::OnlyTheOwner), "way {n} out");
-        assert_eq!(t.role_of(&server), Some(Role::Admin));
+        assert_eq!(said, Some(NotTaken::NeverCounted), "way {n} out");
+        assert_eq!(t.role_of(&server), Some(Role::Member));
         assert!(t.takes("owner", t.heads(), &out(server)), "way {n}");
-        assert_ne!(t.role_of(&server), Some(Role::Admin));
+        assert_eq!(t.role_of(&server), None);
         let between = t.heads();
-        for body in back {
-            let said = t.door_says("carl", t.heads(), &body(server));
-            assert_eq!(said, Some(NotTaken::OnlyTheOwner), "way {n} back");
-        }
+        let said = t.door_says("carl", t.heads(), &back(server));
+        assert_eq!(said, Some(NotTaken::NeverCounted), "way {n} back");
         t.owner_restores(server);
         let dora = t.dora_joins();
         let carl = t.id("carl");
@@ -246,47 +236,46 @@ fn only_the_owner_says_whether_the_server_is_in() {
     }
 }
 
-/// Somebody with the owner's device demotes the server, and the owner
-/// restores it. The same demotion once more, on top of the first, changes
-/// nothing where it is written. The door doesn't go by that: it hasn't seen
-/// what the server did since.
+/// Somebody with the owner's device gives the server the role that it has
+/// anyway. That changes nothing where it is written, but by the rules it is
+/// the kind of entry that undoes what its target did without having seen it.
+/// So the door wants it to have seen everything, as with a ban.
 #[test]
 fn no_demotion_that_changes_nothing_yet() {
     let (mut t, server) = two_admins(4115);
     let demotion = role(server, Role::Member);
     assert!(t.takes("owner", t.heads(), &demotion));
     let demoted = t.heads();
-    t.owner_restores(server);
     let dora = t.dora_joins();
     let said = t.door_says("owner", demoted, &demotion);
     assert_eq!(said, Some(NotTaken::HasntSeen));
     assert!(t.has_member(&dora));
-    assert_eq!(t.role_of(&server), Some(Role::Admin));
+    assert_eq!(t.role_of(&server), Some(Role::Member));
 }
 
 /// Three admins, who can be one person. Bob puts the server out, having seen
-/// everything. Carl bans Bob as if before that, so the server is back
-/// without the owner's doing, and Dora joins. Then Eve bans Carl in the same
-/// way, and what Bob did counts again.
+/// everything. Carl bans Bob as if before that, and Dora joins. Then Eve bans
+/// Carl in the same way, and what Bob did counts again. What he said about
+/// the server never does.
 #[test]
 fn three_admins_cant_undo_what_the_server_did() {
-    let ways: [About; 2] = [ban, |s| role(s, Role::Member)];
+    let ways: [About; 2] = [ban, remove];
     for (n, out) in ways.into_iter().enumerate() {
         let (mut t, server) = three_admins(4120 + n as u64);
         let before = t.heads();
         let (bob, carl) = (t.id("bob"), t.id("carl"));
         let said = t.door_says("bob", before.clone(), &out(server));
         assert!(t.takes("carl", before.clone(), &ban(bob)));
-        assert_eq!(t.role_of(&server), Some(Role::Admin));
+        assert_eq!(t.role_of(&server), Some(Role::Member));
         let dora = t.dora_joins();
         assert!(t.takes("eve", before, &ban(carl)));
         assert!(t.has_member(&dora), "way {n}: Dora never was a member");
-        assert_eq!(said, Some(NotTaken::OnlyTheOwner), "way {n}");
+        assert_eq!(said, Some(NotTaken::NeverCounted), "way {n}");
     }
 }
 
 /// The same with a role instead of the first ban: Eve is an admin by Carl's
-/// word, demotes the server, and is no admin while Carl is banned.
+/// word, bans the server, and is no admin while Carl is banned.
 #[test]
 fn nobody_whose_role_comes_and_goes_undoes_what_the_server_did() {
     let (mut t, server) = two_admins(4122);
@@ -295,13 +284,13 @@ fn nobody_whose_role_comes_and_goes_undoes_what_the_server_did() {
     let before = t.heads();
     assert!(t.takes("carl", before.clone(), &role(eve, Role::Admin)));
     let given = t.heads();
-    let said = t.door_says("eve", given.clone(), &role(server, Role::Member));
+    let said = t.door_says("eve", given.clone(), &ban(server));
     assert!(t.takes("bob", before, &ban(carl)));
-    assert_eq!(t.role_of(&server), Some(Role::Admin));
+    assert_eq!(t.role_of(&server), Some(Role::Member));
     let dora = t.dora_joins();
     t.takes("eve", given, &ban(bob));
     assert!(t.has_member(&dora), "Dora never was a member");
-    assert_eq!(said, Some(NotTaken::OnlyTheOwner));
+    assert_eq!(said, Some(NotTaken::NeverCounted));
 }
 
 /// What an old ban of a human admin does, as the documents say it. Passes
@@ -351,7 +340,7 @@ impl Town {
 
 /// The app never signs what the server's door refuses, whichever way it is
 /// asked to: everything it writes later would be refused too. And the
-/// owner's app doesn't put the server out.
+/// owner's app doesn't put the server out, nor give it a role.
 #[test]
 fn an_app_leaves_the_servers_membership_to_the_owner() {
     let (mut t, server) = two_admins(4116);
@@ -359,39 +348,42 @@ fn an_app_leaves_the_servers_membership_to_the_owner() {
         t.wont_sign("bob", &body);
     }
     t.writes("bob", "still here").unwrap();
-    let [member, moderator, admin, ban, remove, ..] = standing(server);
-    for body in [&member, &moderator, &ban, &remove] {
+    let [member, moderator, admin, out, remove, back, again] = standing(server);
+    for body in [&member, &moderator, &admin, &out, &remove] {
         t.wont_sign("owner", body);
     }
     // Somebody with the owner's device and a modified app.
-    assert!(t.takes("owner", t.heads(), &member));
+    assert!(t.takes("owner", t.heads(), &out));
     t.steps_of(400);
-    t.wont_sign("bob", &admin);
+    t.wont_sign("bob", &back);
     // The owner's word is taken, over the network too.
-    t.core("owner").sign_and_add(None, &admin).unwrap();
+    t.core("owner").sign_and_add(None, &back).unwrap();
+    t.core("owner").sign_and_add(None, &again).unwrap();
     t.steps_of(400);
-    assert_eq!(t.role_of(&server), Some(Role::Admin));
+    assert_eq!(t.role_of(&server), Some(Role::Member));
     let dora = t.dora_joins();
     assert!(t.has_member(&dora));
 }
 
-/// A server that means harm bans Bob while he bans it, and the owner is
-/// asked about both. Their app doesn't put the server out by way of that
-/// question either. (An honest server signs no ban, and doesn't take
-/// Bob's.)
+/// A server that means harm bans Bob while he bans it. Neither counts, so
+/// both go on, and nobody asks the owner about it. Their app doesn't put the
+/// server out by way of that question either. (An honest server signs no
+/// ban, and doesn't take Bob's.)
 #[test]
-fn the_owner_cant_put_the_server_out_by_upholding_a_ban() {
+fn the_owner_isnt_asked_about_the_server_and_an_admin() {
     let (mut t, server) = two_admins(4123);
     let (at, bob) = (t.heads(), t.id("bob"));
     let own = t.c.host.profile().device.duplicate();
     t.forge(&own, server, at.clone(), 1, what(&ban(bob)));
     t.forge(&t.device_of("bob"), bob, at, 2, what(&ban(server)));
     t.steps_of(400);
-    let asked = t.core("owner").reviews();
-    assert!(asked.iter().any(|p| p.target == server), "{asked:?}");
-    let e = t.core("owner").decide(server, true).unwrap_err();
-    assert!(e.to_string().contains("own server"), "{e}");
-    t.core("owner").decide(server, false).unwrap();
+    assert_eq!(t.core("owner").reviews(), []);
+    for who in ["owner", "bob"] {
+        let state = t.core(who).state();
+        assert_eq!(state.role(&bob), Some(Role::Admin), "{who}");
+        assert_eq!(state.role(&server), Some(Role::Member), "{who}");
+    }
+    t.core("owner").decide(server, true).unwrap_err();
 }
 
 // ------------------------------------------------------------ loose ends

@@ -19,7 +19,7 @@
 //! node reconnects by itself.
 //!
 //! **MLS mode** ([`SimBuilder::mls`], spike 4): the server is an identity
-//! too (a member and admin, first in the `server_list`), every node with
+//! too (a member, first in the `server_list`), every node with
 //! an identity runs a [`pooch_group::Engine`] after its sync tick and
 //! inserts the key-log entries it returns, stores refuse plaintext
 //! content, and [`Sim::post`] seals the message or queues it until the
@@ -298,11 +298,11 @@ impl SimBuilder {
         self
     }
 
-    /// Adds a backup server, an admin listed after the server in the
+    /// Adds a backup server, a member listed after the server in the
     /// server list (MLS mode: it also sequences and commits; spike 8: it
     /// signs heads statements while the server is out of reach).
     pub fn backup_server(mut self, name: &str) -> SimBuilder {
-        let mut p = PersonSpec::new(name, Rank::Admin);
+        let mut p = PersonSpec::new(name, Rank::Member);
         p.backup_server = true;
         self.people.push(p);
         self
@@ -389,9 +389,9 @@ impl SimBuilder {
             }
         };
 
-        // The server is an identity, a member and an admin (spike 4 in MLS
-        // mode; since spike 8 always, since it signs heads statements as a
-        // sequencer).
+        // The server is an identity and a member (spike 4 in MLS mode; since
+        // spike 8 always, since it signs heads statements as a sequencer).
+        // What it may do it may for being on the server list, below.
         let server_author = if self.no_server {
             None
         } else {
@@ -408,15 +408,6 @@ impl SimBuilder {
             let add =
                 owner.membership(&setup, &Body::MemberAdd(MemberAdd { identity: a.id() }), T0);
             put(&mut setup, &mut history, add);
-            let r = owner.membership(
-                &setup,
-                &Body::RoleSet(RoleSet {
-                    target: a.id(),
-                    role: Rank::Admin,
-                }),
-                T0,
-            );
-            put(&mut setup, &mut history, r);
             Some(a)
         };
 

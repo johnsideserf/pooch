@@ -1136,9 +1136,10 @@ fn what_everybody_has_counts_under_a_made_up_log() {
 fn a_replaced_server_keeps_what_it_stated() {
     let (mut w, owner, _alice, bob, carol, ch) = community();
     let server = w.identity(90, &[ch]);
-    let mut on = w.add(&owner, &server, &[server.id]);
+    let other = w.identity(91, &[server.id]);
+    let mut on = w.add(&owner, &server, &[other.id]);
+    on = w.add(&owner, &other, &[on]);
     let servers = |id| Body::ServerList(ServerList { servers: vec![id] });
-    on = w.role(&owner, &server, Role::Admin, &[on]);
     on = w.mem(&owner, servers(server.id), &[on]);
     little_room(&mut w.store);
     let mut long = Long::default();
@@ -1146,15 +1147,15 @@ fn a_replaced_server_keeps_what_it_stated() {
         on = renamed(&mut w, &carol, n, on);
         long.state(&mut w, &server, &[on], (ch, &[]));
     }
-    let before = w.store.statement_ids().len();
-    on = w.mem(&owner, servers(owner.id), &[on]);
-    long.state(&mut w, &server, &[on], (ch, &[]));
-    long.state(&mut w, &server, &[on], (ch, &[]));
-    assert!(w.store.statement_ids().len() >= before);
     let msg = w.say(&bob, ch, "hello", &[], &[on]);
     long.state(&mut w, &server, &[on], (ch, &[msg]));
     on = w.ban(&owner, &bob, &[on]);
     long.state(&mut w, &server, &[on], (ch, &[msg]));
+    let before = w.store.statement_ids().len();
+    on = w.mem(&owner, servers(other.id), &[on]);
+    long.state(&mut w, &server, &[on], (ch, &[msg]));
+    long.state(&mut w, &server, &[on], (ch, &[msg]));
+    assert!(w.store.statement_ids().len() >= before);
     still_counts(&w, &long, &msg, "a ban");
 }
 

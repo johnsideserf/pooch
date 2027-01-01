@@ -185,9 +185,6 @@ pub enum NotTaken {
     HasntSeen,
     /// The removal of a device that isn't the person's any more.
     OutAlready,
-    /// It says whether this server is in the community, or as what, and
-    /// isn't by the community's owner. No honest app signs such a thing.
-    OnlyTheOwner,
     /// Somebody is using this person's recovery code right now
     /// ([`SyncNode::hold`]).
     Waits,
@@ -2538,16 +2535,13 @@ impl SyncNode {
         let since = self.recent.iter().filter(|(at, _)| time < at + GRACE);
         let new: BTreeSet<EntryId> = since.map(|(_, id)| *id).collect();
         if f.kind != Kind::DEVICE_REMOVE {
-            // This server lets everybody in, so whether it is in, and as
-            // what, is the owner's to say and nobody else's. And with a
-            // stolen device of the owner's nobody can say it as if long
-            // ago: that would put out everybody who came since. (Without a
-            // key of its own it lets nobody in, and none of this applies.)
+            // This server lets everybody in. Whether it is in, and as what,
+            // is the owner's to say: anybody else's word was refused above,
+            // because it never counts. And with a stolen device of the
+            // owner's nobody can say it as if long ago: that would put out
+            // everybody who came since. (Without a key of its own it lets
+            // nobody in, and this doesn't apply.)
             let me = self.cfg.signer.as_ref()?;
-            let body = Body::decode(f.kind, &f.body);
-            if body.is_ok_and(|b| view.only_the_owner_may(&f.author, &b, &me.identity)) {
-                return Some(NotTaken::OnlyTheOwner);
-            }
             let voided = view.voided_by_ban_of_server(e, &me.identity, &me.key.public());
             return (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen);
         }
@@ -2669,7 +2663,6 @@ impl SyncNode {
                 NotTaken::SignerOut
                 | NotTaken::HasntSeen
                 | NotTaken::OutAlready
-                | NotTaken::OnlyTheOwner
                 | NotTaken::NeverCounted
                 | NotTaken::AboveOurs,
             ) => {

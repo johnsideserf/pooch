@@ -221,6 +221,9 @@ fn a_friend_who_pretends_to_quarrel_doesnt_get_a_real_ban_dropped() {
 /// him, a backdated ban of the server puts out everybody whom it let in
 /// since, and Bob stays an admin. That is the rule of strong removal (spike
 /// 1) with an admin who is up to no good.
+///
+/// (The "server" here is an admin who let people in, and isn't on the server
+/// list. One that is can't be banned by Bob: see `server_rights.rs`.)
 #[test]
 fn a_backdated_ban_of_whoever_let_ann_in_doesnt_help_bob() {
     for banned in [true, false] {

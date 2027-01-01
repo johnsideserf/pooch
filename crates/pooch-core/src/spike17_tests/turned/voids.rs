@@ -132,7 +132,7 @@ fn a_void_gets_the_server_back() {
     let said = t.door_says("bob", t.heads(), &void(&[out]));
     assert_eq!(said, Some(NotTaken::NeverCounted));
     t.enters("owner", t.heads(), &void(&[out]));
-    assert_eq!(t.role_of(&server), Some(Role::Admin));
+    assert_eq!(t.role_of(&server), Some(Role::Member));
     let dora = t.dora_joins();
     assert!(t.has_member(&eve) && t.has_member(&dora));
 }

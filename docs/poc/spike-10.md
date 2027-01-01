@@ -74,9 +74,10 @@ play no part.
 | Someone is put out, and acts as a moderator meanwhile | What they did doesn't count, unless they had the higher rank |
 | Two people of the same rank put each other out | Both stay as ordinary members until the owner decides |
 
-The first three rows are exceptions to "the higher rank wins". The server
-signs every return at its own rank (admin). If rank decided, anyone with a
-working link could undo a moderator's ban by using it at the right moment.
+The first three rows are exceptions to "the higher rank wins". What the
+server signs to let somebody back in weighs as much as an admin's word. If
+rank decided, anyone with a working link could undo a moderator's ban by using
+it at the right moment.
 
 One consequence of the fourth row: someone removed, let back in **and**
 promoted by the owner stays, even if a moderator who hadn't heard of it
@@ -184,26 +185,32 @@ a higher rank.
 
 ## The community's own server
 
-The app refuses to remove, ban or demote the server's own identity, in
-plain words. The owner's app does too, and doesn't offer to undo that the
-server was added and made an admin when the community was founded.
+The app refuses to remove or ban the server's own identity, or to give it a
+role, in plain words. The owner's app does too, and doesn't offer to undo that
+the server was added when the community was founded.
 
-**An honest server takes a ban, removal, unban, return or role of itself from
-the community's owner and from nobody else.** It lets everybody in. So
-whoever could make something about it count, or fall again later, could put
-out everybody who joined since. What an admin says can fall with a ban of that
-admin, and nobody can ban the owner.
+**A server is an ordinary member on the owner's server list, without a rank**
+(since 1 January 2027; before, it was an admin). Being on the list lets it
+sign `member_add`, and nothing else that needs a rank.
 
-The owner's own ban, removal or demotion of the server must have seen all
-that the server did, but for the last 10 s. That is for a stolen device of
+**Whether it is in, and as what, is the owner's to say, by the rules:** a ban,
+removal, unban, return or role of a server from anybody else counts for
+nothing, on every device, whatever date it has
+([protocol outline](../protocol-outline.md), §5.4, rules 11 and 12). The
+server lets everybody in. So whoever could make something about it count, or
+fall again later, could put out everybody who joined since. An honest server
+doesn't take such an entry in the first place.
+
+The owner's own ban or removal of the server must have seen all that the
+server did, but for the last 10 s. That is for a stolen device of
 the owner's: it could sign one as if from long ago, and letting the server
 back in wouldn't bring back who joined since. ("A ban of the server" in the
-[protocol outline](../protocol-outline.md), §4.3.)
+protocol outline, §4.3.) Only the server's door asks for this. The rules
+don't, because a server that was taken over must stay removable.
 
-**The resolver has no such rule, on purpose.** A server that was taken over
-must stay removable. That is the owner's to do, and an admin can't do it for
-them. No app has a command for it yet. Such a server doesn't have to keep to
-any of this, and can hold back the owner's entry too, because apps get
+That is the owner's to do, and an admin can't do it for them. No app has a
+command for it yet. Such a server doesn't have to keep to what an honest one
+does at its door, and can hold back the owner's entry too, because apps get
 everything through it.
 
 ## Agents
@@ -335,12 +342,11 @@ Found and fixed on the way:
   is a higher rank's word from the same moment, so the ban falls and what Ann
   did counts again. The rules and the server's door allow that (tested). No
   app offers it yet.
-- **The server is such an admin too,** and refuses such a ban of itself. That
-  holds only at an honest server's door. A hostile one could take it, and one
-  that is getting its lost history back takes much without asking. The same
-  repair works then, unless a device of the owner's signed the ban. And a server
-  speaks only for itself: a second one, which can't be set up yet, would have
-  to look after the first in the same way.
+- **With the server that no longer works** (since 1 January 2027): an admin's
+  ban of it counts for nothing, in the rules, so also at a hostile server or
+  one that is getting its lost history back. What is left is a ban signed by a
+  device of the owner's as if from long ago, which only an honest server's door
+  refuses.
 - **Somebody with a stolen device of the owner's can put the server out**, with
   a modified app. Nobody can join then, and messages stop, until the owner
   lets it back in. The rules and the server allow that, but no app offers it

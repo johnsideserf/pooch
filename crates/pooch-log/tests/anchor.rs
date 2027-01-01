@@ -234,12 +234,13 @@ fn a_rollback_is_a_fork_once_the_entries_are_known() {
 /// disk: every change keeps two statements, and each names every thread.
 #[test]
 fn many_statements_that_name_many_logs_take_little_room() {
-    let (mut w, owner, ..) = ban_race();
+    let (mut w, owner, .., ch, _, _) = ban_race();
     let c = w.community;
-    // As the community's server: nobody else keeps this many.
-    let on = w.store.heads(&c);
-    let servers = vec![owner.id];
-    let mut on = w.mem(&owner, Body::ServerList(ServerList { servers }), &on);
+    // By the community's server: nobody else keeps this many.
+    let server = w.identity(90, &[ch]);
+    let on = w.add(&owner, &server, &[server.id]);
+    let servers = vec![server.id];
+    let mut on = w.mem(&owner, Body::ServerList(ServerList { servers }), &[on]);
     let mut changes = Vec::new();
     for n in 0..2000 {
         let body = Body::ProfileSet(ProfileSet {
@@ -271,7 +272,7 @@ fn many_statements_that_name_many_logs_take_little_room() {
             heads: vec![id(log as u32, 1 + last)],
         }));
         let (seq, prev) = (u64::from(n) + 1, last.as_ref().map(HeadsStatement::id));
-        let s = HeadsStatement::sign(&owner.key, c, owner.id, seq, prev, logs);
+        let s = HeadsStatement::sign(&server.key, c, server.id, seq, prev, logs);
         whole += s.encode().len();
         w.store.add_statement(s.clone());
         last = Some(s);

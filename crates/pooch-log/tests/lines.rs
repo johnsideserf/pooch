@@ -1472,9 +1472,11 @@ fn a_replaced_server_doesnt_get_its_word_back_with_a_start() {
         t.w.store.add_statement(s);
     }
     assert_eq!(t.side(), Side::After);
-    let servers = vec![owner.id];
+    let other = t.w.identity(95, &[t.removed]);
+    let joined = t.w.add(&owner, &other, &[other.id]);
+    let servers = vec![other.id];
     let list = Body::ServerList(ServerList { servers });
-    t.w.mem(&owner, list, &[t.removed]);
+    t.w.mem(&owner, list, &[joined]);
     let kept = t.w.store.statements();
     let kept = kept.map(|s| StatementDelta::new(s, None)).collect();
     t.w.store = deliver_in_order(&t.w.entries[0], &t.w.entries);

@@ -425,11 +425,15 @@ pub(super) fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtM
                 .max()
                 .unwrap_or(Role::Member)
         };
-        let rank = rank_of(&input.entries[n].author_identity());
+        let author = input.entries[n].author_identity();
+        let rank = rank_of(&author);
         ranks[n] = rank;
         let Parsed::Checked(body) = p else {
             continue;
         };
+        if matches!(body.as_ref(), Body::MemberAdd(_)) && on_a_list(input, void, &author, n) {
+            ranks[n] = rank.max(Role::Admin);
+        }
         puts_out[n] = match body.as_ref() {
             Body::RoleSet(b) if rank_of(&b.target) <= b.role => None,
             body => rules::structural_removal(body).filter(|t| *t != input.owner),
@@ -443,6 +447,24 @@ pub(super) fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtM
         }
     }
     (ranks, puts_out)
+}
+
+/// Whether the owner had put `who` on the server list, in any entry before
+/// the one at `n`, whether it counts or not.
+fn on_a_list(
+    input: &ResolverInput<'_>,
+    void: &[Option<Reason>],
+    who: &IdentityId,
+    n: usize,
+) -> bool {
+    input.parsed.iter().enumerate().any(|(l, p)| {
+        let lists = matches!(p, Parsed::Checked(b)
+            if matches!(b.as_ref(), Body::ServerList(b) if b.servers.contains(who)));
+        lists
+            && void[l].is_none()
+            && input.entries[l].author_identity() == input.owner
+            && input.graph.before(l, n)
+    })
 }
 
 pub(super) fn check_device(input: &ResolverInput<'_>, n: usize) -> Result<(), Reason> {
@@ -614,6 +636,12 @@ impl LabelPolicy for Policy<'_> {
             return false;
         };
         let e = &self.input.entries[node];
+        if matches!(body, Body::MemberAdd(_))
+            && matches!(before, Body::ServerList(_))
+            && on_a_list(self.input, &self.void, &e.author_identity(), node)
+        {
+            return true;
+        }
         depends(
             body,
             &e.author_identity(),
@@ -797,8 +825,11 @@ pub(crate) fn fold(
             .copied()
             .filter_map(|n| value_of(n).map(|v| (n, v)))
             .max_by(|(na, va), (nb, vb)| {
-                va.restrictiveness()
-                    .cmp(&vb.restrictiveness())
+                // What a server signed says the least.
+                let ranked = |n: usize| src.effective(n).is_some_and(|(f, _)| !f.let_in);
+                ranked(*na)
+                    .cmp(&ranked(*nb))
+                    .then(va.restrictiveness().cmp(&vb.restrictiveness()))
                     .then_with(|| graph.id(*nb).cmp(&graph.id(*na)))
             });
         match winner.map(|(_, v)| v) {

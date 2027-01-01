@@ -10,7 +10,7 @@ use pooch_crypto::{PublicKey, SigningKey};
 use pooch_log::CommunityStore;
 use pooch_wire::body::{
     Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, MemberAdd, ProfileSet,
-    Role, RoleSet, ServerList,
+    ServerList,
 };
 use pooch_wire::{CommunityId, Entry, EntryId, Hash, IdentityId, Kind, LogId, SignedEntry};
 
@@ -161,10 +161,11 @@ pub struct Founded {
 }
 
 /// Founds a community: the genesis by the owner's device, `#general`, and
-/// the server's identity, which the owner adds, makes admin (so it can
-/// sign `member_add` for invite joins) and enrols in the `server_list`
-/// (protocol-outline §2, §13; spike 4: the list is the sequencer
-/// priority). There is no welcome message here any more: content is
+/// the server's identity, which the owner adds and enrols in the
+/// `server_list` (protocol-outline §2, §13; spike 4: the list is the
+/// sequencer priority). Being on it is what lets the server sign
+/// `member_add` for invite joins; it has no rank. There is no welcome
+/// message here any more: content is
 /// sealed, and there are no keys yet (see `ProfileConfig::pending_welcome`).
 pub fn found_community(
     owner: &SigningKey,
@@ -233,19 +234,6 @@ pub fn found_community(
         owner,
         c,
         owner_seq,
-        &Body::RoleSet(RoleSet {
-            target: server_identity,
-            role: Role::Admin,
-        }),
-        ts,
-    );
-    push(&mut store, &mut entries, e)?;
-    owner_seq += 1;
-    let e = membership_entry(
-        &store,
-        owner,
-        c,
-        owner_seq,
         &Body::ServerList(ServerList {
             servers: vec![server_identity],
         }),
@@ -281,10 +269,12 @@ pub fn found_community(
 
 #[cfg(test)]
 mod tests {
+    use pooch_wire::body::Role;
+
     use super::*;
 
     #[test]
-    fn founding_makes_a_valid_community_with_an_admin_server() {
+    fn founding_makes_a_valid_community_with_a_server_without_rank() {
         let owner = SigningKey::from_seed([1; 32]);
         let server = SigningKey::from_seed([2; 32]);
         let code = SigningKey::from_seed([3; 32]).public();
@@ -301,7 +291,14 @@ mod tests {
             );
         }
         let state = store.membership().state();
-        assert_eq!(state.role(&f.server_identity), Some(Role::Admin));
+        assert_eq!(state.role(&f.server_identity), Some(Role::Member));
+        assert_eq!(f.entries.len(), 6);
+        let add = Body::MemberAdd(MemberAdd {
+            identity: f.server_identity,
+        });
+        let kinds = f.entries.iter().map(|e| e.entry().kind);
+        assert!(kinds.clone().all(|k| k != Kind::ROLE_SET));
+        assert_eq!(kinds.filter(|k| *k == add.kind()).count(), 1);
         assert_eq!(state.channels.len(), 1);
         assert_eq!(store.max_seq(&owner.public()) + 1, f.owner_next_seq);
         assert_eq!(next_seq(&store, &server.public(), 0), f.server_next_seq);

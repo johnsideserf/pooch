@@ -294,8 +294,10 @@ fn j7_the_owner_can_repair_a_backdated_ban() {
     // What Carl did is void. Dora is in by the server's word, so she stays.
     assert!(!t.is_member(&carl) && !has(&t, "carls"));
     assert!(t.is_member(&dora));
+    // The same about the server does nothing, even past its door: it is in,
+    // and so is whom it let in.
     t.forge(&key, bob, old.clone(), 2, ban(server));
-    assert!(!t.is_member(&dora) && !t.is_member(&server));
+    assert!(t.is_member(&dora) && t.is_member(&server));
     assert!(!t.is_member(&carl) && !has(&t, "carls"));
 
     let owners = t.device_of("owner");
@@ -307,7 +309,7 @@ fn j7_the_owner_can_repair_a_backdated_ban() {
     assert!(has(&t, "carls"));
     let state = t.c.host.store().membership().state();
     assert_eq!(state.role(&bob), Some(Role::Member));
-    assert_eq!(state.role(&server), Some(Role::Admin));
+    assert_eq!(state.role(&server), Some(Role::Member));
 }
 
 // ----------------------------------------------- finding 1: loose ends
