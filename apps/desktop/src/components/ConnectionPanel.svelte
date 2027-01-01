@@ -120,7 +120,8 @@
       <h3 id="conn-host">Hosting on this computer</h3>
       {#if c.hosting?.running}
         {#if c.hosting.reach}
-          <p class={['status', c.hosting.reach.outside_can_join ? 'ok' : 'wait']}>
+          <!-- (No colour for an address entered by hand: nobody has checked it.) -->
+          <p class={['status', c.hosting.reach.case !== 'address_entered' && (c.hosting.reach.outside_can_join ? 'ok' : 'wait')]}>
             {c.hosting.reach.summary}
           </p>
           <p class="todo">{reachAction(c.hosting.reach)}</p>

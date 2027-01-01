@@ -22,7 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pooch_client::{
     BannedPerson, ChannelInfo, CleanUp, Client, Community, CommunityInfo, ConnectionStatus,
@@ -41,6 +41,9 @@ use crate::notices::{Notices, Place};
 use crate::prefs::Prefs;
 use crate::recovering::Recoveries;
 use crate::tray::{Choice, Press};
+
+/// How long to wait for another Pooch to let go of a community.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// The longest message the app sends, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 4000;
@@ -482,6 +485,20 @@ impl Backend {
     /// Opens a community (or returns it if it's open already). What's
     /// saved is readable at once; the connection comes up by itself.
     pub async fn open_community(&self, id: &str) -> Result<Snapshot, UiError> {
+        // A window that was just closed may still be putting its things
+        // away: that takes a moment, and isn't worth an error.
+        let until = Instant::now() + LOCK_WAIT;
+        loop {
+            match self.open_once(id).await {
+                Err(e) if e.code == "store.locked" && Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn open_once(&self, id: &str) -> Result<Snapshot, UiError> {
         let c = {
             let mut open = self.open.lock().await;
             if self.recovering.keeps_closed(id) {
@@ -587,7 +604,15 @@ impl Backend {
             }
         }
         self.say_hosting(&info.id, &Hosting::starting());
-        let started = self.client.start_host(Some(&info.id)).await;
+        let until = Instant::now() + LOCK_WAIT;
+        let started = loop {
+            match self.client.start_host(Some(&info.id)).await {
+                Err(e) if e.code == "store.locked" && Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => break other,
+            }
+        };
         let result = {
             let mut hosts = self.hosts.lock().await;
             self.starting().remove(&info.id);
@@ -606,7 +631,12 @@ impl Backend {
                 Ok(hosting)
             }
             Err(e) => {
-                let e = UiError::from(e);
+                let mut e = UiError::from(e);
+                if e.code == "store.locked" {
+                    e.message =
+                        "Another Pooch program on this computer hosts this community.".into();
+                    e.action = "If you started it yourself, all is well. To host here instead, close it first.".into();
+                }
                 self.say_hosting(&info.id, &Hosting::failed(e.clone()));
                 Err(e)
             }

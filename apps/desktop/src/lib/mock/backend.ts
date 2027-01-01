@@ -272,6 +272,8 @@ export class MockBackend {
   hidden = false;
   /** Clean-ups stay where they are while this is on. */
   holdCleanUps = false;
+  /** How people reach a community that is started now. */
+  reachOfNew = ROUTER_OPENED;
   /** The firewall ufw is on here. */
   ufw = false;
 
@@ -599,7 +601,7 @@ export class MockBackend {
       hosting: hostedHere
         ? {
             running: true,
-            reach: this.withPorts(ROUTER_OPENED),
+            reach: this.withPorts(this.reachOfNew),
             problem: null,
           }
         : { running: false, reach: null, problem: null },
