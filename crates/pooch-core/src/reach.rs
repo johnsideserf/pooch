@@ -89,6 +89,10 @@ pub struct ReachReport {
     pub mapping: Option<MappingResult>,
     /// The tunnel was asked for (not built yet).
     pub tunnel_requested: bool,
+    /// The port of our relay (TCP), on this computer.
+    pub relay_port: u16,
+    /// The port of our connections (UDP), on this computer.
+    pub quic_port: u16,
 }
 
 impl ReachReport {
@@ -121,16 +125,26 @@ impl ReachReport {
     pub fn action(&self) -> Option<&'static str> {
         match &self.case {
             Case::DoubleNat { .. } => Some(
-                "Ask a member who has a server to run `pooch relay`, then start again with `pooch host --backup-relay <its address>`.",
+                "Ask your internet provider for a public IPv4 address of your own. Until then, only people on your own network can join.",
             ),
-            Case::LanOnly(_) if self.mapping.is_none() => Some(
-                "Let Pooch ask your router by starting without --no-port-mapping, or use a member's backup server with --backup-relay.",
+            Case::LanOnly(_) if self.mapping.is_none() => {
+                Some("Let Pooch ask your router by starting without --no-port-mapping.")
+            }
+            Case::LanOnly(_) if self.router_silent() => Some(
+                "Your router gave no answer. UPnP may be off in its settings, or a firewall on this computer kept the answer out.",
             ),
-            Case::LanOnly(_) => Some(
-                "Turn on UPnP in your router's settings, or ask a member who has a server to run `pooch relay`.",
-            ),
+            Case::LanOnly(_) => Some("Turn on UPnP in your router's settings."),
             _ => None,
         }
+    }
+
+    /// The router was asked, and nothing answered at all: it may not do
+    /// such things, or the answer didn't get through to us.
+    pub fn router_silent(&self) -> bool {
+        self.mapping.as_ref().is_some_and(|m| {
+            let said = m.protocols.is_some_and(|(u, n, p)| u || n || p);
+            !said && m.udp.is_none() && m.tcp.is_none()
+        })
     }
 }
 
@@ -160,6 +174,8 @@ pub fn decide(input: &LadderInput, relay_port: u16, quic_port: u16) -> ReachRepo
         invite_direct: Vec::new(),
         mapping: input.mapping.clone(),
         tunnel_requested: input.tunnel_requested,
+        relay_port,
+        quic_port,
     };
     if input.loopback_only {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -464,7 +480,24 @@ mod tests {
         );
         assert_eq!(r.case, Case::LanOnly(lan()));
         assert!(r.tunnel_requested);
-        assert!(r.action().is_some_and(|a| a.contains("UPnP")));
+        // No answer: that may be this computer's own firewall.
+        assert!(r.router_silent());
+        let what = r.action().unwrap();
+        assert!(what.contains("UPnP may be off") && what.contains("firewall"));
+        let refused = decide(
+            &LadderInput {
+                lan_ip: lan(),
+                mapping: Some(MappingResult {
+                    protocols: Some((true, false, false)),
+                    ..MappingResult::default()
+                }),
+                ..Default::default()
+            },
+            4433,
+            4434,
+        );
+        assert!(!refused.router_silent());
+        assert!(!refused.action().unwrap().contains("firewall"));
         let not_tried = decide(
             &LadderInput {
                 lan_ip: lan(),

@@ -1243,6 +1243,23 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
     if let Some(action) = running.reach.borrow().action() {
         println!("  → {action}");
     }
+    {
+        let r = running.reach.borrow();
+        if r.case != pooch_core::reach::Case::Loopback {
+            println!(
+                "People come in by two ports: {} (TCP) and {} (UDP). A firewall on this computer may keep them out.",
+                r.relay_port, r.quic_port
+            );
+            let (_, lines) =
+                pooch_core::firewall::here(r.relay_port, r.quic_port, r.router_silent());
+            if !lines.is_empty() {
+                println!("  → ufw is installed here. If people can't connect, type:");
+                for l in lines {
+                    println!("      {l}");
+                }
+            }
+        }
+    }
     println!(
         "Files: up to {} each; {} of {} used.",
         pooch_files::size_words(limits.file_limits.max_file),

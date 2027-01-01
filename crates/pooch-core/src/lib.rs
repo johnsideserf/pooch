@@ -54,6 +54,7 @@ pub mod entries;
 pub mod error;
 pub mod faces;
 pub mod files;
+pub mod firewall;
 pub mod group;
 pub mod host;
 pub mod joining;

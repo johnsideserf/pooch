@@ -55,6 +55,11 @@ pub enum ActionKind {
     AskJoinerToCheck,
     /// Ask a member with a server to run a backup server.
     UseBackupServer,
+    /// Open the ports by hand: in the router, or in this computer's
+    /// firewall.
+    OpenPorts,
+    /// Ask the internet provider for a public address.
+    AskProvider,
     /// Turn on UPnP in the router, or use a backup server.
     EnableRouterMapping,
     /// It repairs itself.
@@ -189,6 +194,33 @@ pub struct CommunityFacts {
     pub profiles: Vec<ProfileFacts>,
 }
 
+/// `ufw`, a firewall that many Linux desktops come with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ufw {
+    /// Not installed.
+    #[default]
+    Absent,
+    /// Installed and switched off.
+    Off,
+    /// Switched on. What it lets in only root may see.
+    On,
+    /// Installed, and its settings can't be read.
+    Unknown,
+}
+
+/// What a host's computer has to let in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ports {
+    /// The relay's.
+    pub tcp: u16,
+    /// The connections'.
+    pub udp: u16,
+    /// Whether `ufw` is in front of them.
+    pub ufw: Ufw,
+    /// What to type to let them through it.
+    pub lines: Vec<String>,
+}
+
 /// The host's reachability, as the ladder saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReachFacts {
@@ -224,6 +256,14 @@ pub struct MappingFacts {
     pub tcp: Option<String>,
 }
 
+impl MappingFacts {
+    /// Something in the network answered at all.
+    fn answered(&self) -> bool {
+        let said = self.protocols.is_some_and(|(u, n, p)| u || n || p);
+        said || self.udp.is_some() || self.tcp.is_some()
+    }
+}
+
 /// Everything the doctor looks at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
@@ -250,6 +290,8 @@ pub struct Facts {
     pub reach: Option<ReachFacts>,
     /// Port mapping details, if this computer hosts.
     pub mapping: Option<MappingFacts>,
+    /// The ports people come in by, if this computer hosts for others.
+    pub ports: Option<Ports>,
     /// `--tunnel` was asked for.
     pub tunnel_requested: bool,
     /// An invite link to show, if one was made.
@@ -369,6 +411,9 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
     // Hosting.
     if let Some(r) = &facts.reach {
         reach_findings(r, facts.mapping.as_ref(), facts.tunnel_requested, &mut out);
+    }
+    if let Some(p) = &facts.ports {
+        port_findings(p, &mut out);
     }
     if let Some(link) = &facts.invite_link {
         out.push(f(
@@ -540,7 +585,7 @@ fn profile_findings(c: &CommunityFacts, p: &ProfileFacts, out: &mut Vec<Finding>
             )
             .act(
                 ActionKind::CheckHostOnline,
-                "Check that the host's computer is on and running Pooch, and that you're online.",
+                "Check that the host's computer is on and running Pooch, and that you're online. If both are so, a firewall on the host's computer may keep you out, or it has a new address: ask for a new invite link and run `pooch join` with it.",
             )
             .det(format!("tried {tried}")),
         ),
@@ -594,6 +639,33 @@ fn storage_findings(c: &CommunityFacts, used: u64, max: u64, out: &mut Vec<Findi
         )
     };
     out.push(finding.det(detail));
+}
+
+/// The ports a host needs, and what may be in front of them on this very
+/// computer. Nobody but root can see whether they are open.
+fn port_findings(p: &Ports, out: &mut Vec<Finding>) {
+    let ports = format!("{} (TCP) and {} (UDP)", p.tcp, p.udp);
+    out.push(match p.ufw {
+        Ufw::On | Ufw::Unknown => f(
+            "firewall.ufw",
+            Level::Note,
+            format!(
+                "This computer's firewall (ufw) {}. It keeps people out unless it lets in {ports}. Pooch can't see whether it does.",
+                if p.ufw == Ufw::On { "is on" } else { "may be on" }
+            ),
+        )
+        .act(
+            ActionKind::OpenPorts,
+            format!("If people can't connect, type:\n         {}", p.lines.join("\n         ")),
+        ),
+        Ufw::Off | Ufw::Absent => f(
+            "firewall.ports",
+            Level::Ok,
+            format!(
+                "People come in by {ports}. If they can't, a firewall on this computer may be in the way."
+            ),
+        ),
+    });
 }
 
 fn reach_findings(
@@ -662,8 +734,8 @@ fn reach_findings(
             format!("Your router let in direct connections at {external}, but not the fallback route some networks need."),
         )
         .act(
-            ActionKind::UseBackupServer,
-            "Ask a member with a server to run `pooch relay` and start with --backup-relay.",
+            ActionKind::OpenPorts,
+            "If somebody can't connect, open the TCP port named below in your router by hand.",
         ),
         ReachFacts::DoubleNat(_) => f(
             "reach.double_nat",
@@ -671,13 +743,22 @@ fn reach_findings(
             "Your router let Pooch in, but your internet provider has another router in front of it, so people outside can't reach you.",
         )
         .act(
-            ActionKind::UseBackupServer,
-            "Ask a member with a server to run `pooch relay`, then start with --backup-relay <its address>.",
+            ActionKind::AskProvider,
+            "Ask your internet provider for a public IPv4 address of your own. Until then, only people on your own network can join.",
         ),
         ReachFacts::BackupRelay(url) => f(
             "reach.backup",
             Level::Ok,
             format!("People connect through your backup server ({url})."),
+        ),
+        ReachFacts::LanOnly if mapping.is_some_and(|m| m.tried && !m.answered()) => f(
+            "reach.router_silent",
+            Level::Problem,
+            "Only people on your own network can join: Pooch got no answer from your router.",
+        )
+        .act(
+            ActionKind::EnableRouterMapping,
+            "UPnP may be off in the router's settings, or a firewall on this computer kept the answer out. Look at both, then start hosting again.",
         ),
         ReachFacts::LanOnly => f(
             "reach.lan_only",
@@ -686,7 +767,7 @@ fn reach_findings(
         )
         .act(
             ActionKind::EnableRouterMapping,
-            "Turn on UPnP in your router's settings, or ask a member with a server to run `pooch relay`.",
+            "Turn on UPnP in your router's settings, then start hosting again.",
         ),
     };
     let mut finding = finding;
@@ -701,7 +782,7 @@ fn reach_findings(
             )
             .act(
                 ActionKind::UseBackupServer,
-                "Use a backup server for now: `pooch relay` on a member's server.",
+                "For a new community, a member's server can stand in: `pooch relay` there, and `pooch host --backup-relay <its address>` when you start the community.",
             ),
         );
     }
@@ -781,6 +862,7 @@ mod tests {
             newest_seen_ms: Some(NOW - 1000),
             reach: None,
             mapping: None,
+            ports: None,
             tunnel_requested: false,
             invite_link: None,
         }
@@ -847,7 +929,7 @@ Everything that matters looks fine.
 [note] The last change saved for you in pack was cut off, probably by a crash. Pooch will drop it and fetch it again from the community.
        → Nothing to do: it repairs itself next time Pooch opens this community.
 [FIX ] Can't reach the community's server (you in pack).
-       → Check that the host's computer is on and running Pooch, and that you're online.
+       → Check that the host's computer is on and running Pooch, and that you're online. If both are so, a firewall on the host's computer may keep you out, or it has a new address: ask for a new invite link and run `pooch join` with it.
 [note] This computer's clock seems about 20 minutes behind other members'. Message times may look odd; nothing else is affected.
        → Turn on automatic date and time in your system settings.
 
@@ -990,6 +1072,72 @@ Everything that matters looks fine.
         assert!(text.contains(
             "[FIX ] Only people on your own network can join: your router didn't let Pooch in automatically."
         ));
+        for f in diagnose(&facts) {
+            let advice = f.action.unwrap_or_default();
+            assert!(!advice.contains("relay"), "only a new community: {advice}");
+        }
+    }
+
+    /// A router that gave no answer may have given one: a firewall here
+    /// drops it on the way in.
+    #[test]
+    fn a_silent_router_isnt_blamed_for_a_firewall_here() {
+        let silent = MappingFacts {
+            tried: true,
+            protocols: Some((false, false, false)),
+            ..Default::default()
+        };
+        let mut facts = healthy();
+        facts.reach = Some(ReachFacts::LanOnly);
+        for m in [
+            silent.clone(),
+            MappingFacts {
+                protocols: None,
+                ..silent
+            },
+        ] {
+            facts.mapping = Some(m);
+            let fs = diagnose(&facts);
+            assert_plain(&fs);
+            let f = fs.iter().find(|f| f.code.starts_with("reach.")).unwrap();
+            assert_eq!(f.code, "reach.router_silent");
+            assert!(f.message.contains("no answer"), "{}", f.message);
+            let what = f.action.as_deref().unwrap();
+            assert!(
+                what.contains("may be off") && what.contains("firewall"),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_is_told_its_ports_and_about_the_firewall() {
+        let mut facts = healthy();
+        let ports = |ufw| Ports {
+            tcp: 26248,
+            udp: 22342,
+            ufw,
+            lines: vec!["sudo ufw allow 26248/tcp".into(), "second".into()],
+        };
+        for (ufw, code, said) in [
+            (Ufw::On, "firewall.ufw", "(ufw) is on"),
+            (Ufw::Unknown, "firewall.ufw", "(ufw) may be on"),
+            (Ufw::Off, "firewall.ports", "may be in the way"),
+            (Ufw::Absent, "firewall.ports", "may be in the way"),
+        ] {
+            facts.ports = Some(ports(ufw));
+            let fs = diagnose(&facts);
+            assert_plain(&fs);
+            let f = fs.iter().find(|f| f.code.starts_with("firewall.")).unwrap();
+            assert_eq!(f.code, code);
+            for s in [said, "26248 (TCP)", "22342 (UDP)"] {
+                assert!(f.message.contains(s), "{s}: {}", f.message);
+            }
+            // It can't be seen, so nothing is claimed to be wrong.
+            assert_ne!(f.level, Level::Problem);
+            let lines = render(&fs, false).contains("\n         sudo ufw allow 26248/tcp\n");
+            assert_eq!(lines, code == "firewall.ufw");
+        }
     }
 
     #[test]

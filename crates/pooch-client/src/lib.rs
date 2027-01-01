@@ -401,7 +401,14 @@ impl Client {
         let rt = tokio::runtime::Handle::current();
         aside(move || {
             let facts = rt.block_on(pooch_core::doctor::gather(&opts));
-            pooch_doctor::diagnose(&facts).iter().map(finding).collect()
+            // How people reach a community hosted here is in the app's own
+            // words beside this, from the running host ([`Host::reach_info`]).
+            // The doctor would only guess: it doesn't ask the router again.
+            pooch_doctor::diagnose(&facts)
+                .iter()
+                .filter(|f| !f.code.starts_with("reach.") && !f.code.starts_with("firewall."))
+                .map(finding)
+                .collect()
         })
         .await
     }

@@ -31,7 +31,7 @@ const BY_KIND: Partial<Record<ActionKind, AppAction>> = {
   },
   set_clock: { text: "Turn on automatic date and time in your computer's settings.", fix: false },
   check_host_online: {
-    text: 'Ask the host whether their computer is on and running Pooch. If it is, check your own internet connection.',
+    text: 'Ask the host whether their computer is on and running Pooch, and whether a firewall on it lets Pooch through. If all is well there, check your own internet connection.',
     fix: false,
   },
   leave_test_mode: {
@@ -39,7 +39,9 @@ const BY_KIND: Partial<Record<ActionKind, AppAction>> = {
     fix: false,
   },
   ask_joiner_to_check: { text: "If someone can't join, ask them to open Pooch's Connection panel.", fix: false },
-  use_backup_server: { text: 'Ask a member who runs a server to set up a backup server for you.', fix: false },
+  use_backup_server: { text: 'A member with a server can only stand in for a new community, started with the command line.', fix: false },
+  open_ports: { text: "Open Pooch's two ports by hand, in your router or in this computer's firewall.", fix: false },
+  ask_provider: { text: 'Ask your internet provider for a public IPv4 address of your own.', fix: false },
   enable_router_mapping: {
     text: "Turn on UPnP in your router's settings, then switch hosting off and on again.",
     fix: false,
@@ -70,11 +72,11 @@ const BY_CODE: Record<string, AppAction> = {
     fix: false,
   },
   'reach.mapped_partly': {
-    text: "If someone can't join, ask a member who runs a server to set up a backup server for you.",
+    text: "If someone can't join, open Pooch's TCP port in your router by hand.",
     fix: false,
   },
   'reach.double_nat': {
-    text: 'Ask a member who runs a server to set up a backup server for you.',
+    text: 'Ask your internet provider for a public IPv4 address of your own.',
     fix: false,
   },
   'connection.refused': { text: "Ask the community's owner to let this device back in.", fix: false },
@@ -106,12 +108,14 @@ export function reachAction(r: HostReach): string {
     case 'router_opened':
       return 'People can join from anywhere with an invite link.';
     case 'router_partly':
-      return "Most people can join. If someone can't, ask a member who runs a server to set up a backup server for you.";
+      return "Most people can join. If someone can't, open the TCP port below in your router by hand.";
     case 'double_nat':
-      return 'Ask a member who runs a server to set up a backup server for you.';
+      return 'Ask your internet provider for a public IPv4 address of your own. Until then, only people on your network can join.';
     case 'backup_server':
       return 'People join through your backup server.';
     case 'same_network_only':
-      return "Turn on UPnP in your router's settings, then switch hosting off and on again.";
+      return r.router_silent
+        ? "Your router gave no answer. UPnP may be off in its settings, or a firewall on this computer kept the answer out. Look at both, then switch hosting off and on again."
+        : "Turn on UPnP in your router's settings, then switch hosting off and on again.";
   }
 }

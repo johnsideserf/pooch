@@ -1135,6 +1135,26 @@ pub struct HostReach {
     pub summary: String,
     /// People outside this network can probably join.
     pub outside_can_join: bool,
+    /// What this computer has to let in (not in test mode).
+    #[serde(default)]
+    pub ports: Option<HostPorts>,
+    /// The router was asked, and nothing answered.
+    #[serde(default)]
+    pub router_silent: bool,
+}
+
+/// The ports people come in by, and the firewall in front of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPorts {
+    /// The relay's.
+    pub tcp: u16,
+    /// The connections'.
+    pub udp: u16,
+    /// `ufw` is switched on here. Whether it lets these in can't be seen.
+    pub ufw: bool,
+    /// What to type to let them through `ufw`; empty if it is off or not
+    /// there.
+    pub lines: Vec<String>,
 }
 
 /// A hosted community's live state.
@@ -1268,9 +1288,14 @@ pub enum ActionKind {
     LeaveTestMode,
     /// It should work; if someone can't join, they check on their side.
     AskJoinerToCheck,
-    /// Ask a member with a server to run a backup server.
+    /// For a new community: ask a member with a server to run a backup
+    /// server.
     UseBackupServer,
-    /// Turn on UPnP in the router, or use a backup server.
+    /// Open the ports by hand, in the router or this computer's firewall.
+    OpenPorts,
+    /// Ask the internet provider for a public address.
+    AskProvider,
+    /// Turn on UPnP in the router.
     EnableRouterMapping,
     /// It repairs itself.
     SelfRepairs,

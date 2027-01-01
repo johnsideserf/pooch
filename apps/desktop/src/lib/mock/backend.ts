@@ -75,6 +75,7 @@ import type {
   FileLimits,
   GivenRole,
   Hosting,
+  HostReach,
   KeptFiles,
   LinksOff,
   MemberInfo,
@@ -163,6 +164,11 @@ interface Community {
 }
 
 const RANK: Record<Role, number> = { owner: 3, admin: 2, mod: 1, member: 0, removed: 0 };
+const ROUTER_OPENED: HostReach = {
+  case: 'router_opened',
+  summary: 'Your router opened a port for Pooch, so friends can join from anywhere.',
+  outside_can_join: true,
+};
 
 const ENDED: Record<EndedHow, string> = {
   removed: "You've been removed from this community. You can come back if someone there sends you a new invite link.",
@@ -266,6 +272,21 @@ export class MockBackend {
   hidden = false;
   /** Clean-ups stay where they are while this is on. */
   holdCleanUps = false;
+  /** The firewall ufw is on here. */
+  ufw = false;
+
+  withPorts(r: HostReach): HostReach {
+    const lines = ["sudo ufw allow 26248/tcp comment 'Pooch'", "sudo ufw allow 22342/udp comment 'Pooch'"];
+    return { ...r, ports: { tcp: 26248, udp: 22342, ufw: this.ufw, lines: this.ufw ? lines : [] } };
+  }
+
+  /** How people reach a community hosted here, from now on. */
+  setReach(id: string, r: HostReach) {
+    const c = this.c(id);
+    c.hosting = { ...c.hosting, reach: this.withPorts(r) };
+    this.emit({ kind: 'hosting', community: id, hosting: c.hosting });
+  }
+
   /** The next invite link is for this community (by ID), which you are in. */
   linkOf: string | null = null;
   /** Nobody answers while a code is being used. */
@@ -578,11 +599,7 @@ export class MockBackend {
       hosting: hostedHere
         ? {
             running: true,
-            reach: {
-              case: 'router_opened',
-              summary: 'Your router opened a port for Pooch, so friends can join from anywhere.',
-              outside_can_join: true,
-            },
+            reach: this.withPorts(ROUTER_OPENED),
             problem: null,
           }
         : { running: false, reach: null, problem: null },
@@ -866,11 +883,7 @@ export class MockBackend {
         while (this.holdHosting) await new Promise((r) => setTimeout(r, 20));
         c.hosting = {
           running: true,
-          reach: {
-            case: 'router_opened',
-            summary: 'Your router opened a port for Pooch, so friends can join from anywhere.',
-            outside_can_join: true,
-          },
+          reach: this.withPorts(ROUTER_OPENED),
           problem: null,
         };
         this.emit({ kind: 'hosting', community: c.info.id, hosting: c.hosting });

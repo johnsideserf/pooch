@@ -11,6 +11,7 @@
   import FileLimitsForm from './FileLimitsForm.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
+  import PortsNote from './PortsNote.svelte';
 
   let { cid }: { cid: string } = $props();
 
@@ -118,6 +119,7 @@
             {c.hosting.reach.summary}
           </p>
           <p class="todo">{reachAction(c.hosting.reach)}</p>
+          {#if c.hosting.reach.ports}<PortsNote ports={c.hosting.reach.ports} />{/if}
         {/if}
         <p class="hint">
           {c.online.length === 1 ? '1 device is' : `${c.online.length} devices are`} connected right now.

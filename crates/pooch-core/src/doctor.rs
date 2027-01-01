@@ -245,6 +245,7 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
         newest_seen_ms: None,
         reach: None,
         mapping: None,
+        ports: None,
         tunnel_requested: opts.tunnel,
         invite_link: None,
     };
@@ -315,6 +316,16 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
             h.relay_port,
             h.quic_port,
         );
+        if !loopback {
+            let (ufw, lines) =
+                crate::firewall::here(h.relay_port, h.quic_port, report.router_silent());
+            facts.ports = Some(pooch_doctor::Ports {
+                tcp: h.relay_port,
+                udp: h.quic_port,
+                ufw,
+                lines,
+            });
+        }
         facts.reach = Some(match report.case {
             Case::Loopback => ReachFacts::Loopback,
             Case::PublicIp(ip) => ReachFacts::PublicIp(ip.to_string()),

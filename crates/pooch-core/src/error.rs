@@ -241,10 +241,10 @@ fn unreachable_action(scope: LinkScope, mac: bool) -> &'static str {
     }
     match scope {
         LinkScope::Anywhere => say!(
-            "Ask the host whether Pooch is open and hosting, and check that you're online. Then try the same link again."
+            "Ask the host whether Pooch is open and hosting, and whether a firewall on their computer lets it through. Check that you're online. Then try the same link again."
         ),
         LinkScope::HomeNetwork => say!(
-            "Connect to the same Wi-Fi or router as the host, and ask whether Pooch is open and hosting there. Then try the same link again."
+            "Connect to the same Wi-Fi or router as the host, and ask whether Pooch is open and hosting there, and whether a firewall on that computer lets it through. Then try the same link again."
         ),
         LinkScope::ThisComputer => {
             "Open it on that computer, or ask the host for a link that works from yours."

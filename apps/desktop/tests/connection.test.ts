@@ -20,7 +20,7 @@ describe('the words', () => {
     const w = connectionWords(facts({}));
     expect(w.short).toBe("Can't reach Book club");
     expect(w.text).toBe("Can't reach Book club. The host's computer may be off.");
-    expect(w.more).toMatch(/new address.*new invite link.*check your own internet connection/);
+    expect(w.more).toMatch(/firewall.*new address.*new invite link.*check your own internet connection/);
   });
 
   it('no answer while another community is connected: your own connection seems to work', () => {

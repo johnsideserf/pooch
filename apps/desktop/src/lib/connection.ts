@@ -43,7 +43,7 @@ const words = (tone: Tone, short: string, text: string, more = '', tiny = short)
 
 /** The host is there, and still doesn't answer. */
 const HOST_MOVED =
-  'If it is on, it may have a new address: ask the host for a new invite link, and paste it under + and "Join with a link". You stay who you are.';
+  'If it is on, a firewall there may keep you out, or it has a new address: ask the host for a new invite link, and paste it under + and "Join with a link". You stay who you are.';
 
 /** Your own community: this computer's server, not "the host". */
 function own(hosting: Hosting | null | undefined, waiting: boolean): Words {
