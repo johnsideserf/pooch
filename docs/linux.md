@@ -56,7 +56,9 @@ But if the only address they can use stops working, they are cut off. That happe
 
 ## Update
 
-Close Pooch, then install the newer package in the same way as the first. Your communities stay. If Pooch was still open, close it and open it again: until then the old version goes on running.
+Close Pooch, then install the newer package in the same way as the first. If Pooch was still open, close it and open it again: until then the old version goes on running.
+
+Your communities stay on the computer, but until the first finished version a newer Pooch can't always read them. Then it says so and changes nothing. You have to start your community again and invite everybody anew. Before you update, ask whoever gave you the package whether this is such a version. Everybody in a community needs to change over at about the same time.
 
 Nothing tells you about new versions yet.
 
