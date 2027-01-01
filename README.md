@@ -101,4 +101,6 @@ Copyright (C) 2026 John Sideserf and contributors. Pooch is open source, under t
 
 Two [additional terms](LICENSE-ADDITIONAL-TERMS.md) apply: Pooch may be distributed through app stores, and the name and logo aren't part of the licence.
 
+Pooch contains work by many other people. Their notices are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), and the app and `pooch licences` show them too.
+
 The name also stands for Private Owner-Operated Community Hub.

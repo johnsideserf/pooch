@@ -1,0 +1,15 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Pooch
+Source: https://github.com/johnsideserf/pooch
+
+Files: *
+Copyright: 2026 John Sideserf and contributors
+License: AGPL-3.0-only with additional terms
+ Pooch is under the GNU Affero General Public License, version 3 only, with
+ additional terms. Both are beside the app:
+ .
+ /usr/lib/Pooch/LICENSE
+ /usr/lib/Pooch/LICENSE-ADDITIONAL-TERMS.md
+ .
+ The notices of the work by others that is part of Pooch are in
+ /usr/lib/Pooch/THIRD-PARTY-NOTICES.txt

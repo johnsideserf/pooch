@@ -14,7 +14,7 @@
   import KeptFilesForm from './KeptFilesForm.svelte';
   import Modal from './Modal.svelte';
 
-  let { cid, title = 'Settings', at }: { cid: string | null; title?: string; at?: 'downloaded' } = $props();
+  let { cid, title = 'Settings', at }: { cid: string | null; title?: string; at?: 'downloaded' | 'about' } = $props();
 
   const c = $derived(cid ? app.communities[cid] : null);
   // svelte-ignore state_referenced_locally
@@ -74,7 +74,7 @@
             name="theme"
             checked={(app.prefs.theme ?? 'dark') === value}
             onchange={() => app.setTheme(value as 'dark' | 'light' | 'system')}
-            data-autofocus={(app.prefs.theme ?? 'dark') === value ? '' : undefined}
+            data-autofocus={at !== 'about' && (app.prefs.theme ?? 'dark') === value ? '' : undefined}
           />
           {label}
         </label>
@@ -236,7 +236,7 @@
 
   {#if cid && c}{#key cid}<CodeSettings {cid} /><DeviceList {cid} /><KeptFilesForm {cid} focus={at === 'downloaded'} />{/key}{/if}
 
-  <AboutPooch />
+  <AboutPooch focus={at === 'about'} />
 </Modal>
 
 <style>

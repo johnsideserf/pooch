@@ -44,6 +44,9 @@ export default defineConfig(() => ({
     port,
     strictPort: true,
     watch: { ignored: ['**/src-tauri/**'] },
+    // The "Licences" page shows three files from the top of the repository,
+    // and asks for them with `?raw`.
+    fs: { allow: ['.', ...['LICENSE', 'LICENSE-ADDITIONAL-TERMS.md', 'THIRD-PARTY-NOTICES.txt'].map((f) => `../../${f}?raw`)] },
   },
   preview: {
     host: '127.0.0.1',
@@ -56,6 +59,8 @@ export default defineConfig(() => ({
     sourcemap: false,
     // Keep the bundle self-contained: no remote anything.
     assetsInlineLimit: 0,
+    // The licence notices are about 750 kB, loaded when somebody opens them.
+    chunkSizeWarningLimit: 1000,
   },
   resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
   test: {
