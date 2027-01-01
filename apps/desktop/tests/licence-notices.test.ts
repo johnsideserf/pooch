@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { fits, sourceNotices, split, write, type Found } from '../scripts/notices/text.ts';
+import { everywhere, ships, type Meta } from '../scripts/notices/tree.ts';
 import { readNotices } from '../src/lib/licences.ts';
 
 const root = new URL('../../../', import.meta.url);
@@ -93,6 +94,62 @@ describe('notices inside source files', () => {
     const body = 'Permission to copy, modify, and distribute this work is hereby granted. '.repeat(6).trim();
     const src = `// Copyright © 2017 W3C®.\n// The licence is below.\n\n// --- LICENCE ---\n//\n// ${body}\n\nfn main() {}\n`;
     expect(sourceNotices(src)).toEqual({ lines: ['Copyright © 2017 W3C®.'], texts: [`--- LICENCE ---\n\n${body}`] });
+  });
+});
+
+describe('which crates ship', () => {
+  const meta = (edges: [string, string, string | null, (string | null)?][]): Meta => {
+    const names = [...new Set(edges.flatMap(([a, b]) => [a, b]))];
+    return {
+      packages: names.map((name) => ({ id: `id of ${name}`, name, version: '1.0.0' })),
+      resolve: {
+        nodes: names.map((name) => ({
+          id: `id of ${name}`,
+          deps: edges
+            .filter(([a]) => a === name)
+            .map(([, b, target, kind = null]) => ({ pkg: `id of ${b}`, dep_kinds: [{ kind, target }] })),
+        })),
+      },
+    };
+  };
+  const always = everywhere(
+    meta([
+      ['app', 'files', null],
+      ['app', 'derive', null],
+      ['files', 'windows', 'cfg(windows)'],
+      ['derive', 'files', null],
+      ['derive', 'swift', 'cfg(target_os = "macos")'],
+      // (Its own tests use it everywhere.)
+      ['files', 'windows', null, 'dev'],
+      ['swift', 'base', null],
+    ]),
+  );
+  const line = (depth: number, name: string, more = '') => `${depth}${name} v1.0.0${more}|MIT`;
+
+  it('leaves out what a macro uses only on the computer that builds', () => {
+    const app = line(0, 'app', ' (/src/app)');
+    const linux = [app, line(1, 'derive', ' (proc-macro)'), line(2, 'files'), line(1, 'files')];
+    const windows = [app, line(1, 'derive', ' (proc-macro)'), line(2, 'files'), line(3, 'windows'), line(1, 'files')];
+    const mac = [app, line(1, 'derive', ' (proc-macro)'), line(2, 'files'), line(2, 'swift'), line(3, 'base'), line(1, 'files')];
+    for (const tree of [linux, windows, mac]) {
+      expect([...ships(tree.join('\r\n'), always)].sort()).toEqual([
+        ['app 1.0.0', 'MIT'],
+        ['derive 1.0.0', 'MIT'],
+        ['files 1.0.0', 'MIT'],
+      ]);
+    }
+  });
+
+  it('keeps what the program itself uses on one system', () => {
+    const tree = [line(0, 'app'), line(1, 'derive', ' (proc-macro)'), line(2, 'files'), line(1, 'files'), line(2, 'windows')];
+    expect([...ships(tree.join('\n'), always).keys()].sort()).toEqual(['app 1.0.0', 'derive 1.0.0', 'files 1.0.0', 'windows 1.0.0']);
+  });
+
+  it('finds what a crate uses where cargo writes it down, also below something left out', () => {
+    const more = new Set([...always, 'derive 1.0.0 > quote 1.0.0', 'base 1.0.0 > quote 1.0.0', 'quote 1.0.0 > ident 1.0.0']);
+    const tree = [line(0, 'app'), line(1, 'derive', ' (proc-macro)'), line(2, 'swift'), line(3, 'base'), line(4, 'quote'), line(5, 'ident')];
+    const names = [...ships([...tree, `${line(2, 'quote')} (*)`].join('\n'), more).keys()].sort();
+    expect(names).toEqual(['app 1.0.0', 'derive 1.0.0', 'ident 1.0.0', 'quote 1.0.0']);
   });
 });
 

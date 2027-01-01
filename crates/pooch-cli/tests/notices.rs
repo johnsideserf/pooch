@@ -4,10 +4,12 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use serde_json::Value;
 
 /// The crates whose programs ship, and the systems they are built for. The
 /// same lists are in apps/desktop/scripts/notices/make.ts.
@@ -81,15 +83,15 @@ fn allowed() -> BTreeSet<String> {
         .collect()
 }
 
-/// What cargo builds into `package` for `target`: name, version, licence.
-fn tree(package: &str, target: &str) -> Vec<(String, String, String)> {
+/// What cargo prints. Offline if it can be.
+fn cargo(args: &[&str]) -> String {
     let run = |offline: &[&str]| {
         Command::new(env!("CARGO"))
             .current_dir(root())
             // (Somebody may have set CARGO_TERM_COLOR, as our CI does.)
-            .args(["tree", "--color", "never"])
-            .args(["--locked", "-p", package, "--target", target])
-            .args(["-e", "normal", "--prefix", "none", "--format", "{p}|{l}"])
+            .args(["--color", "never"])
+            .args(args)
+            .arg("--locked")
             .args(offline)
             .output()
             .unwrap()
@@ -101,27 +103,89 @@ fn tree(package: &str, target: &str) -> Vec<(String, String, String)> {
     }
     assert!(
         o.status.success(),
-        "cargo tree: {}",
+        "cargo {args:?}: {}",
         String::from_utf8_lossy(&o.stderr)
     );
-    String::from_utf8(o.stdout)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| {
-            let (what, licence) = l.split_once('|').unwrap();
-            let mut words = what.split(' ');
-            let (name, version) = (words.next().unwrap(), words.next().unwrap());
-            // Our own crates are in this folder.
-            let ours = name.starts_with("pooch-") && words.any(|w| w.starts_with('('));
-            (!ours).then(|| {
-                (
-                    name.to_string(),
-                    version[1..].to_string(),
-                    licence.trim_end_matches(" (*)").to_string(),
-                )
-            })
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// What one crate uses on every system, as "user 1.0.0 > used 1.0.0".
+fn everywhere() -> BTreeSet<String> {
+    let all: Value = serde_json::from_str(&cargo(&["metadata", "--format-version", "1"])).unwrap();
+    let list = |v: &Value| v.as_array().unwrap().clone();
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let names: BTreeMap<String, String> = list(&all["packages"])
+        .iter()
+        .map(|p| {
+            let name = format!("{} {}", text(&p["name"]), text(&p["version"]));
+            (text(&p["id"]), name)
         })
+        .collect();
+    let mut always = BTreeSet::new();
+    for user in list(&all["resolve"]["nodes"]) {
+        for used in list(&user["deps"]) {
+            let kinds = list(&used["dep_kinds"]);
+            if kinds
+                .iter()
+                .any(|k| k["kind"].is_null() && k["target"].is_null())
+            {
+                let (user, used) = (&names[&text(&user["id"])], &names[&text(&used["pkg"])]);
+                always.insert(format!("{user} > {used}"));
+            }
+        }
+    }
+    always
+}
+
+/// The crates by others that end up in `package` for `target`: name and
+/// version, and licence.
+fn tree(package: &str, target: &str, always: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut args = vec!["tree", "-p", package, "--target", target, "-e", "normal"];
+    args.extend(["--prefix", "depth", "--format", "{p}|{l}"]);
+    ships(&cargo(&args), always)
+}
+
+/// Rust's macros run while Pooch is built. So cargo chooses what they use for
+/// the computer that builds, whatever `--target` says. Nothing of what they
+/// use on one system only gets into Pooch, and the notices have to be the same
+/// wherever they are made: below a macro, only what is used on every system
+/// counts. (apps/desktop/scripts/notices/tree.ts does the same.)
+fn ships(tree: &str, always: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut above: Vec<(String, bool)> = Vec::new();
+    let mut uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut licences = BTreeMap::new();
+    for line in tree.lines().filter(|l| !l.is_empty()) {
+        let (what, licence) = line.split_once('|').unwrap();
+        let name = what.trim_start_matches(|c: char| c.is_ascii_digit());
+        let depth: usize = what[..what.len() - name.len()].parse().unwrap();
+        let mut words = name.splitn(3, ' ');
+        let (name, version) = (words.next().unwrap(), words.next().unwrap());
+        let rest = words.next().unwrap_or_default();
+        let id = format!("{name} {}", &version[1..]);
+        above.truncate(depth);
+        let mut in_macro = false;
+        if let Some((user, a_macro)) = above.last() {
+            in_macro = *a_macro;
+            if !in_macro || always.contains(&format!("{user} > {id}")) {
+                uses.entry(user.clone()).or_default().insert(id.clone());
+            }
+        }
+        above.push((id.clone(), in_macro || rest.contains("(proc-macro)")));
+        // Our own crates are in this folder.
+        let ours = name.starts_with("pooch-") && rest.starts_with('(');
+        let licence = licence.trim_end_matches(" (*)").to_string();
+        licences.insert(id, (!ours).then_some(licence));
+    }
+    // cargo writes down what a crate uses only once, so follow it from the top.
+    let mut seen = BTreeSet::new();
+    let mut next: Vec<String> = above.into_iter().take(1).map(|a| a.0).collect();
+    while let Some(id) = next.pop() {
+        if seen.insert(id.clone()) {
+            next.extend(uses.get(&id).into_iter().flatten().cloned());
+        }
+    }
+    seen.into_iter()
+        .filter_map(|id| licences[&id].clone().map(|licence| (id, licence)))
         .collect()
 }
 
@@ -142,13 +206,12 @@ fn used(line: &str) -> BTreeSet<(&'static str, &'static str)> {
 
 #[test]
 fn the_notices_name_every_crate_that_ships() {
+    let always = everywhere();
     let mut ships = BTreeSet::new();
     for (product, package) in PRODUCTS {
         for (system, target) in SYSTEMS {
-            for (name, version, licence) in tree(package, target) {
-                ships.insert(format!(
-                    "{name} {version}, {licence}, {product} on {system}"
-                ));
+            for (what, licence) in tree(package, target, &always) {
+                ships.insert(format!("{what}, {licence}, {product} on {system}"));
             }
         }
     }
@@ -185,13 +248,13 @@ fn the_notices_name_every_crate_that_ships() {
 
 #[test]
 fn every_crate_has_an_allowed_licence() {
-    let allowed = allowed();
+    let (allowed, always) = (allowed(), everywhere());
     let mut others = BTreeSet::new();
     for (_, package) in PRODUCTS {
         for (_, target) in SYSTEMS {
-            for (name, version, licence) in tree(package, target) {
+            for (what, licence) in tree(package, target, &always) {
                 if !fits(&licence, &allowed) {
-                    others.insert(format!("{name} {version}: {licence:?}"));
+                    others.insert(format!("{what}: {licence:?}"));
                 }
             }
         }
@@ -201,6 +264,31 @@ fn every_crate_has_an_allowed_licence() {
         "These licences aren't in licences/allowed.txt. Please read docs/licences.md before \
          you add one or look for another crate: {others:#?}"
     );
+}
+
+#[test]
+fn what_a_macro_uses_only_on_the_computer_that_builds_doesnt_ship() {
+    let always = ["derive 1.0.0 > files 1.0.0", "derive 1.0.0 > quote 1.0.0"]
+        .map(String::from)
+        .into();
+    let names = |tree: &str| {
+        let all = ships(tree, &always);
+        assert!(all.values().all(|l| l == "MIT"), "{all:?}");
+        all.into_keys().collect::<Vec<_>>()
+    };
+    let top = "0pooch-app v0.1.0 (/src/app)|AGPL-3.0-only\n1derive v1.0.0 (proc-macro)|MIT\n";
+    let linux = "2files v1.0.0|MIT\n2quote v1.0.0|MIT\n1files v1.0.0|MIT\n";
+    let windows = "2files v1.0.0|MIT\n3windows v1.0.0|MIT\n2quote v1.0.0|MIT\n1files v1.0.0|MIT\n";
+    // quote's own line comes below something that is left out.
+    let mac = "2swift v1.0.0|MIT\n3quote v1.0.0|MIT\n2files v1.0.0|MIT\n2quote v1.0.0|MIT (*)\n\
+               1files v1.0.0|MIT\n";
+    for host in [linux, windows, mac] {
+        let names = names(&format!("{top}{host}"));
+        assert_eq!(names, ["derive 1.0.0", "files 1.0.0", "quote 1.0.0"]);
+    }
+    // But what the program itself uses on one system does.
+    let names = names(&format!("{top}{linux}2windows v1.0.0|MIT\n"));
+    assert!(names.contains(&"windows 1.0.0".to_string()), "{names:?}");
 }
 
 #[test]

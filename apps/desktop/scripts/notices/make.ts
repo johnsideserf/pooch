@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fits, sourceNotices, write, type Found, type Product } from './text.ts';
+import { everywhere, ships, type Meta } from './tree.ts';
 import { inWindow } from './window.ts';
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -105,22 +106,16 @@ function inPackage(name: string, version: string, dir: string): Pick<Found, 'tex
 }
 
 function crates(): Found[] {
-  type Meta = { name: string; version: string; authors: string[]; manifest_path: string; source: string | null };
-  const meta = new Map(
-    (JSON.parse(cargo('metadata', '--locked', '--format-version', '1')) as { packages: Meta[] }).packages.map((p) => [
-      `${p.name} ${p.version}`,
-      p,
-    ]),
-  );
+  type Crate = Meta['packages'][0] & { authors: string[]; manifest_path: string; source: string | null };
+  const all = JSON.parse(cargo('metadata', '--locked', '--format-version', '1')) as Meta & { packages: Crate[] };
+  const meta = new Map(all.packages.map((p) => [`${p.name} ${p.version}`, p]));
+  const always = everywhere(all);
   const found = new Map<string, Found>();
   for (const [product, pkg] of PRODUCTS) {
     for (const [system, target] of SYSTEMS) {
-      const tree = cargo('tree', '--locked', '-p', pkg, '-e', 'normal', '--target', target, '--prefix', 'none', '--format', '{p}|{l}');
-      for (const line of new Set(tree.split(/\r?\n/).filter(Boolean))) {
-        const [what, licence] = line.replace(/ \(\*\)$/, '').split('|');
-        const [name, v] = what.split(' ');
-        const version = v.slice(1);
-        const id = `${name} ${version}`;
+      const tree = cargo('tree', '--locked', '-p', pkg, '-e', 'normal', '--target', target, '--prefix', 'depth', '--format', '{p}|{l}');
+      for (const [id, licence] of ships(tree, always)) {
+        const [name, version] = id.split(' ');
         const m = meta.get(id);
         if (!m) throw new Error(`cargo metadata doesn't know ${id}.`);
         if (!m.source && name.startsWith('pooch-')) continue;

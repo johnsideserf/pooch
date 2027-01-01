@@ -27,7 +27,7 @@ It can also stop and ask you for something:
 
 `apps/desktop/scripts/notices` asks cargo what is built into the app and into `pooch`, for Linux, Windows and macOS, and asks the bundler which npm packages are in the window. It takes the licence files from the packages, and the copyright lines and licences that are written inside their source files. A text that many packages share is in the file once. Every copyright line stays.
 
-It names some packages that only help while Pooch is built (Rust's macros), because what they write ends up in the program.
+It names some packages that only help while Pooch is built (Rust's macros), because what they write ends up in the program. Cargo chooses what a macro uses for the computer that builds, so on Windows or a Mac it lists a few more. Those are left out: they never get into Pooch, and the file is the same wherever it is made.
 
 Two tests keep the file up to date: `crates/pooch-cli/tests/notices.rs` for Rust, and `apps/desktop/tests/licence-notices.test.ts` for the window and for what was added by hand.
 
@@ -35,7 +35,7 @@ Two tests keep the file up to date: `crates/pooch-cli/tests/notices.rs` for Rust
 
 Neither cargo nor the bundler knows about these. They are in `licences/parts.json`, under `others`.
 
-- **Rust's standard library.** Its version is the one that builds the downloads. When that changes, run `node apps/desktop/scripts/notices/rust.ts`, put the version in `licences/parts.json` and make the notices again. No test notices this.
+- **Rust's standard library.** Its version is the one that builds the downloads. When that changes, run `node apps/desktop/scripts/notices/rust.ts` on Linux, put the version in `licences/parts.json` and make the notices again. No test notices this.
 - **Microsoft's WebView2 loader**, inside the Windows app.
 - **The installers.** Tauri's bundler puts parts of NSIS or WiX into the installers for Windows, and a small plug-in for sound and video into the packages for Linux. When `@tauri-apps/cli` is updated, a test fails until somebody has looked at the new version and written it under `with`.
 

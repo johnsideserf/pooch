@@ -5,6 +5,9 @@
 // licences/parts.json:
 //
 //   node apps/desktop/scripts/notices/rust.ts
+//
+// It needs Linux: Rust for Linux contains every package that Rust for Windows
+// or macOS does, and Rust for Windows fewer.
 
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -14,6 +17,7 @@ import { fits, split } from './text.ts';
 const ask = (...args: string[]) => spawnSync('rustc', args, { encoding: 'utf8' }).stdout.trim();
 const rust = ask('--print', 'sysroot');
 const host = /host: (\S+)/.exec(ask('-vV'))?.[1];
+if (!host?.includes('linux')) throw new Error("Please run this on Linux. Rust's library can have fewer packages on another system, and some would be missing.");
 const read = (path: string) => readFileSync(`${rust}/${path}`, 'utf8');
 
 const page = read('share/doc/rust/COPYRIGHT-library.html');
