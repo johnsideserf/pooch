@@ -50,12 +50,9 @@ use crate::GroupError;
 use crate::clock::Clock;
 use crate::engine::{Config, Engine, Local, MyKp, Pending, SecretRec, Snap};
 use crate::ids::GroupKind;
-use crate::pack::pack;
 use crate::storage::{Changes, MlsStorage, StoreMap};
 
 const CONTEXT: &str = "pooch group state v4";
-/// Still read; the next save writes all of it anew.
-const CONTEXT_V3: &str = "pooch group state v3";
 
 /// Records as they are on disk.
 pub type Records = BTreeMap<Vec<u8>, Value>;
@@ -231,46 +228,6 @@ fn under(records: &Records, prefix: &[u8]) -> StoreMap {
         .take_while(|(k, _)| k.starts_with(prefix))
         .map(|(k, v)| (k[prefix.len()..].to_vec(), v.clone()))
         .collect()
-}
-
-/// Records of version 3 as those of today. openmls's values were plain text
-/// there, and a copy of a group was one record with all its values in it.
-fn from_v3(old: &Records) -> Result<Records, WireError> {
-    let copy = |b: &[u8]| {
-        let mut d = Dec::new(b);
-        d.array_of(3)?;
-        let map = d.list(|d| {
-            d.array_of(2)?;
-            Ok((d.bytes()?.to_vec(), pack(d.bytes()?).into()))
-        })?;
-        let s = Snap {
-            map: map.into_iter().collect(),
-            taken_at: d.u64()?,
-            pending: d.opt(dec_pending)?,
-            saved: false,
-        };
-        d.finish()?;
-        Ok::<Snap, WireError>(s)
-    };
-    let mut new = Records::new();
-    for (k, v) in old {
-        let in_group = k.get(34..37).filter(|_| k.starts_with(b"g/"));
-        if in_group == Some(b"/s/") || k.starts_with(b"k/") {
-            new.insert(k.clone(), pack(v).into());
-        } else if in_group == Some(b"/n/") {
-            let rest = [&k[..34], b"/c/", &k[37..]].concat();
-            new.extend(snap_records([k.clone(), rest], &copy(v)?));
-        } else if let Some(name) = k.strip_prefix(b"a/") {
-            // (A bad one stays as it is, and is deleted like any bad one.)
-            match copy(v) {
-                Ok(s) => new.extend(snap_records([k.clone(), [b"b/", name].concat()], &s)),
-                Err(_) => drop(new.insert(k.clone(), v.clone())),
-            }
-        } else {
-            new.insert(k.clone(), v.clone());
-        }
-    }
-    Ok(new)
 }
 
 impl Engine {
@@ -471,16 +428,9 @@ impl Engine {
         let mut d = Dec::new(meta);
         d.array_of(4).map_err(bad)?;
         let version = d.str().map_err(bad)?;
-        let upgraded;
-        let before = version == CONTEXT_V3;
-        let records = if before {
-            upgraded = from_v3(records).map_err(bad)?;
-            &upgraded
-        } else if version == CONTEXT {
-            records
-        } else {
+        if version != CONTEXT {
             return Err(GroupError::Decode("not pooch group state".into()));
-        };
+        }
         let community = d.hash().map_err(bad)?;
         let me = d.hash().map_err(bad)?;
         let device = d.key().map_err(bad)?;
@@ -632,10 +582,8 @@ impl Engine {
             groups: e.groups.keys().copied().collect(),
             snaps: e.snap_ids(),
             aside,
-            full: before,
+            full: false,
         };
-        // (The same keys are in the file in the old form.)
-        e.forgot_key |= before;
         Ok(Some(e))
     }
 
@@ -673,7 +621,6 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack::unpack;
 
     #[test]
     fn keys_are_laid_out_as_documented() {
@@ -685,95 +632,6 @@ mod tests {
                 .all(|k| k.starts_with(&group_prefix(&g)))
         );
         assert_eq!(&snap_keys(&g, 3)[0][35..37], b"n/");
-    }
-
-    /// A group with a copy to go back to and one that is set aside.
-    fn with_copies() -> Engine {
-        let id = |n: u8| Hash([n; 32]);
-        let key = pooch_crypto::SigningKey::from_seed([1; 32]);
-        let mut e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
-        let prov = crate::provider::Prov {
-            crypto: &e.crypto,
-            storage: &MlsStorage::new(),
-        };
-        let group = crate::mls::create_group(&prov, &key, &id(1), &id(2), &id(3)).unwrap();
-        let map = prov.storage.snapshot();
-        let copy = || Snap {
-            map: map.clone(),
-            taken_at: 7,
-            pending: None,
-            saved: false,
-        };
-        let local = Local {
-            kind: GroupKind::Channel(id(4)),
-            storage: MlsStorage::restored(map.clone()),
-            group,
-            applied: vec![id(5)],
-            joined_at: 0,
-            snapshots: BTreeMap::from([(0, copy())]),
-            pending: None,
-        };
-        e.groups.insert(id(3), local);
-        e.aside.insert((id(3), id(6)), copy());
-        e
-    }
-
-    /// `records` as version 3 wrote them.
-    fn as_v3(records: &Records) -> Records {
-        let mut old = Records::new();
-        for (k, v) in records {
-            let text = || unpack(v).unwrap();
-            let in_group = k.get(34..37).filter(|_| k.starts_with(b"g/"));
-            let (rest, own) = match in_group {
-                Some(b"/n/") => ([&k[..34], b"/c/", &k[37..]].concat(), true),
-                _ if k.starts_with(b"a/") => ([b"b/", &k[2..]].concat(), true),
-                _ => (Vec::new(), false),
-            };
-            if own {
-                let mut items: Vec<_> = under(records, &rest).into_iter().collect();
-                items.sort();
-                let mut e = Enc::new();
-                e.array(3).array(items.len() as u64);
-                for (k, v) in items {
-                    e.array(2).bytes(&k).bytes(&unpack(&v).unwrap());
-                }
-                // (What follows the head of a list of two.)
-                let all = [&e.into_bytes(), &v[1..]].concat();
-                old.insert(k.clone(), all.into());
-            } else if in_group == Some(b"/s/") || k.starts_with(b"k/") {
-                old.insert(k.clone(), text().into());
-            } else if in_group != Some(b"/c/") && !k.starts_with(b"b/") {
-                old.insert(k.clone(), v.clone());
-            }
-        }
-        let m = old[&b"m"[..]].to_vec();
-        let at = m.windows(2).position(|w| w == b"v4").unwrap();
-        let m = [&m[..at], b"v3", &m[at + 2..]].concat();
-        old.insert(b"m".to_vec(), m.into());
-        old
-    }
-
-    /// What an app saved before the values were packed is read, and the
-    /// next save writes all of it anew: nothing stays in the old form, in
-    /// which the file has the same keys once more.
-    #[test]
-    fn the_state_from_before_is_read_and_written_anew() {
-        let now = with_copies().records();
-        let mut disk = as_v3(&now);
-        assert!(disk.len() < now.len());
-        let mut e = Engine::from_records(&disk, Config::default())
-            .unwrap()
-            .unwrap();
-        assert!(e.records() == now);
-        assert!(e.take_forgot_key(), "the file has to be written anew");
-        pooch_store::apply_ops(&mut disk, e.take_changes());
-        assert!(disk == now);
-        // Once: after that it is like any other.
-        let mut e = Engine::from_records(&disk, Config::default())
-            .unwrap()
-            .unwrap();
-        assert!(!e.take_forgot_key());
-        assert!(e.take_changes().is_empty());
     }
 
     /// A copy that takes the place of another for the same slot before

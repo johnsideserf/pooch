@@ -188,7 +188,7 @@ impl CoreError {
             CoreError::Rejected(_) => "Run `pooch doctor`, then try again.",
             CoreError::NotReady(_) => "Wait a few seconds while connected, then try again.",
             CoreError::OldFormat(_) => {
-                "Move that folder out of the way, then join again with a new invite: `pooch join <link>`."
+                "Move that folder out of the way. Then join again with a new invite: `pooch join <link>`. If the community was yours, start a new one."
             }
             CoreError::Files(e) => match e {
                 FilesError::Empty => "Pick another file.",
