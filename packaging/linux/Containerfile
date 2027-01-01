@@ -1,0 +1,42 @@
+# The computer that builds the Linux packages: always the same one, whoever
+# runs build.sh.
+#
+# Ubuntu 22.04 is the oldest common system that has WebKitGTK 4.1, which the
+# window needs. What is built on it needs glibc 2.35 or newer, so it also
+# starts on Debian 12 (2.36) and everything after. Debian 12 as the base would
+# have left Ubuntu 22.04 and Mint 21 out.
+#
+# Images are named by their content. To move to newer ones, take the digest
+# that `podman manifest inspect` or the registry names for the tag in front
+# of it. The Rust version has to be the one in licences/parts.json.
+FROM docker.io/library/rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS rust
+FROM docker.io/library/node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node
+
+FROM docker.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+
+# Ubuntu's packages as they were at one moment.
+ARG SNAPSHOT=20270101T000000Z
+RUN apt-get update -q \
+ && apt-get install -y -q --no-install-recommends ca-certificates \
+ && printf 'deb https://snapshot.ubuntu.com/ubuntu/%s %s main universe\n' \
+      "$SNAPSHOT" jammy "$SNAPSHOT" jammy-updates "$SNAPSHOT" jammy-security >/etc/apt/sources.list \
+ && apt-get update -q \
+ && apt-get install -y -q --no-install-recommends --allow-downgrades \
+      build-essential pkg-config file xz-utils \
+      libwebkit2gtk-4.1-dev librsvg2-dev libdbus-1-dev libayatana-appindicator3-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
+# The version that apps/desktop/package.json names; build.sh checks it.
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && npm install --global --no-fund --no-audit pnpm@12.15.0
+
+# What is downloaded, and the finished work of others, stay here between runs.
+# `podman volume rm pooch-linux-cache` starts from nothing.
+ENV CARGO_HOME=/cache/cargo npm_config_store_dir=/cache/pnpm
+WORKDIR /src

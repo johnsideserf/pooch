@@ -1,0 +1,17 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "build": {
+    "beforeBundleCommand": "cargo build --release --locked -p pooch-cli"
+  },
+  "bundle": {
+    "targets": ["deb"],
+    "linux": {
+      "deb": {
+        "section": "net",
+        "files": {
+          "/usr/bin/pooch": "../../../target/release/pooch"
+        }
+      }
+    }
+  }
+}

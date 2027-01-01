@@ -31,7 +31,7 @@ fn write(out: &mut impl Write) -> io::Result<()> {
          warranty. The licence and the terms follow, and then the notices of the\n\
          many other people whose work is part of Pooch.\n\n\
          The source code is at {}",
-        env!("CARGO_PKG_VERSION"),
+        pooch_core::VERSION,
         env!("CARGO_PKG_REPOSITORY"),
     )?;
     let line = "-".repeat(72);
