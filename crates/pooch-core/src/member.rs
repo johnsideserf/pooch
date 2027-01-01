@@ -34,6 +34,7 @@ use crate::files::member::MemberFiles;
 use crate::group::{Groups, joiner_key_package};
 use crate::host::{LINKS_FAILED, LINKS_NOT_ALLOWED};
 use crate::joining::{Keep, LinkScope, Tries, Unfinished};
+use crate::mail::{CH_MAIL, MailMsg};
 use crate::outbox::Outbox;
 use crate::profile::Profile;
 use crate::{Core, Out};
@@ -518,6 +519,32 @@ pub enum CoreEvent {
     /// A device was added to your account here or removed from it (spike
     /// 16; see [`MemberCore::device_news`]).
     DeviceNews,
+    /// A private message came ([`crate::mail`]), or one that you wrote on
+    /// another device.
+    Private {
+        /// The conversation.
+        talk: pooch_wire::Hash,
+        /// The letter: a message, or something about one.
+        id: crate::mail::letter::LetterId,
+    },
+    /// A private message of yours that waited under a number is signed: it
+    /// has an ID from now on, and can't be thrown away any more.
+    PrivateSigned {
+        /// The number it had.
+        item: u64,
+        /// The conversation.
+        talk: pooch_wire::Hash,
+        /// Its ID.
+        id: crate::mail::letter::LetterId,
+    },
+    /// The server has a private message of yours for the other person.
+    PrivateSent(crate::mail::letter::LetterId),
+    /// So many private messages waited too long for this device.
+    PrivateMissed(u64),
+    /// Something else about private messages is new: why one of yours waits,
+    /// that one was given up, or how many can't be read. Look again at what
+    /// is on the screen.
+    PrivateChanged,
 }
 
 /// A signed-in member or agent.
@@ -585,6 +612,8 @@ pub struct MemberCore {
     pub(crate) folds: std::sync::Mutex<crate::threads::Folds>,
     /// A recovery code being replaced (spike 17).
     pub(crate) replacement: crate::recovery::Replacement,
+    /// Private messages through the mailbox (experiment).
+    pub(crate) private: crate::mail::Private,
 }
 
 /// What names looked like, and in which state of the community.
@@ -654,6 +683,7 @@ impl MemberCore {
         };
         let mut m = MemberCore {
             replacement: crate::recovery::Replacement::open(profile.dir()),
+            private: crate::mail::Private::open(profile.dir(), profile.config.identity_id()?)?,
             cleanup,
             cleanup_due: false,
             rejoin: None,
@@ -704,6 +734,7 @@ impl MemberCore {
             // The Enroll saw the Welcome, so announce presence here
             // (spike 7); the answer comes as a fresh presence list.
             m.send_presence();
+            m.collect_private();
         }
         Ok(m)
     }
@@ -1072,6 +1103,11 @@ impl MemberCore {
         self.node
             .statements()
             .any(|s| s.heads_of(&log).iter().any(|h| store.is_ancestor(id, h)))
+    }
+
+    /// Ticks since this program started.
+    pub(crate) fn ticks(&self) -> u64 {
+        self.tick
     }
 
     /// Asks the server for an invite link; see [`MemberCore::invite_result`].
@@ -1519,6 +1555,13 @@ impl Core for MemberCore {
                             self.files_error = Some(e);
                         }
                     }
+                    Some(&CH_MAIL)
+                        if self.auth == AuthState::Ready && crate::mail::switch::is_on() =>
+                    {
+                        if let Ok(m) = MailMsg::decode(&b[1..]) {
+                            self.private.hear(m);
+                        }
+                    }
                     Some(&CH_CONTROL) => match Control::decode(&b[1..]) {
                         Ok(Control::Level { .. }) => self.out.push_back(Out::Send {
                             to: self.server.peer,
@@ -1599,6 +1642,7 @@ impl Core for MemberCore {
                             self.unanswered = 0;
                             self.tell_code_saved();
                             self.send_presence();
+                            self.collect_private();
                             self.send_turn_off_links();
                         }
                         Ok(Control::PresenceList { entries }) => {
@@ -1637,6 +1681,7 @@ impl Core for MemberCore {
                 if !matches!(self.auth, AuthState::Refused { .. }) {
                     self.auth = AuthState::Offline;
                 }
+                self.private.disconnected();
                 // Offline, we can't know who's online.
                 if !self.presence.is_empty() {
                     self.presence.clear();
@@ -1701,6 +1746,7 @@ impl Core for MemberCore {
             self.run_clean_up()?;
         }
         self.persist()?;
+        self.run_private()?;
         if self.auth != self.last_auth {
             self.last_auth = self.auth.clone();
             self.emit(CoreEvent::Connection(self.auth.clone()));

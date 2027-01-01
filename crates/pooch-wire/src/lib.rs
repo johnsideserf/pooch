@@ -34,6 +34,7 @@ pub mod dag;
 pub mod envelope;
 pub mod file;
 pub mod label;
+pub mod posted;
 pub mod statement;
 
 use core::fmt;

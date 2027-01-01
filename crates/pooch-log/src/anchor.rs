@@ -297,7 +297,7 @@ pub enum Side {
 
 /// What a sequencer says about a cut-off and something else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Word {
+pub(crate) enum Word {
     /// Nothing: the next one is asked.
     Nothing,
     /// It had both at once: the next one is asked too.
@@ -309,7 +309,7 @@ enum Word {
 impl Word {
     /// What a signer says of whom one device says this and another `other`.
     /// One "after" stands, whatever the others say.
-    fn and(self, other: Word) -> Word {
+    pub(crate) fn and(self, other: Word) -> Word {
         let rank = |w: &Word| match w {
             Word::Nothing => 0,
             Word::Tie => 1,
@@ -350,7 +350,7 @@ struct Cover {
 
 /// What there is of a signer about one cut-off.
 #[derive(Clone, Debug)]
-enum Kept {
+pub(crate) enum Kept {
     /// It has contradicted itself, so nothing that it says counts.
     Silent,
     /// Something is missing here.
@@ -361,7 +361,7 @@ enum Kept {
 
 /// Everything there is about one cut-off ([`CommunityStore::boundaries`]),
 /// each with the place of its signer in the order.
-type Pairs = Vec<(usize, Kept)>;
+pub(crate) type Pairs = Vec<(usize, Kept)>;
 
 /// How many statements were taken in, forks found and membership entries
 /// there were when something was worked out.
@@ -830,10 +830,17 @@ impl Book {
 
     /// The statement `id`, if it has its place in its chain: one that is set
     /// aside says nothing yet.
-    fn placed(&self, id: &Hash) -> Option<&HeadsStatement> {
+    pub(crate) fn placed(&self, id: &Hash) -> Option<&HeadsStatement> {
         let s = self.held.get(id)?;
         let mut here = seqs_at(&self.chains, &s.chain(), s.seq);
         here.any(|i| i == id).then_some(s)
+    }
+
+    /// The statements of `device` with the number `n`, but for those that are
+    /// set aside.
+    pub(crate) fn numbered(&self, device: &PublicKey, n: u64) -> impl Iterator<Item = &Hash> {
+        let of = self.chains.iter().filter(|(c, _)| c.1 == *device);
+        of.filter_map(move |(_, seqs)| seqs.get(&n)).flatten()
     }
 
     /// Sets `s` aside until the membership entry `on` is here. Of each signer
@@ -1901,7 +1908,7 @@ impl CommunityStore {
     /// isn't known yet. The same for every entry of whoever that one is
     /// about, so worked out once, until there is another statement, fork or
     /// membership entry.
-    fn boundaries(&self, y: usize) -> Arc<Pairs> {
+    pub(crate) fn boundaries(&self, y: usize) -> Arc<Pairs> {
         let view = self.membership();
         let graph = view.graph();
         let book = self.book();
@@ -2068,6 +2075,32 @@ impl CommunityStore {
         let last = |c: &Chain| book.chains.get(c)?.values().next_back()?.first();
         let last = others.filter_map(|c| book.held.get(last(&c)?));
         last.max_by_key(|s| (view.closure(s.heads_of(&community)).len(), s.id()))
+    }
+
+    /// What the statement after `last` names as its `step`: `last` if that
+    /// one was the first to cover some cut-off, or else what `last` names.
+    /// All of those are let go of after everything else, so the line of them
+    /// doesn't break.
+    pub fn step_after(&self, last: &HeadsStatement) -> Option<Hash> {
+        let community = self.community();
+        let heads = last.heads_of(&community);
+        // The one before it may not be kept. Then the last one at which
+        // somebody was put out does as well: it names that.
+        let before = last.prev.and_then(|p| self.statement(&p));
+        let before = before.or_else(|| self.statement(&last.step?));
+        let before = before.map_or(&[][..], |b| b.heads_of(&community));
+        if before == heads {
+            return last.step;
+        }
+        let view = self.membership();
+        let (old, new) = (view.closure(before), view.closure(heads));
+        let first = |n: usize| new.contains(n) && !old.contains(n);
+        let cut_offs = view.all_cut_offs();
+        if cut_offs.iter().any(|(n, _)| first(*n)) {
+            Some(last.id())
+        } else {
+            last.step
+        }
     }
 
     /// Chains found forked, with their evidence.

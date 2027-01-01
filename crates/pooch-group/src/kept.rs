@@ -133,6 +133,11 @@ impl Kept {
         &self.log
     }
 
+    /// What it has read.
+    pub fn log(&self) -> &KeyLog {
+        &self.log
+    }
+
     /// How many entries were read so far.
     pub(crate) fn entries_read(&self) -> u64 {
         self.entries_read
