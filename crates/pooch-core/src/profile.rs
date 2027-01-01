@@ -268,7 +268,9 @@ impl ProfileConfig {
 /// before anything in it is read or written: what its log and keys mean may
 /// have changed. (In those of version 2 the community's server was an admin,
 /// so its server list wouldn't count any more, and the groups' keys were
-/// stored in another way.)
+/// stored in another way.) An app from back then would also judge what is in
+/// the log by other rules, so [`crate::control::LEVEL`] is raised with this,
+/// and servers turn it away.
 pub const VERSION: u32 = 3;
 
 /// Reads the settings in the profile folder `dir`, without locking it.
