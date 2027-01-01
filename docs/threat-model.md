@@ -421,6 +421,17 @@ Each item gives the attack, then the mitigations, then what's left.
   - A CI test fails if a build contacts any host not in an allow-list.
 - **Residual:** the Veilid bootstrap DNS lookup is visible unless a custom bootstrap is configured. Private mode is privacy, not censorship circumvention.
 
+### 6.17a The host's address changes, and false links
+A home's address changes, and the old one may be given to strangers. So a member's device keeps several addresses of the host, and somebody who is in can paste a new invite link to bring a new one.
+
+- **What is kept:** the address the host last told over a connection that proved its key, and up to three it told before. A pasted link's address is only tried beside them, and is dropped as soon as the host has answered anywhere. The host then says itself where it is.
+- **The key never changes this way.** Every connection proves the server's known key. A link that names another server is refused and not even called; so is one for another community. The invite in the link isn't used.
+- **What a false link can do:** make the device call the addresses in it, at most every few seconds and only until the host has answered. It can't pose as the host, replace a known address or keep anybody from reconnecting: known addresses get every other try.
+- **What somebody at a called address learns:** the IP address of whoever calls, when, that it is Pooch, and which server is meant (its public endpoint ID is in the opening packet). If the address is used as a relay, also the calling device's endpoint ID, which is the same at every call. Not the community's name, nor who the person is, and no messages. This goes for a false link, and for strangers who got the host's old address.
+- **Mitigation:** earlier addresses are only called when the current one doesn't answer, and only three are kept. Nobody is called while the device is connected.
+- **What members learn:** every signed-in member is told all of the host's addresses, the one on its home network too. Invite links held both before, and whoever is connected sees the host's IP address anyway. New is that members hear of each change while they are in. People who are removed hear nothing more.
+- **A hostile host** can send its members' devices to any address, as an invite link always could: a few opening packets and a small web request (`GET /ping` and the relay's greeting), at most 4 relays and 8 direct addresses at a time.
+
 ### 6.18 Traffic analysis inside Private mode
 - **Attack:** the host or a wide-view observer uses timing and sizes to work out who is active, or to link a member's route to their IP.
 - **Mitigations (Proposed):** pad entries to size buckets, automatically and always, so there's nothing to configure. Optionally batch sends. Use 2 hops per side once latency has been measured.

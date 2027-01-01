@@ -230,6 +230,17 @@ pub struct ProfileConfig {
     /// The code itself is never in this file.
     #[serde(default)]
     pub recovery: Option<crate::recovery::CodeNote>,
+    /// Members: the addresses in `server` are the server's own word, not
+    /// only a link's ([`crate::places`]).
+    #[serde(default)]
+    pub server_said: bool,
+    /// Members: where the server said it was before, newest first.
+    #[serde(default)]
+    pub earlier: Vec<crate::places::Place>,
+    /// Members: addresses from a link that was pasted here, until the server
+    /// answers.
+    #[serde(default)]
+    pub on_trial: Option<crate::places::Place>,
 }
 
 /// Parses 64 hex characters.

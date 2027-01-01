@@ -266,6 +266,8 @@ export class MockBackend {
   hidden = false;
   /** Clean-ups stay where they are while this is on. */
   holdCleanUps = false;
+  /** The next invite link is for this community (by ID), which you are in. */
+  linkOf: string | null = null;
   /** Nobody answers while a code is being used. */
   unreachable = false;
   /** What the server says to whoever uses a code, instead of looking. */
@@ -840,6 +842,12 @@ export class MockBackend {
         }
         const yourName = this.checkName(a.yourName);
         await new Promise((r) => setTimeout(r, this.delay));
+        const known = this.communities.get(this.linkOf ?? '');
+        if (known) {
+          // In already: the host has a new address, and there it is.
+          this.connect(known, { state: 'online' });
+          return this.snapshot(known);
+        }
         const c = this.newCommunity('Climbing crew', false, true, yourName);
         const host = this.newMember('owner');
         c.members.push(host);

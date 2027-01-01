@@ -534,9 +534,16 @@ impl Backend {
         // (A damaged link is refused by the join below, in plain words.)
         if let Ok(id) = Client::community_of_link(&link)
             && let Ok(c) = self.community(&id).await
-            && matches!(c.connection().await?, ConnectionStatus::Ended { .. })
         {
-            return self.rejoin(&id, &link).await;
+            if !matches!(c.connection().await?, ConnectionStatus::Ended { .. }) {
+                // In already: perhaps the host has a new address.
+                c.look_at(&link).await?;
+            }
+            // (Or put out meanwhile: then the invite itself counts.)
+            return match c.connection().await? {
+                ConnectionStatus::Ended { .. } => self.rejoin(&id, &link).await,
+                _ => Backend::snapshot(&c).await,
+            };
         }
         let c = self.client.join(&link, DEVICE_NAME, your_name).await?;
         self.take_in(c).await

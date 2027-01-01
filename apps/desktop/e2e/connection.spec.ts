@@ -25,6 +25,24 @@ async function openClub(page: Page, theme = 'dark') {
   await expect(page.getByRole('button', { name: /^Book club$/ }).last()).toBeVisible();
 }
 
+// The host has a new address: somebody who is in pastes a new link.
+test('a new link for a community you are in only brings its address', async ({ page }) => {
+  await openSeeded(page);
+  const before = await page.evaluate(() => {
+    const m = window.__poochMock!;
+    m.linkOf = m.order[1];
+    return m.order.length;
+  });
+  await page.getByRole('button', { name: 'Start or join a community' }).click();
+  await page.getByRole('button', { name: /Join with a link/ }).click();
+  await page.getByLabel('Invite link').fill('https://pooch.chat/join#abcdefgh12345678');
+  await page.getByRole('button', { name: 'Join', exact: true }).click();
+  await expect(page.getByText(/You're connected to Book club\. You were in already/)).toBeVisible();
+  // No second membership, and no new recovery code to save.
+  expect(await page.evaluate(() => window.__poochMock!.order.length)).toBe(before);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
 // On a Windows computer the check-up stayed on "Checking…" for good,
 // because it found the same thing twice.
 test('the check-up finishes with what Windows finds', async ({ page }) => {

@@ -278,6 +278,7 @@ impl Client {
                 port_mapping: None,
                 tunnel_requested: false,
                 mapping_wait: None,
+                lan: None,
             },
         )
         .await?;
@@ -311,7 +312,9 @@ impl Client {
             JOIN_WAIT,
         )
         .await?;
-        if let Some(n) = your_name {
+        if let Some(n) = your_name
+            && !s.was_in
+        {
             s.core.set_name_soon(&n)?;
         }
         let info = CommunityInfo {
@@ -452,13 +455,13 @@ impl Host {
 
     /// How people reach it, in plain words.
     pub fn reach(&self) -> String {
-        self.running.reach.summary()
+        self.running.reach.borrow().summary()
     }
 
     /// How people reach it: the case, a plain sentence, and whether
     /// people outside this network can probably join.
     pub fn reach_info(&self) -> HostReach {
-        convert::host_reach(&self.running.reach)
+        convert::host_reach(&self.running.reach.borrow())
     }
 
     /// Who is connected right now, and how many invites are open.

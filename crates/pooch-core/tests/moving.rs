@@ -1,0 +1,206 @@
+//! The host's address changes: who finds it again, and how. Over real Iroh
+//! on this computer, with 127.0.0.2 and 127.0.0.3 as the host's addresses
+//! on its network. (A Mac answers at 127.0.0.1 only.)
+#![cfg(not(target_os = "macos"))]
+#![allow(clippy::unwrap_used)]
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pooch_core::CoreError;
+use pooch_core::net::{HostStart, JoinAs, RunningHost, Session, join, start_host};
+use pooch_core::places::Place;
+use pooch_core::profile::{ProfileConfig, Settings, read_config};
+use pooch_core::setup::{HostSetup, create_community};
+use pooch_invite::{Invite, TransportDial};
+use pooch_store::paths;
+use tokio::sync::watch;
+
+const WAIT: Duration = Duration::from_secs(45);
+const FIRST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const SECOND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+
+/// A host that isn't bound to this computer only, and its address.
+async fn host(data: &Path) -> (RunningHost, watch::Sender<Ipv4Addr>) {
+    let created = create_community(
+        data,
+        &HostSetup {
+            name: "pack".into(),
+            settings: Settings::default(),
+            bind_ip: Ipv4Addr::UNSPECIFIED.into(),
+            relay_port: 0,
+            quic_port: 0,
+            port_mapping: false,
+            backup_relay: None,
+            device_name: "laptop".into(),
+            owner_name: None,
+        },
+    )
+    .unwrap();
+    let code = created.code_to_save().unwrap().text();
+    let answers = [0, 1].map(|n| (n, code.group(n)));
+    created.code_saved(&answers).unwrap();
+    start(&created.host_dir).await
+}
+
+async fn start(dir: &Path) -> (RunningHost, watch::Sender<Ipv4Addr>) {
+    let (at, lan) = watch::channel(FIRST);
+    let opts = HostStart {
+        lan: Some(lan),
+        ..HostStart::default()
+    };
+    (start_host(dir, opts).await.unwrap(), at)
+}
+
+async fn enter(data: &Path, link: &str) -> Result<Session, CoreError> {
+    let who = JoinAs::Person {
+        device_name: "laptop".into(),
+    };
+    join(data, link, who, WAIT).await
+}
+
+fn profile(data: &Path, link: &str) -> PathBuf {
+    let community = Invite::from_link(link).unwrap().community.to_hex();
+    paths::me_dir(data, &community)
+}
+
+fn write(dir: &Path, cfg: &ProfileConfig) {
+    std::fs::write(dir.join("profile.json"), serde_json::to_vec(cfg).unwrap()).unwrap();
+}
+
+/// Nobody is there.
+fn nowhere() -> Place {
+    Place {
+        relays: vec!["http://127.0.0.9:9".into()],
+        direct: vec!["127.0.0.9:9".into()],
+    }
+}
+
+/// As if the member had been away while the host moved.
+fn lose_the_host(dir: &Path) -> ProfileConfig {
+    let mut cfg = read_config(dir).unwrap();
+    cfg.server.relays = nowhere().relays;
+    cfg.server.direct = nowhere().direct;
+    cfg.earlier.clear();
+    write(dir, &cfg);
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_is_connected_learns_the_new_address_and_keeps_the_old_one() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, at) = host(a.path()).await;
+    let dir = profile(b.path(), &host.link);
+    let mut s = enter(b.path(), &host.link).await.unwrap();
+    let first = s.core.profile().config.server.clone();
+    assert!(first.direct[0].starts_with("127.0.0.2:"), "{first:?}");
+
+    at.send(SECOND).unwrap();
+    s.wait(WAIT, "the new address", |c| {
+        let now = &c.profile().config.server;
+        now.direct[0].starts_with("127.0.0.3:") && now.relays[0].starts_with("http://127.0.0.3:")
+    })
+    .await
+    .unwrap();
+    s.close().await;
+    let cfg = read_config(&dir).unwrap();
+    assert_eq!(cfg.server.endpoint, first.endpoint, "the same server");
+    assert_eq!(cfg.earlier[0].direct, first.direct);
+    // New links lead there too.
+    let link = host.create_invite(60, None).await.unwrap();
+    let invite = Invite::from_link(&link).unwrap();
+    assert_eq!(invite.iroh().unwrap().direct[0].ip(), SECOND);
+
+    // Back at the old address, and nobody was there to hear it.
+    let mut lost = cfg.clone();
+    lost.server.relays = nowhere().relays;
+    lost.server.direct = nowhere().direct;
+    write(&dir, &lost);
+    let s = Session::open(&dir, WAIT).await.unwrap();
+    s.close().await;
+    host.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_link_brings_a_member_back_and_only_its_address_counts() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (host, _at) = host(a.path()).await;
+    let dir = profile(b.path(), &host.link);
+    let s = enter(b.path(), &host.link).await.unwrap();
+    assert!(!s.was_in);
+    let me = s.core.identity();
+    s.close().await;
+    let entries = host.status().await.unwrap().entries;
+
+    lose_the_host(&dir);
+    // It lets one person in, and that isn't this one.
+    let once = host.create_invite(600, Some(1)).await.unwrap();
+    let mut s = enter(b.path(), &once).await.unwrap();
+    assert!(s.was_in);
+    assert_eq!(s.core.identity(), me, "no second membership");
+    s.wait_synced(WAIT).await.unwrap();
+    assert_eq!(host.status().await.unwrap().entries, entries);
+    let cfg = s.core.profile().config.clone();
+    assert!(cfg.server.direct[0].starts_with("127.0.0.2:"));
+    assert_eq!(cfg.on_trial, None);
+    s.close().await;
+    let other = enter(c.path(), &once).await.unwrap();
+    assert_ne!(other.core.identity(), me);
+    other.close().await;
+
+    // Used up, and still good for the address.
+    lose_the_host(&dir);
+    let s = enter(b.path(), &once).await.unwrap();
+    assert!(s.was_in);
+    s.close().await;
+    host.stop().await.unwrap();
+}
+
+/// Anybody can write a link for a community whose name they know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_false_link_leads_nowhere_and_costs_nothing() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _at) = host(a.path()).await;
+    let dir = profile(b.path(), &host.link);
+    let mut s = enter(b.path(), &host.link).await.unwrap();
+    s.wait(WAIT, "the server's own word", |c| {
+        c.profile().config.server_said
+    })
+    .await
+    .unwrap();
+    s.close().await;
+    let good = read_config(&dir).unwrap();
+    let forged = |change: &dyn Fn(&mut pooch_invite::IrohDial)| {
+        let mut i = Invite::from_link(&host.link).unwrap();
+        for t in &mut i.transports {
+            if let TransportDial::Iroh(d) = t {
+                change(d);
+            }
+        }
+        i.to_link()
+    };
+
+    // Another server, also at the right address: not even called.
+    let other = forged(&|d| d.endpoint = pooch_transport_iroh::endpoint_id(&[9; 32]));
+    let e = enter(b.path(), &other).await.unwrap_err();
+    assert!(e.to_string().contains("a server Pooch doesn't know"), "{e}");
+    assert_eq!(read_config(&dir).unwrap(), good);
+
+    // The right server at a wrong address: found where it always was.
+    let wrong = forged(&|d| {
+        d.relays = nowhere().relays;
+        d.direct = vec!["127.0.0.9:9".parse().unwrap()];
+    });
+    let mut s = enter(b.path(), &wrong).await.unwrap();
+    s.wait_synced(WAIT).await.unwrap();
+    s.close().await;
+    let after = read_config(&dir).unwrap();
+    assert_eq!(after.server, good.server);
+    assert_eq!((after.earlier, after.on_trial), (good.earlier, None));
+    host.stop().await.unwrap();
+}

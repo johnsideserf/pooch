@@ -65,6 +65,7 @@ mod moderation_tests;
 pub mod net;
 pub mod outbox;
 pub mod people;
+pub mod places;
 pub mod profile;
 pub mod reach;
 pub mod recovery;

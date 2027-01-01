@@ -34,7 +34,7 @@ use pooch_wire::SignedEntry;
 use crate::entries::now_ms;
 use crate::net::Session;
 use crate::profile::{ProfileConfig, ProfileKind};
-use crate::reach::{Case, LadderInput, decide, lan_ipv4, probe_mapping};
+use crate::reach::{Case, LadderInput, Router, decide, lan_ipv4};
 
 /// What to check.
 #[derive(Clone, Debug)]
@@ -297,9 +297,9 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
         let tried = opts.port_mapping && h.port_mapping && !loopback;
         let mapping = if tried {
             Some(
-                probe_mapping(h.relay_port, h.quic_port, Duration::from_secs(4))
-                    .await
-                    .0,
+                Router::ask(h.relay_port, h.quic_port)
+                    .answers(Duration::from_secs(4))
+                    .await,
             )
         } else {
             None

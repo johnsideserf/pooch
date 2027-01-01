@@ -35,6 +35,7 @@ use crate::group::{Groups, joiner_key_package};
 use crate::host::{LINKS_FAILED, LINKS_NOT_ALLOWED};
 use crate::joining::{Keep, LinkScope, Tries, Unfinished};
 use crate::outbox::Outbox;
+use crate::places::Place;
 use crate::profile::Profile;
 use crate::{Core, Out};
 use pooch_group::Engine;
@@ -531,6 +532,9 @@ pub struct MemberCore {
     out: VecDeque<Out>,
     tick: u64,
     last_dial: Option<u64>,
+    /// Dials that came to nothing since the server last answered
+    /// ([`ProfileConfig::dial`](crate::profile::ProfileConfig)).
+    tries: u32,
     invite: Option<Result<String, CoreError>>,
     connect_count: u64,
     /// Presence messages the server hasn't answered yet
@@ -680,6 +684,7 @@ impl MemberCore {
             out: VecDeque::new(),
             tick: 0,
             last_dial: None,
+            tries: 0,
             invite: None,
             connect_count: 0,
             unanswered: 0,
@@ -838,19 +843,49 @@ impl MemberCore {
             ));
         }
         if let Some(dial) = invite.iroh() {
-            let info = crate::setup::server_info_from(dial, &PublicKey([0; 32]));
             // The same server, perhaps at a new address.
-            if info.endpoint == self.profile.config.server.endpoint {
-                self.profile.config.server.relays = info.relays;
-                self.profile.config.server.direct = info.direct;
-                self.profile.save_config()?;
-                self.server = crate::setup::dial_info(&self.profile.config.server)?;
+            if pooch_crypto::to_hex(&dial.endpoint) == self.profile.config.server.endpoint {
+                self.put_on_trial(Place::of(dial))?;
             }
         }
         self.rejoin = Some(invite);
         self.rejoined = None;
         self.auth = AuthState::Offline;
         self.last_dial = None;
+        Ok(())
+    }
+
+    /// Looks for the server at the addresses in an invite link to this
+    /// community, for somebody who is in it: after the host's address has
+    /// changed. Nothing else in the link counts: not its invite, and not
+    /// whether that has expired. The known addresses stay, and the server
+    /// has to be the one that is known ([`crate::places`]).
+    pub fn look_at(&mut self, link: &str) -> Result<(), CoreError> {
+        let invite = Invite::from_link(link)?;
+        if invite.community != self.node.store().community() {
+            return Err(CoreError::Cannot(
+                "That invite is for a different community.".into(),
+                "Use it to join that community instead.",
+            ));
+        }
+        let dial = invite
+            .iroh()
+            .ok_or(pooch_invite::InviteError::NoUsableTransport)?;
+        if pooch_crypto::to_hex(&dial.endpoint) != self.profile.config.server.endpoint {
+            return Err(CoreError::Cannot(
+                "That link names this community, but leads to a server Pooch doesn't know. It wasn't used.".into(),
+                "Ask the host for a new link, in a way that you know is really them.",
+            ));
+        }
+        self.put_on_trial(Place::of(dial))
+    }
+
+    fn put_on_trial(&mut self, place: Place) -> Result<(), CoreError> {
+        if self.profile.config.try_place(place) {
+            self.profile.save_config()?;
+            self.tries = 0;
+        }
+        self.dial_soon();
         Ok(())
     }
 
@@ -1584,6 +1619,10 @@ impl Core for MemberCore {
                             if self.profile.config.ended.take().is_some() {
                                 self.save_or_report();
                             }
+                            if self.profile.config.trial_ends(self.tries) {
+                                self.save_or_report();
+                            }
+                            self.tries = 0;
                             if self.rejoin.take().is_some() {
                                 self.rejoined = Some(Ok(()));
                             }
@@ -1626,6 +1665,15 @@ impl Core for MemberCore {
                             self.no_room = !left;
                             self.node.holds_back(&self.server.peer, !left);
                         }
+                        Ok(Control::Addresses { relays, direct })
+                            if self.auth == AuthState::Ready =>
+                        {
+                            let direct = direct.iter().map(|a| a.to_string()).collect();
+                            let news = self.profile.config.server_is_at(Place { relays, direct });
+                            if news {
+                                self.save_or_report();
+                            }
+                        }
                         Ok(Control::InvitesRevoked { count }) => self.links_answered(Ok(count)),
                         Ok(Control::InviteCreated { link }) => self.invite = Some(Ok(link)),
                         _ => {}
@@ -1634,6 +1682,10 @@ impl Core for MemberCore {
                 }
             }
             TransportEvent::PeerGone { peer, reason } if peer == self.server.peer => {
+                if self.auth == AuthState::Offline {
+                    // That was a dial.
+                    self.tries = self.tries.wrapping_add(1);
+                }
                 if !matches!(self.auth, AuthState::Refused { .. }) {
                     self.auth = AuthState::Offline;
                 }
@@ -1677,7 +1729,9 @@ impl Core for MemberCore {
             .is_none_or(|t| self.tick >= t + RECONNECT_EVERY);
         if self.auth == AuthState::Offline && due {
             self.last_dial = Some(self.tick);
-            self.out.push_back(Out::Connect(self.server.clone()));
+            let to = self.profile.config.dial(self.tries);
+            self.out
+                .push_back(Out::Connect(to.unwrap_or_else(|_| self.server.clone())));
         }
     }
 

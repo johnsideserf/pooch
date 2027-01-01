@@ -149,6 +149,12 @@ enum Session {
 /// Things worth telling the person running the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
+    /// This computer has another address now, or the router changed its
+    /// mind. Members who are connected were told.
+    Moved {
+        /// How people reach it, in plain words.
+        to: String,
+    },
     /// A new member joined with an invite.
     Joined {
         /// Who.
@@ -756,9 +762,20 @@ impl HostCore {
         &self.dials
     }
 
-    /// Changes where new invites point.
+    /// Changes where new invites point, and tells everybody who is connected
+    /// and signed in.
     pub fn set_dials(&mut self, dials: Vec<TransportDial>) {
+        if dials == self.dials {
+            return;
+        }
         self.dials = dials;
+        if let Some(c) = self.addresses() {
+            for peer in self.sessions.keys().copied().collect::<Vec<_>>() {
+                if self.authed(&peer) {
+                    self.send_control(peer, &c);
+                }
+            }
+        }
     }
 
     /// Takes the next event for the console.
@@ -909,6 +926,31 @@ impl HostCore {
         self.told_no_room.remove(&peer);
         let left = self.node.may_start_a_log(&identity, &device);
         self.say_room(peer, left);
+        if let Some(c) = self.addresses() {
+            self.send_control(peer, &c);
+        }
+    }
+
+    /// Where members can reach this server ([`crate::places`]).
+    fn addresses(&self) -> Option<Control> {
+        self.dials.iter().find_map(|d| match d {
+            TransportDial::Iroh(d) => Some(Control::Addresses {
+                relays: d.relays.clone(),
+                direct: d.direct.clone(),
+            }),
+            TransportDial::Unknown { .. } => None,
+        })
+    }
+
+    /// Changes the host's settings, and saves them.
+    pub(crate) fn settings(
+        &mut self,
+        change: impl FnOnce(&mut crate::profile::HostConfig),
+    ) -> Result<(), CoreError> {
+        if let Some(h) = self.profile.config.host.as_mut() {
+            change(h);
+        }
+        self.profile.save_config()
     }
 
     fn send_welcome(&mut self, peer: PeerId, identity: IdentityId, mls_welcome: Vec<u8>) {

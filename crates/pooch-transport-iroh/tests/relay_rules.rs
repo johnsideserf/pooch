@@ -104,6 +104,38 @@ async fn what_joining_needs_goes_through_at_once() {
     relay.shutdown().await;
 }
 
+/// The host's address changed: the same relay answers under the new one as
+/// well, and who was on it finds back by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_answers_to_a_new_address_without_stopping() {
+    let mut relay = community().await;
+    let mut server = endpoint(&relay, "server").await;
+    let port = relay.addr().port();
+    let other = format!("http://localhost:{port}");
+    let at_other = |label: &str| {
+        let mut cfg = IrohConfig::new(key(label), Some(other.clone()));
+        cfg.relay_only = true;
+        IrohTransport::bind(cfg)
+    };
+    let early = at_other("early").await.unwrap();
+    let wait = Duration::from_secs(3);
+    let refused = tokio::time::timeout(wait, early.online()).await;
+    assert!(refused.is_err(), "it doesn't know that name yet");
+    early.shutdown().await;
+
+    relay.answer_to(std::slice::from_ref(&other)).await.unwrap();
+    let mut ann = at_other("ann").await.unwrap();
+    tokio::time::timeout(WAIT, ann.online()).await.unwrap();
+    // And the server came back to it.
+    tokio::time::timeout(WAIT, server.online()).await.unwrap();
+    let took = send(&mut ann, &mut server, 1024, WAIT).await;
+    assert!(took.is_some());
+    for t in [ann, server] {
+        t.shutdown().await;
+    }
+    relay.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relay_stops_with_people_on_it_and_its_port_is_free_again() {
     let relay = community().await;

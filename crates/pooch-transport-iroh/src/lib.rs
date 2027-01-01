@@ -31,7 +31,7 @@ pub mod gate;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -356,6 +356,28 @@ impl IrohTransport {
         }
     }
 
+    /// Makes `url` the endpoint's own relay, and lets go of the one it had:
+    /// otherwise it would go on knocking at an address that may be somebody
+    /// else's now.
+    pub fn use_relay(&mut self, url: &str) {
+        if self.relay_url.as_deref() == Some(url) {
+            return;
+        }
+        let Ok(new) = url.parse::<RelayUrl>() else {
+            return;
+        };
+        let old = self.relay_url.replace(url.to_string());
+        let old = old.and_then(|o| o.parse::<RelayUrl>().ok());
+        let endpoint = self.endpoint.clone();
+        self.rt.spawn(async move {
+            let config = Arc::new(iroh::RelayConfig::new(new.clone(), None));
+            endpoint.insert_relay(new, config).await;
+            if let Some(old) = old {
+                endpoint.remove_relay(&old).await;
+            }
+        });
+    }
+
     /// Peers with an open connection.
     pub fn connected(&self) -> Vec<PeerId> {
         lock(&self.shared.peers).keys().copied().collect()
@@ -675,16 +697,19 @@ impl Transport for IrohTransport {
 pub struct CommunityRelay {
     /// `None` once it is shut down.
     server: Option<iroh_relay::server::Server>,
-    url: String,
+    /// Every URL it answers to.
+    urls: Vec<String>,
     addr: SocketAddr,
     gate: Arc<Gate>,
+    /// Where the relay itself listens, on this computer only.
+    inner: Arc<AtomicU16>,
     serving: JoinHandle<()>,
 }
 
 impl fmt::Debug for CommunityRelay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommunityRelay")
-            .field("url", &self.url)
+            .field("url", &self.url())
             .finish_non_exhaustive()
     }
 }
@@ -721,10 +746,29 @@ impl CommunityRelay {
             })?;
         let addr = listener.local_addr().map_err(|e| relay_err(&e))?;
         let urls = urls(addr);
-        let url = urls
-            .first()
-            .cloned()
-            .ok_or_else(|| IrohError::BadRelayUrl("no relay URL given".into()))?;
+        if urls.is_empty() {
+            return Err(IrohError::BadRelayUrl("no relay URL given".into()));
+        }
+        let gate = Arc::new(Gate::new(rules));
+        let (server, port) = Self::behind(&gate, &urls).await?;
+        let inner = Arc::new(AtomicU16::new(port));
+        let serving = tokio::spawn(gate::serve(gate.clone(), listener, inner.clone()));
+        Ok(CommunityRelay {
+            server: Some(server),
+            urls,
+            addr,
+            gate,
+            inner,
+            serving,
+        })
+    }
+
+    /// The relay itself, behind the gate, and its port.
+    async fn behind(
+        gate: &Arc<Gate>,
+        urls: &[String],
+    ) -> Result<(iroh_relay::server::Server, u16), IrohError> {
+        let relay_err = |e: &dyn fmt::Display| IrohError::Relay(e.to_string());
         let parsed = urls
             .iter()
             .map(|u| {
@@ -738,26 +782,37 @@ impl CommunityRelay {
             .map_err(|e| relay_err(&e))?;
         relay.relay_urls =
             Some(iroh_relay::server::RelayUrls::new(parsed).map_err(|e| relay_err(&e))?);
-        let gate = Arc::new(Gate::new(rules));
         relay.access = Arc::new(gate::Hook(gate.clone()));
         let mut config = iroh_relay::server::ServerConfig::default();
         config.relay = Some(relay);
         let server = iroh_relay::server::Server::spawn(config)
             .await
             .map_err(|e| relay_err(&e))?;
-        let serving = tokio::spawn(gate::serve(gate.clone(), listener, port));
-        Ok(CommunityRelay {
-            server: Some(server),
-            url,
-            addr,
-            gate,
-            serving,
-        })
+        Ok((server, port))
+    }
+
+    /// Answers to `urls` as well from now on: this computer has a new
+    /// address. (A client signs the URL it dialled, and the relay takes only
+    /// those it knows.) The relay itself starts again for that, so whoever is
+    /// on it connects again by itself; the port stays open meanwhile.
+    pub async fn answer_to(&mut self, urls: &[String]) -> Result<(), IrohError> {
+        let new = urls.iter().filter(|u| !self.urls.contains(u));
+        let all: Vec<String> = self.urls.iter().chain(new).cloned().collect();
+        if all.len() == self.urls.len() {
+            return Ok(());
+        }
+        let (server, port) = Self::behind(&self.gate, &all).await?;
+        self.inner.store(port, Ordering::Relaxed);
+        self.urls = all;
+        if let Some(old) = self.server.replace(server) {
+            let _ = old.shutdown().await;
+        }
+        Ok(())
     }
 
     /// The URL members put in their relay map (it goes in invites).
     pub fn url(&self) -> &str {
-        &self.url
+        self.urls.first().map_or("", String::as_str)
     }
 
     /// The address it listens on.

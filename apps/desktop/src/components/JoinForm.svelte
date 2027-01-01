@@ -22,9 +22,14 @@
     busy = true;
     error = null;
     try {
+      const before = new Set(app.order);
       const s = await api.joinCommunity(link.trim(), myName.trim() || null);
       app.adopt(s);
       app.modal = null;
+      if (before.has(s.info.id)) {
+        app.toast(`You're connected to ${s.info.name}. You were in already, so only the host's address was taken from the link.`);
+        return;
+      }
       app.toast(`You joined ${s.info.name}.`);
       void app.offerCode(s.info.id, 'new', null);
     } catch (err) {

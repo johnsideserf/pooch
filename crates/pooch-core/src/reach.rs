@@ -15,12 +15,14 @@
 //! works but is reported as LAN-only.
 //!
 //! [`decide`] is a pure function of what was found ([`LadderInput`]), so
-//! every case is tested without a router. [`probe_mapping`] is the only
-//! part that talks to the network.
+//! every case is tested without a router. [`Router`] is the only part that
+//! talks to the network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::time::Duration;
+
+use tokio::sync::oneshot;
 
 /// What port mapping achieved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -254,55 +256,84 @@ fn route_to(to: SocketAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
-/// Asks the local router to forward `quic_port` (UDP) and `relay_port`
-/// (TCP), waiting up to `wait` for answers. Returns the mappings and the
-/// clients, which keep the mappings alive (and renew them) until dropped.
-pub async fn probe_mapping(
-    relay_port: u16,
-    quic_port: u16,
-    wait: Duration,
-) -> (MappingResult, Vec<portmapper::Client>) {
-    let mk = |protocol| {
-        portmapper::Client::new(portmapper::Config {
-            enable_upnp: true,
-            enable_pcp: true,
-            enable_nat_pmp: true,
-            protocol,
-        })
-    };
-    let udp = mk(portmapper::Protocol::Udp);
-    let tcp = mk(portmapper::Protocol::Tcp);
-    let probe = udp.probe();
-    if let Some(p) = NonZeroU16::new(quic_port) {
-        udp.update_local_port(p);
-    }
-    if let Some(p) = NonZeroU16::new(relay_port) {
-        tcp.update_local_port(p);
-    }
-    let mut udp_w = udp.watch_external_address();
-    let mut tcp_w = tcp.watch_external_address();
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        let (u, t) = (*udp_w.borrow(), *tcp_w.borrow());
-        if u.is_some() && t.is_some() {
-            break;
+/// What the router was asked for: `quic_port` (UDP) and `relay_port` (TCP),
+/// forwarded to this computer. The clients keep that alive, and renew it,
+/// until this is dropped.
+#[derive(Debug)]
+pub struct Router {
+    udp: portmapper::Client,
+    tcp: portmapper::Client,
+    probe: Option<oneshot::Receiver<Result<portmapper::ProbeOutput, portmapper::ProbeError>>>,
+    protocols: Option<(bool, bool, bool)>,
+}
+
+impl Router {
+    /// Asks. The answers come later ([`Router::now`]).
+    pub fn ask(relay_port: u16, quic_port: u16) -> Router {
+        let mk = |protocol| {
+            portmapper::Client::new(portmapper::Config {
+                enable_upnp: true,
+                enable_pcp: true,
+                enable_nat_pmp: true,
+                protocol,
+            })
+        };
+        let udp = mk(portmapper::Protocol::Udp);
+        let tcp = mk(portmapper::Protocol::Tcp);
+        let probe = udp.probe();
+        if let Some(p) = NonZeroU16::new(quic_port) {
+            udp.update_local_port(p);
         }
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break,
-            r = udp_w.changed() => if r.is_err() { break },
-            r = tcp_w.changed() => if r.is_err() { break },
+        if let Some(p) = NonZeroU16::new(relay_port) {
+            tcp.update_local_port(p);
+        }
+        Router {
+            udp,
+            tcp,
+            probe: Some(probe),
+            protocols: None,
         }
     }
-    let protocols = match tokio::time::timeout(Duration::from_millis(100), probe).await {
-        Ok(Ok(Ok(p))) => Some((p.upnp, p.nat_pmp, p.pcp)),
-        _ => None,
-    };
-    let result = MappingResult {
-        udp: *udp_w.borrow(),
-        tcp: *tcp_w.borrow(),
-        protocols,
-    };
-    (result, vec![udp, tcp])
+
+    /// Waits for both ports, up to `wait`.
+    pub async fn answers(&mut self, wait: Duration) -> MappingResult {
+        let mut udp_w = self.udp.watch_external_address();
+        let mut tcp_w = self.tcp.watch_external_address();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let (u, t) = (*udp_w.borrow(), *tcp_w.borrow());
+            if u.is_some() && t.is_some() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                r = udp_w.changed() => if r.is_err() { break },
+                r = tcp_w.changed() => if r.is_err() { break },
+            }
+        }
+        if let Some(probe) = self.probe.as_mut()
+            && let Ok(answer) = tokio::time::timeout(Duration::from_millis(100), probe).await
+        {
+            self.probe = None;
+            if let Ok(Ok(p)) = answer {
+                self.protocols = Some((p.upnp, p.nat_pmp, p.pcp));
+            }
+        }
+        self.now()
+    }
+
+    /// What it has agreed to at this moment.
+    pub fn now(&mut self) -> MappingResult {
+        if let Some(Ok(answer)) = self.probe.as_mut().map(oneshot::Receiver::try_recv) {
+            self.probe = None;
+            self.protocols = answer.ok().map(|p| (p.upnp, p.nat_pmp, p.pcp));
+        }
+        MappingResult {
+            udp: *self.udp.watch_external_address().borrow(),
+            tcp: *self.tcp.watch_external_address().borrow(),
+            protocols: self.protocols,
+        }
+    }
 }
 
 #[cfg(test)]

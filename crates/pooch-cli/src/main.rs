@@ -1222,6 +1222,7 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
             port_mapping: a.no_port_mapping.then_some(false),
             tunnel_requested: a.tunnel,
             mapping_wait: None,
+            lan: None,
         },
     )
     .await?;
@@ -1238,8 +1239,8 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
             return Err(e);
         }
     }
-    println!("\n{}", running.reach.summary());
-    if let Some(action) = running.reach.action() {
+    println!("\n{}", running.reach.borrow().summary());
+    if let Some(action) = running.reach.borrow().action() {
         println!("  → {action}");
     }
     println!(
@@ -1330,6 +1331,9 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
                 Some(HostEvent::PutBack) => println!(
                     "This server's data was put back to an earlier state, and entries are missing. Until they are back, removals of devices and recoveries aren't fully checked, and messages aren't confirmed. The entries come from members' devices as they connect."
                 ),
+                Some(HostEvent::Moved { to }) => println!(
+                    "This computer's address changed. {to} Everyone who is connected was told. Somebody who wasn't, and can't connect, needs a new link: `pooch invite`."
+                ),
                 Some(HostEvent::HistoryBack) => println!(
                     "The missing entries are back. Everything is checked again."
                 ),
@@ -1359,9 +1363,18 @@ async fn cmd_join(
     device_name: &str,
     name: Option<String>,
 ) -> Result<ExitCode, CoreError> {
-    let my_name = your_name(name.as_deref(), std::io::stdin().is_terminal())?;
+    let hex = pooch_core::net::community_of_link(link)?.to_hex();
+    let is_in = paths::me_dir(&ctx.data, &hex).join("profile.json").exists();
+    let my_name = your_name(name.as_deref(), !is_in && std::io::stdin().is_terminal())?;
     let start = Instant::now();
-    println!("Joining…");
+    println!(
+        "{}",
+        if is_in {
+            "You were in this community already. Looking for it at the link's address…"
+        } else {
+            "Joining…"
+        }
+    );
     let mut s = join(
         &ctx.data,
         link,
@@ -1371,7 +1384,9 @@ async fn cmd_join(
         CONNECT_WAIT,
     )
     .await?;
-    if let Some(n) = &my_name {
+    if let Some(n) = &my_name
+        && !s.was_in
+    {
         s.core.set_name_soon(n)?;
     }
     s.wait_synced(CONNECT_WAIT).await?;
@@ -1379,6 +1394,13 @@ async fn cmd_join(
     devices::tell_core(&s.core);
     let took = start.elapsed();
     let name = s.core.profile().config.community_name.clone();
+    if s.was_in {
+        println!(
+            "You're connected to {name}. Only the host's address was taken from the link: you're still the same member, and the invite wasn't used."
+        );
+        s.close().await;
+        return Ok(ExitCode::SUCCESS);
+    }
     println!("You're in {name}! (took {:.1} s)", took.as_secs_f64());
     let me = s.core.identity();
     println!(
