@@ -21,6 +21,14 @@ impl Engine {
         kept
     }
 
+    /// Whether `device` has ever put out a key package, as far as the last
+    /// step read: it can't be written to before that. `None` if there was no
+    /// step yet.
+    pub fn can_receive(&self, device: &pooch_crypto::PublicKey) -> Option<bool> {
+        let all = &self.kept.log().kps;
+        (!all.is_empty()).then(|| all.contains_key(device))
+    }
+
     /// See [`Engine::lend_key_log`].
     pub fn return_key_log(&mut self, kept: Kept) {
         self.kept = kept;

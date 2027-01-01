@@ -174,6 +174,7 @@ fn bytes(c: &MemCommunity) -> (BTreeMap<PeerId, u64>, BTreeMap<PeerId, u64>) {
 #[test]
 #[ignore = "measures; run it in a release build"]
 fn bytes_and_steps_in_memory() {
+    pooch_core::mail::switch::turn_on();
     const MESSAGES: usize = 40;
     /// Longer than a round of comparing heads, and not a multiple of it.
     const APART: usize = 37;
@@ -252,6 +253,7 @@ fn bytes_and_steps_in_memory() {
 #[test]
 #[ignore = "measures; run it in a release build"]
 fn a_group_of_ten_and_a_removal() {
+    pooch_core::mail::switch::turn_on();
     let dir = tempfile::tempdir().unwrap();
     let mut c = in_memory(dir.path(), 10);
     let people = ["alice", "bob", "m3", "m4", "m5", "m6", "m7", "m8", "m9"];
@@ -317,6 +319,7 @@ fn memory_kb() -> u64 {
 #[test]
 #[ignore = "measures; run it in a release build"]
 fn disk_and_memory() {
+    pooch_core::mail::switch::turn_on();
     const MESSAGES: u64 = 2000;
     let way = match std::env::var("POOCH_DM_WAY").as_deref() {
         Ok("log") => Way::Log,
@@ -500,6 +503,7 @@ fn line(name: &str, mut ms: Vec<f64>) {
 #[test]
 #[ignore = "measures; run it in a release build"]
 fn time_over_iroh() {
+    pooch_core::mail::switch::turn_on();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .thread_stack_size(8 << 20)

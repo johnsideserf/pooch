@@ -303,8 +303,9 @@ pub struct HostCore {
     /// [`HostEvent::MailFilling`].
     mail_flood: BTreeMap<IdentityId, u64>,
     mail_filling: Option<u64>,
-    /// Sealed envelopes that wait for their devices.
-    mail: Desk,
+    /// Sealed envelopes that wait for their devices. `None` as long as
+    /// private messages are off ([`crate::mail::switch`]).
+    mail: Option<Desk>,
     /// The membership heads the mailbox knows. `None`: not since the start.
     mail_at: Option<Vec<EntryId>>,
     /// Trouble with its file, for the next drain.
@@ -434,8 +435,9 @@ impl HostCore {
         let book = profile.read_invites()?;
         node.came_in_by(links(&book));
         let groups = Groups::load(&profile)?;
-        let mail = Desk::open(profile.dir())?;
-        let (aside, pieces) = mail.damage();
+        let on = crate::mail::switch::is_on();
+        let mail = on.then(|| Desk::open(profile.dir())).transpose()?;
+        let (aside, pieces) = mail.as_ref().map(Desk::damage).unwrap_or_default();
         let damaged = aside || pieces > 0;
         let damaged = damaged.then_some(HostEvent::MailDamaged { aside, pieces });
         Ok(HostCore {
@@ -512,8 +514,12 @@ impl HostCore {
     /// the room is used.
     fn tell_mail_floods(&mut self) {
         let now = self.time();
+        let Some(mail) = &mut self.mail else {
+            return;
+        };
         self.mail_flood.retain(|_, at| now < *at + HOUR);
-        for identity in self.mail.take_floods() {
+        let (floods, percent) = (mail.take_floods(), mail.used_percent());
+        for identity in floods {
             if self.mail_flood.insert(identity, now).is_none() {
                 let state = self.node.store().membership().state();
                 let name = state.profiles.get(&identity).map(|p| p.name.clone());
@@ -526,7 +532,6 @@ impl HostCore {
         {
             return;
         }
-        let percent = self.mail.used_percent();
         if percent >= 50 {
             self.mail_filling = Some(now);
             self.events.push_back(HostEvent::MailFilling { percent });
@@ -760,19 +765,23 @@ impl HostCore {
         }
         self.presence_new.remove(peer);
         self.files.peer_gone(peer);
-        self.mail.gone(peer);
+        if let Some(mail) = &mut self.mail {
+            mail.gone(peer);
+        }
     }
 
     /// Changes the limits of the mailbox (tests).
     #[doc(hidden)]
     pub fn set_mail_limits(&mut self, limits: MailLimits) {
-        self.mail.limits = limits;
+        if let Some(mail) = &mut self.mail {
+            mail.limits = limits;
+        }
     }
 
     /// Whether the mailbox takes nothing until a statement is signed (tests).
     #[cfg(test)]
     pub(crate) fn mail_is_unstated(&self) -> bool {
-        self.mail.is_unstated()
+        self.mail.as_ref().is_some_and(Desk::is_unstated)
     }
 
     fn today(&self) -> u32 {
@@ -781,12 +790,15 @@ impl HostCore {
 
     /// Tells the mailbox who may have mail, if that changed.
     fn tell_mail(&mut self) -> Result<(), CoreError> {
+        let Some(mail) = &mut self.mail else {
+            return Ok(());
+        };
         let view = self.node.store().membership();
         let heads = view.heads();
         if self.mail_at.as_ref() == Some(&heads) {
             return Ok(());
         }
-        let was = match (&self.mail_at, self.mail.was_at()) {
+        let was = match (&self.mail_at, mail.was_at()) {
             (Some(at), _) => Some(at.clone()),
             (None, Some([])) => None, // it couldn't note them
             // Or the server stopped before the last ones were on the disk.
@@ -805,8 +817,7 @@ impl HostCore {
         });
         let out = all.filter(|(d, _)| !now.contains_key(d)).collect();
         let before = was.map(|was| people_at(view, &was));
-        self.mail
-            .community_is(&heads, People { now, before, out })?;
+        mail.community_is(&heads, People { now, before, out })?;
         self.mail_at = Some(heads);
         self.state_mail();
         Ok(())
@@ -814,28 +825,29 @@ impl HostCore {
 
     /// Tells the node what the next statement has to say about the mailbox.
     fn state_mail(&mut self) {
-        self.node
-            .state_mail(self.mail.root(), self.mail.is_building());
+        if let Some(mail) = &self.mail {
+            self.node.state_mail(mail.root(), mail.is_building());
+        }
     }
 
     /// Lets the mailbox go on once its root is in a statement that is on the
     /// disk, and the last one covers all that it knows of. These can be two:
     /// more may have come in right after the first was signed.
     fn mail_is_stated(&mut self) -> Result<(), CoreError> {
-        if !self.mail.is_unstated() {
+        let Some(mail) = self.mail.as_mut().filter(|m| m.is_unstated()) else {
             return Ok(());
-        }
+        };
         let Some((s, at)) = self.node.last_statement().zip(self.mail_at.as_ref()) else {
             return Ok(());
         };
-        if self.mail.root() == Some(s.mail) {
-            self.mail.root_is_stated()?;
+        if mail.root() == Some(s.mail) {
+            mail.root_is_stated()?;
         }
         let graph = self.node.store().membership().graph();
         let covered = graph.closure_of_ids(s.heads_of(&self.node.store().community()));
         let covers = |h: &EntryId| graph.idx(h).is_some_and(|n| covered.contains(n));
-        if at.iter().all(covers) && self.mail.root().is_none() && !self.mail.is_building() {
-            self.mail.all_is_stated();
+        if at.iter().all(covers) && mail.root().is_none() && !mail.is_building() {
+            mail.all_is_stated();
         }
         self.state_mail();
         Ok(())
@@ -855,10 +867,11 @@ impl HostCore {
         let Ok(m) = MailMsg::decode(bytes) else {
             return;
         };
-        let done = self.tell_mail();
-        if let Err(e) = done.and_then(|()| self.mail.handle(who, m)) {
-            self.mail_error = Some(e);
+        let mut done = self.tell_mail();
+        if let Some(mail) = &mut self.mail {
+            done = done.and_then(|()| mail.handle(who, m));
         }
+        self.mail_error = self.mail_error.take().or(done.err());
     }
 
     /// Replaces the wall clock (seconds), for tests of expiry.
@@ -2158,7 +2171,8 @@ impl Core for HostCore {
         self.count_holds();
         self.group_due = true;
         self.files_due = true;
-        if let Err(e) = self.mail.tick(self.today()) {
+        let today = self.today();
+        if let Some(Err(e)) = self.mail.as_mut().map(|m| m.tick(today)) {
             self.mail_error = Some(e);
         }
         self.state_mail();
@@ -2185,7 +2199,9 @@ impl Core for HostCore {
         for p in self.sessions.keys() {
             // The other half is for everything that can't wait.
             self.node.room(p, of(p) / 2);
-            self.mail.has_room(*p, of(p));
+            if let Some(mail) = &mut self.mail {
+                mail.has_room(*p, of(p));
+            }
         }
     }
 
@@ -2216,7 +2232,8 @@ impl Core for HostCore {
         if let Some(e) = self.mail_error.take() {
             return Err(e);
         }
-        let mail = self.mail.drain()?;
+        let mail = self.mail.as_mut().map(Desk::drain);
+        let mail = mail.transpose()?.unwrap_or_default();
         let mut outs: Vec<Out> = self.out.drain(..).collect();
         for (to, m) in mail {
             if self.authed(&to) {

@@ -32,12 +32,45 @@ mod lasting;
 mod limits;
 mod months;
 mod random;
+mod screens;
 
 const DEVICES: [&str; 4] = ["alice", "alice2", "bob", "bob2"];
 const SALT: letter::Salt = [5; 16];
 
 /// Alice and Bob with two devices each, and people who have nothing to do
 /// with it.
+/// Everything that whoever takes `who`'s disk can read of private messages:
+/// also what was there once, as long as its key is.
+fn kept(c: &MemCommunity, who: &str) -> Vec<u8> {
+    readable(&c.nodes[who].dir)
+}
+
+fn readable(profile: &Path) -> Vec<u8> {
+    let all = std::fs::read(profile.join(vault::FILE)).unwrap();
+    let keys = std::fs::read(profile.join(vault::KEYS)).unwrap();
+    let mut out = all.clone();
+    let dir = tempfile::tempdir().unwrap();
+    // The file as it was after each transaction (`kv.rs`).
+    let mut end = 8;
+    while let Some(len) = all.get(end..end + 4) {
+        end += 12 + u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        std::fs::write(dir.path().join(vault::FILE), &all[..end]).unwrap();
+        std::fs::write(dir.path().join(vault::KEYS), &keys).unwrap();
+        let v = vault::Vault::open(dir.path()).unwrap();
+        for prefix in [b"l/", b"o/", b"w/", b"x/", b"q/"] {
+            let texts = v.texts(prefix).unwrap();
+            out.extend(texts.into_iter().filter_map(|(_, t)| t).flatten());
+        }
+    }
+    out
+}
+
+/// A whole conversation.
+const ALL_OF_IT: Page = Page {
+    most: usize::MAX,
+    before: None,
+};
+
 fn pack(seed: u64) -> (tempfile::TempDir, MemCommunity) {
     let dir = tempfile::tempdir().unwrap();
     let mut c = MemCommunity::new(dir.path(), "pack", seed).unwrap();
@@ -68,7 +101,7 @@ fn steps(c: &mut MemCommunity, n: u32) {
 
 fn texts(c: &MemCommunity, who: &str, with: &str) -> Vec<String> {
     let with = c.identity(with).unwrap();
-    let view = c.nodes[who].core.private_view(&with);
+    let view = c.nodes[who].core.private_view(&with, ALL_OF_IT);
     let said = view.messages.into_iter().map(|m| match m.shown {
         Shown::Text(t) => t,
         other => format!("{other:?}"),
@@ -78,7 +111,7 @@ fn texts(c: &MemCommunity, who: &str, with: &str) -> Vec<String> {
 
 fn states(c: &MemCommunity, who: &str, with: &str) -> Vec<PrivateState> {
     let with = c.identity(with).unwrap();
-    let view = c.nodes[who].core.private_view(&with);
+    let view = c.nodes[who].core.private_view(&with, ALL_OF_IT);
     let signed = view.messages.into_iter().filter_map(|m| m.state);
     signed
         .chain(view.unsent.into_iter().map(|u| u.state))
@@ -95,7 +128,7 @@ fn peer(c: &MemCommunity, who: &str) -> PeerId {
 
 fn letters(c: &MemCommunity, who: &str, with: &str) -> Vec<LetterId> {
     let with = c.identity(with).unwrap();
-    let view = c.nodes[who].core.private_view(&with);
+    let view = c.nodes[who].core.private_view(&with, ALL_OF_IT);
     view.messages.into_iter().map(|m| m.id).collect()
 }
 
@@ -165,10 +198,14 @@ fn sizes(store: &pooch_log::CommunityStore) -> (usize, usize, usize, usize) {
 
 /// Seals `letter` as somebody with a modified app would.
 fn seal_for(c: &MemCommunity, as_: &str, letter: &letter::Signed, to: &PublicKey) -> Vec<u8> {
+    seal_bytes(c, as_, &letter.bytes(), to)
+}
+
+fn seal_bytes(c: &MemCommunity, as_: &str, letter: &[u8], to: &PublicKey) -> Vec<u8> {
     let core = &c.nodes[as_].core;
     let log = KeyLog::read(core.store());
     let info = envelope_info(&core.store().community(), to);
-    let plain = pad(&letter.bytes()).unwrap();
+    let plain = pad(letter).unwrap();
     let identity = log.kps[to].last().unwrap().identity;
     let to = pooch_group::Leaf {
         identity,
@@ -238,7 +275,7 @@ fn everybody_has_it_once_and_in_order() {
             "{who}"
         );
         let with = c.identity(with).unwrap();
-        assert_eq!(c.nodes[who].core.private_view(&with).missing, 0);
+        assert_eq!(c.nodes[who].core.private_view(&with, ALL_OF_IT).missing, 0);
         assert!(c.nodes[who].core.private_all_done(), "{who}");
     }
     assert_eq!(states(&c, "alice", "bob"), [PrivateState::Sent]);
@@ -673,7 +710,7 @@ fn bob_cant_pass_alice_on() {
     for (who, with) in [("carl", "alice"), ("dana", "bob"), ("dana", "carl")] {
         assert!(texts(&c, who, with).is_empty(), "{who} {with}");
     }
-    let kept = |who: &str| files(&c.nodes[who].dir).remove(bag::FILE).unwrap();
+    let kept = |who: &str| kept(&c, who);
     assert!(!has(&kept("carl"), b"between us"), "he keeps nothing of it");
     assert!(!has(&kept("dana"), b"it's me"));
     // What somebody signed in a wrong name is held back and counted.
@@ -868,9 +905,9 @@ fn many_identities_can_close_it_until_bob_is_there() {
     steps(&mut c, 40);
     assert_eq!(
         states(&c, "dana", "bob"),
-        [PrivateState::Sending(
+        [PrivateState::Sending(Some(
             "too much is waiting for them already"
-        )]
+        ))]
     );
     c.come_back("bob").unwrap();
     c.run_until(3000, |c| texts(c, "bob", "dana") == ["important"])

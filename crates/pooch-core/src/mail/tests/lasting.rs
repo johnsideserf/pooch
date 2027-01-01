@@ -64,7 +64,7 @@ fn hears(c: &mut MemCommunity, who: &str) -> bool {
 }
 
 fn on_disk(c: &MemCommunity, who: &str, text: &str) -> bool {
-    let kept = files(&c.nodes[who].dir).remove(bag::FILE).unwrap();
+    let kept = kept(c, who);
     has(&kept, text.as_bytes())
 }
 
@@ -94,7 +94,7 @@ fn deleted_before_anybody_has_it_is_never_sent() {
     steps(&mut c, 100);
     let (alice, bob) = (c.identity("alice").unwrap(), c.identity("bob").unwrap());
     for (who, with) in [("bob", alice), ("bob2", alice), ("alice2", bob)] {
-        let v = c.nodes[who].core.private_view(&with);
+        let v = c.nodes[who].core.private_view(&with, ALL_OF_IT);
         assert_eq!(v.missing, 0, "{who}");
         let last = v.messages.last().unwrap();
         assert_eq!(last.shown, Shown::Text("a good one".into()), "{who}");
@@ -102,7 +102,7 @@ fn deleted_before_anybody_has_it_is_never_sent() {
             assert_eq!(v.messages.len(), 1, "{who}");
         }
     }
-    let v = c.nodes["alice"].core.private_view(&bob);
+    let v = c.nodes["alice"].core.private_view(&bob, ALL_OF_IT);
     assert_eq!((v.messages.len(), v.unsent.len()), (1, 0));
 }
 
@@ -126,7 +126,7 @@ fn never_sent_holds_after_weeks_without_a_connection() {
     steps(&mut c, 100);
     let alice = c.identity("alice").unwrap();
     for who in ["bob", "bob2"] {
-        let v = c.nodes[who].core.private_view(&alice);
+        let v = c.nodes[who].core.private_view(&alice, ALL_OF_IT);
         assert_eq!((v.messages.len(), v.missing), (0, 0), "{who}");
     }
 }
@@ -200,7 +200,11 @@ fn what_one_of_them_has_is_out() {
     write(&mut c, "alice", &talk, message("see you at eight"));
     steps(&mut c, 60);
     assert_eq!(slots(&c.host_dir).len(), 2, "one for each person");
-    let id = c.nodes["alice"].core.private_view_of(&talk).messages[1].id;
+    let id = c.nodes["alice"]
+        .core
+        .private_view_of(&talk, ALL_OF_IT)
+        .messages[1]
+        .id;
     let out = Forgotten::OnItsWay { to_others: true };
     assert_eq!(forget(&mut c, "alice", &id), out);
 }
@@ -285,7 +289,8 @@ fn a_change_from_before_it_was_deleted_here_still_arrives() {
     let text = "see you at nine".into();
     core.private_write(&talk, Content::Edit { target, text })
         .unwrap();
-    assert_eq!(core.private_view(&bob).unsent.len(), 1);
+    let v = core.private_view(&bob, ALL_OF_IT);
+    assert!(v.messages[0].change.is_some());
     core.private_forget(&target).unwrap();
     c.reconnect("alice");
     c.run_until(3000, |c| c.nodes["alice"].core.private_all_done())
@@ -295,7 +300,7 @@ fn a_change_from_before_it_was_deleted_here_still_arrives() {
         assert_eq!(texts(&c, who, with), ["see you at nine"], "{who}");
     }
     assert_eq!(texts(&c, "alice", "bob"), ["DeletedHere"]);
-    let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
+    let kept = kept(&c, "alice");
     assert!(!has(&kept, b"see you at"));
 }
 
@@ -326,7 +331,7 @@ fn deleted_here_and_then_lost_by_the_server_shows_as_missing() {
     steps(&mut c, 100);
     let id = letters(&c, "alice", "bob")[0];
     c.node("alice").unwrap().core.private_forget(&id).unwrap();
-    let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
+    let kept = kept(&c, "alice");
     assert!(!has(&kept, b"see you"), "nobody needs it any more");
     c.host.release_lock();
     let mailbox = c.host_dir.join(shelf::FILE);
@@ -337,7 +342,10 @@ fn deleted_here_and_then_lost_by_the_server_shows_as_missing() {
     steps(&mut c, 300);
     assert_eq!(texts(&c, "bob", "alice"), ["NoText"]);
     let alice = c.identity("alice").unwrap();
-    assert_eq!(c.nodes["bob"].core.private_view(&alice).missing, 1);
+    assert_eq!(
+        c.nodes["bob"].core.private_view(&alice, ALL_OF_IT).missing,
+        1
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -410,7 +418,7 @@ fn later(c: &MemCommunity, author: IdentityId, key: &SigningKey, n: u32) -> Vec<
 }
 
 fn kept_bytes(c: &MemCommunity, who: &str) -> usize {
-    files(&c.nodes[who].dir).remove(bag::FILE).unwrap().len()
+    files(&c.nodes[who].dir)[bag::FILE].len()
 }
 
 #[test]
@@ -461,13 +469,23 @@ fn nobody_else_makes_a_message_look_taken_back() {
     hand_over(&c, "carl", bob, seal_for(&c, "carl", &bare, &bob));
     steps(&mut c, 40);
     assert_eq!(shown(&c, "bob", &talk), ["hello all", "NoText"]);
-    assert_eq!(c.nodes["bob"].core.private_view_of(&talk).missing, 1);
+    assert_eq!(
+        c.nodes["bob"]
+            .core
+            .private_view_of(&talk, ALL_OF_IT)
+            .missing,
+        1
+    );
 }
 
 #[test]
 fn a_change_without_its_text_changes_nothing() {
     let (_d, mut c, talk) = group(206);
-    let first = c.nodes["alice"].core.private_view_of(&talk).messages[0].id;
+    let first = c.nodes["alice"]
+        .core
+        .private_view_of(&talk, ALL_OF_IT)
+        .messages[0]
+        .id;
     let edit = Content::Edit {
         target: first,
         text: "hello you".into(),
@@ -481,11 +499,23 @@ fn a_change_without_its_text_changes_nothing() {
     hand_over(&c, "carl", bob, seal_for(&c, "carl", &bare, &bob));
     steps(&mut c, 40);
     assert_eq!(shown(&c, "bob", &talk), ["hello all"]);
-    assert_eq!(c.nodes["bob"].core.private_view_of(&talk).missing, 1);
+    assert_eq!(
+        c.nodes["bob"]
+            .core
+            .private_view_of(&talk, ALL_OF_IT)
+            .missing,
+        1
+    );
     hand_over(&c, "carl", bob, seal_for(&c, "carl", &real, &bob));
     steps(&mut c, 40);
     assert_eq!(shown(&c, "bob", &talk), ["hello you (edited)"]);
-    assert_eq!(c.nodes["bob"].core.private_view_of(&talk).missing, 0);
+    assert_eq!(
+        c.nodes["bob"]
+            .core
+            .private_view_of(&talk, ALL_OF_IT)
+            .missing,
+        0
+    );
 }
 
 /// The bare one came before Alice's phone was removed, the text after. The
@@ -586,9 +616,9 @@ fn what_isnt_signed_yet_leaves_no_trace() {
     say(&mut c, "alice", "bob", "a good one");
     let bob = c.identity("bob").unwrap();
     let core = &mut c.node("alice").unwrap().core;
-    let item = core.private_view(&bob).unsent[0].item;
+    let item = core.private_view(&bob, ALL_OF_IT).unsent[0].item;
     core.private_discard(item).unwrap();
-    let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
+    let kept = kept(&c, "alice");
     assert!(!has(&kept, b"stupid"));
     c.restart("alice").unwrap();
     c.reconnect("alice");
@@ -610,7 +640,12 @@ fn only_its_author_can_make_a_letter_vanish() {
     let bob = device(&c, "bob");
     hand_over(&c, "carl", bob, seal_for(&c, "carl", &bare, &bob));
     steps(&mut c, 40);
-    let missing = |c: &MemCommunity| c.nodes["bob"].core.private_view_of(&talk).missing;
+    let missing = |c: &MemCommunity| {
+        c.nodes["bob"]
+            .core
+            .private_view_of(&talk, ALL_OF_IT)
+            .missing
+    };
     let target = bare.id();
     for (by, n, left) in [("carl", 1, 1), ("alice", 3, 0)] {
         let mut l = odd(&c, by, &talk, Content::Delete { target });
@@ -650,7 +685,7 @@ fn nothing_is_left_of_a_change_whatever_comes_first() {
             give(&c, "bob", all[i].clone(), "alice");
             steps(&mut c, 20);
         }
-        let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
+        let kept = kept(&c, "alice");
         assert!(!has(&kept, b"secret"), "{order:?}");
     }
 }
@@ -774,7 +809,7 @@ fn a_letter_shows_that_the_server_says_different_things() {
     steps(&mut c, 40);
     let bob = c.identity("bob").unwrap();
     let marks = |c: &MemCommunity| {
-        let v = c.nodes["alice"].core.private_view(&bob);
+        let v = c.nodes["alice"].core.private_view(&bob, ALL_OF_IT);
         let marks = v.messages.iter().map(|m| m.told_otherwise);
         marks.collect::<Vec<_>>()
     };
@@ -818,7 +853,10 @@ fn an_unsent_change_goes_with_its_message() {
             // Twice is the same as once.
             write(&mut c, "alice", &talk, Content::Delete { target });
             let bob = c.identity("bob").unwrap();
-            assert_eq!(c.nodes["alice"].core.private_view(&bob).unsent.len(), 1);
+            let v = c.nodes["alice"].core.private_view(&bob, ALL_OF_IT);
+            assert!(v.messages[0].change.is_some());
+            let all = c.nodes["alice"].core.private.describe();
+            assert!(all.contains("items 1 "), "{all}");
         } else {
             forget(&mut c, "alice", &target);
             let core = &mut c.node("alice").unwrap().core;
@@ -858,7 +896,9 @@ fn a_letter_says_who_was_left_out() {
     steps(&mut c, 60);
     for who in ["alice", "bob"] {
         let with = if who == "alice" { "bob" } else { "alice" };
-        let v = c.nodes[who].core.private_view(&c.identity(with).unwrap());
+        let v = c.nodes[who]
+            .core
+            .private_view(&c.identity(with).unwrap(), ALL_OF_IT);
         assert_eq!(v.messages[0].left_out, new, "{who}");
         assert_eq!(v.messages[0].left_out_all, 1, "{who}");
     }
@@ -874,7 +914,7 @@ fn nobody_hides_that_others_were_left_out() {
     write(&mut c, "bob", &talk, message("hi"));
     steps(&mut c, 60);
     for who in ["alice", "carl"] {
-        let v = c.nodes[who].core.private_view_of(&talk);
+        let v = c.nodes[who].core.private_view_of(&talk, ALL_OF_IT);
         let m = v.messages.last().unwrap();
         assert_eq!((m.left_out.len(), m.left_out_all), (12, 15), "{who}");
     }
@@ -904,7 +944,7 @@ fn a_deletion_works_whatever_comes_with_it() {
         steps(&mut c, 100);
         let v = c.nodes["alice"]
             .core
-            .private_view(&c.identity("bob").unwrap());
+            .private_view(&c.identity("bob").unwrap(), ALL_OF_IT);
         if n == 0 {
             assert_eq!(v.messages[0].reactions["🐶"].len(), 1);
         }
@@ -967,7 +1007,7 @@ fn nothing_counts_that_is_about_a_deleted_message() {
             steps(&mut c, 20);
             let place = |i: usize| order.iter().position(|o| *o == i).unwrap();
             let had = place(0) < place(2).min(place(4));
-            let v = c.nodes[to].core.private_view_of(&talk);
+            let v = c.nodes[to].core.private_view_of(&talk, ALL_OF_IT);
             let m = v.messages.iter().find(|m| m.id == target);
             assert_eq!(m.is_some(), had, "{order:?}");
             if let Some(m) = m {
@@ -1054,7 +1094,10 @@ fn what_nobody_took_can_still_be_deleted() {
         steps(&mut c, 60);
         assert_eq!(texts(&c, "bob", "alice"), ["hello"]);
         let alice = c.identity("alice").unwrap();
-        assert_eq!(c.nodes["bob"].core.private_view(&alice).missing, 0);
+        assert_eq!(
+            c.nodes["bob"].core.private_view(&alice, ALL_OF_IT).missing,
+            0
+        );
     }
 }
 
@@ -1112,7 +1155,7 @@ fn an_older_app_shows_what_it_can() {
     assert_eq!(texts(&c, "alice", "bob"), ["look at this", "NeedsNewer"]);
     let v = c.nodes["alice"]
         .core
-        .private_view(&c.identity("bob").unwrap());
+        .private_view(&c.identity("bob").unwrap(), ALL_OF_IT);
     assert_eq!((v.messages[0].more, v.missing), (true, 0));
 }
 

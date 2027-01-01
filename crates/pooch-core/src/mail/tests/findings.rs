@@ -544,12 +544,12 @@ fn bob_writes(c: &MemCommunity, n: u64, parents: Vec<LetterId>, text: &str, to: 
 
 fn missing(c: &MemCommunity, who: &str, with: &str) -> u64 {
     let with = c.identity(with).unwrap();
-    c.nodes[who].core.private_view(&with).missing
+    c.nodes[who].core.private_view(&with, ALL_OF_IT).missing
 }
 
 fn view(c: &MemCommunity, who: &str, with: &str) -> PrivateView {
     let with = c.identity(with).unwrap();
-    c.nodes[who].core.private_view(&with)
+    c.nodes[who].core.private_view(&with, ALL_OF_IT)
 }
 
 #[test]

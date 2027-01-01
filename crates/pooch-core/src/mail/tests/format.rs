@@ -41,7 +41,7 @@ fn a_letter_says_which_members_and_devices_its_author_knew() {
     assert!(l.left_out.is_empty());
     let view = c.nodes["bob"]
         .core
-        .private_view(&c.identity("alice").unwrap());
+        .private_view(&c.identity("alice").unwrap(), ALL_OF_IT);
     assert!(view.messages[0].arrived >= view.messages[0].ts);
 }
 
@@ -66,7 +66,7 @@ fn a_deleted_letter_stays_deleted() {
     give(&c, "bob", edit(1), "alice");
     steps(&mut c, 40);
     let on_disk = |c: &MemCommunity| {
-        let kept = files(&c.nodes["alice"].dir).remove(bag::FILE).unwrap();
+        let kept = kept(c, "alice");
         has(&kept, b"very embarrassing")
     };
     assert!(on_disk(&c));

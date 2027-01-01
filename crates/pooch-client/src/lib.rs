@@ -1874,6 +1874,7 @@ impl Actor {
                 }),
                 // An experiment that no app shows yet.
                 CoreEvent::Private { .. }
+                | CoreEvent::PrivateSigned { .. }
                 | CoreEvent::PrivateSent(_)
                 | CoreEvent::PrivateMissed(_)
                 | CoreEvent::PrivateChanged => {}

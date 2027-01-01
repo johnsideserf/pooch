@@ -13,9 +13,17 @@
 //! ```
 //!
 //! **What never changes**, in any version: that a letter has three parts,
-//! what the signature covers, and `fields` up to `device`. So every app can
-//! tell who signed a letter of a later version, and doesn't have to keep
-//! what comes from nobody.
+//! what the signature covers, and `fields` up to `n`. So every app can tell
+//! who signed a letter of a later version and where it belongs, says there
+//! that it needs a newer Pooch, and doesn't take it for missing. What comes
+//! from nobody it doesn't have to keep.
+//!
+//! **A conversation with nobody else** is allowed: for what one's own
+//! devices have to tell each other, such as what was read. No app writes
+//! there yet, and as long as there is nothing to show it isn't listed.
+//!
+//! **An edit replaces the text.** What is behind the text of the message
+//! stays, unless the edit says otherwise.
 //!
 //! Everything in `fields` means the same whatever the kind is. So an app
 //! that doesn't know a kind can still tell who wrote the letter and where it
@@ -45,7 +53,7 @@ use super::{SIZES, sized};
 /// begins like that, and an entry in a log is a map and not a list: nobody
 /// can take a letter for something else, or put one into a log.
 const CONTEXT: &str = "pooch private letter";
-/// Changes only if `fields` behind `device` does.
+/// Changes only if `fields` behind `n` does.
 const VERSION: u64 = 1;
 /// HPKE `info`.
 const ENVELOPE: &str = "pooch private envelope v1";
@@ -331,7 +339,7 @@ pub struct Signed {
 }
 
 /// Why something isn't a letter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unread {
     /// It is one from a later version of Pooch, signed by this device.
     Newer(By),
@@ -359,8 +367,8 @@ fn unwrap(bytes: &[u8]) -> Result<Parts, WireError> {
     decode_canonical(bytes, read, wrap)
 }
 
-/// Who signed a letter, in every version of the format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Who signed a letter and where it belongs, in every version of the format.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct By {
     /// The community.
     pub community: CommunityId,
@@ -368,7 +376,27 @@ pub struct By {
     pub author: IdentityId,
     /// The device whose signature it has.
     pub device: PublicKey,
+    /// Where it belongs, if that makes sense.
+    pub place: Option<Box<Place>>,
 }
+
+/// The conversation that a letter of a later version is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// The conversation.
+    pub talk: Hash,
+    /// How it started.
+    pub start: Option<Start>,
+    /// Everybody in it.
+    pub people: Vec<IdentityId>,
+    /// The letter's number.
+    pub n: u64,
+    /// Its ID.
+    pub id: LetterId,
+}
+
+/// More people than this won't be in a conversation in any version.
+const MOST_EVER: usize = 200;
 
 /// What `fields` begins with in every version.
 fn beginning(fields: &[u8]) -> Option<(u64, By)> {
@@ -382,8 +410,26 @@ fn beginning(fields: &[u8]) -> Option<(u64, By)> {
         community: d.hash().ok()?,
         author: d.hash().ok()?,
         device: d.key().ok()?,
+        place: None,
     };
-    Some((version, by))
+    let mut read = || {
+        let talk = d.hash().ok()?;
+        let start = d.opt(Start::read).ok()?;
+        let people = d.hash_set().ok()?;
+        let n = d.u64().ok().filter(|n| *n > 0)?;
+        let fits = people.len() <= MOST_EVER && people.contains(&by.author);
+        let right = talk == conversation(&by.community, &people, start.as_ref());
+        let id = hash_blake3(fields);
+        (fits && right).then_some(Place {
+            talk,
+            start,
+            people,
+            n,
+            id,
+        })
+    };
+    let place = read().map(Box::new);
+    Some((version, By { place, ..by }))
 }
 
 impl Letter {
@@ -489,7 +535,7 @@ impl Letter {
             return Err(shape("another body"));
         }
         let many = l.people.len();
-        if !(2..=MAX_PEOPLE).contains(&many) || !l.people.contains(&l.author) {
+        if !(1..=MAX_PEOPLE).contains(&many) || !l.people.contains(&l.author) {
             return Err(shape("whose letter is it?"));
         }
         if l.start.is_some() != (many > 2)
@@ -524,6 +570,14 @@ impl Signed {
             .verify(SigAlg::Ed25519, &fields, &Signature(sig))
             .map_err(|_| Unread::Junk)?;
         Signed::restore(bytes)
+    }
+
+    /// Where a letter of a later version belongs.
+    pub(crate) fn place_of(bytes: &[u8]) -> Option<(By, Place)> {
+        let (fields, ..) = unwrap(bytes).ok()?;
+        let (_, by) = beginning(&fields)?;
+        let place = by.place.clone()?;
+        Some((by, *place))
     }
 
     /// One that was checked before and kept on this device.
@@ -743,7 +797,7 @@ mod tests {
             |l| l.left_out_all = 2, // and doesn't name the other
             |l| l.n = 0,
             |l| l.author = Hash([4; 32]),
-            |l| l.people.truncate(1),
+            |l| l.people.clear(),
             |l| l.people.push(Hash([4; 32])), // three without a start
             |l| l.start = Some(START),        // two with one
             |l| l.talk = Hash([5; 32]),
@@ -799,6 +853,7 @@ mod tests {
             community: Hash([1; 32]),
             author: Hash([2; 32]),
             device: key().public(),
+            place: None,
         };
         e.array(6).str(CONTEXT).u64(2).hash(&by.community);
         e.hash(&by.author).key(&by.device).str("who knows");

@@ -1,5 +1,6 @@
 //! Everything at once: frames are lost, doubled and late, apps and server
-//! stop at any step, also between saving and saying so, and the server's
+//! stop at any step, also between saving and saying so, an app's disk is
+//! full for a while, and the server's
 //! disk is put back to what it was before. Two people write to each other
 //! and three in a group, and react, change and take back.
 //!
@@ -10,9 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::kinds::message;
 use super::*;
+use crate::error::CoreError;
 
 /// So many were deleted before anybody had them.
 static NEVER_SENT: AtomicUsize = AtomicUsize::new(0);
+/// So many steps ended because a disk was full.
+static DISK_FAILED: AtomicUsize = AtomicUsize::new(0);
 
 const ALL: [&str; 5] = ["alice", "alice2", "bob", "bob2", "carl"];
 
@@ -34,12 +38,18 @@ fn nothing_lost_nothing_twice() {
         random_run(seed);
     }
     let never = NEVER_SENT.load(Ordering::Relaxed);
-    println!("{never} deleted before they were out");
-    assert!(never > 0 || !many);
+    let failed = DISK_FAILED.load(Ordering::Relaxed);
+    println!("{never} deleted before they were out, {failed} failed writes");
+    assert!((never > 0 && failed > 0) || !many);
 }
 
 fn step_or_crash(c: &mut MemCommunity, seed: u64) {
     if let Err(e) = c.step() {
+        // The app says so and goes on.
+        if matches!(e, CoreError::Store(_)) {
+            DISK_FAILED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         assert_eq!(e.code(), "test.crash", "seed {seed}: {e}");
         let armed = |n: &crate::memnet::MemNode| n.core.groups().kill_armed();
         let fired: Vec<String> = c
@@ -76,7 +86,7 @@ fn away_with_one(
 ) {
     let me = c.identity(who).unwrap();
     let core = &mut c.node(who).unwrap().core;
-    let v = core.private_view_of(talk);
+    let v = core.private_view_of(talk, ALL_OF_IT);
     let unsent = v.unsent.iter().find_map(|u| match &u.content {
         Content::Message { text, .. } => Some((u.item, text.clone())),
         _ => None,
@@ -119,7 +129,7 @@ fn about_a_message(
     wrote: &mut Wrote,
 ) -> Option<Content> {
     let me = c.identity(who).unwrap();
-    let v = c.nodes[who].core.private_view_of(talk);
+    let v = c.nodes[who].core.private_view_of(talk, ALL_OF_IT);
     let there = v.messages.iter().filter_map(|m| match &m.shown {
         Shown::Text(t) => Some((m.id, m.author, t.clone())),
         _ => None,
@@ -183,7 +193,12 @@ fn random_run(seed: u64) {
         } else {
             pair
         };
-        match rng.below(19) {
+        match rng.below(21) {
+            // Somebody's disk is full, or has room again.
+            19 | 20 => {
+                let works = rng.below(2) == 0;
+                c.node(who).unwrap().core.private.disk_fails(!works);
+            }
             // Nobody else's mailbox has room, or it has again.
             17 | 18 => {
                 let slots = [0, MailLimits::default().slots][rng.index(2)];
@@ -192,8 +207,15 @@ fn random_run(seed: u64) {
                     ..MailLimits::default()
                 });
             }
+            16 if c.nodes[who].core.private.is_disk_full() => {}
             16 => away_with_one(&mut c, who, &talk, put_back, &mut rng, &mut wrote),
             k @ 0..=7 => {
+                // (It says "couldn't be saved", and nobody counts on it.)
+                if c.nodes[who].core.private.is_disk_full() {
+                    let core = &mut c.node(who).unwrap().core;
+                    assert!(core.private_write(&talk, message("lost")).is_err());
+                    continue;
+                }
                 let text = format!("{who} {n}");
                 let about = if k > 4 {
                     about_a_message(&c, who, &talk, &mut rng, &mut wrote)
@@ -248,6 +270,7 @@ fn random_run(seed: u64) {
     c.restart_host().unwrap();
     for who in ALL {
         c.reconnect(who);
+        c.node(who).unwrap().core.private.disk_fails(false);
         c.node(who).unwrap().core.groups_mut().kill_at(None);
     }
     c.run_until(9000, |c| {
@@ -275,7 +298,7 @@ fn compare(c: &MemCommunity, talk: &Hash, devices: &[&str], wrote: &Wrote, seed:
         assert_eq!(core.private_missed(), 0, "seed {seed}: {who}");
         let r = core.private_unreadable();
         assert_eq!(r, Unreadable::default(), "seed {seed}: {who}");
-        let v = core.private_view_of(talk);
+        let v = core.private_view_of(talk, ALL_OF_IT);
         let bare = core.private.without_text();
         assert_eq!(v.missing, 0, "seed {seed}: {who} {bare:#?}");
         let there = v.messages.into_iter().filter_map(|m| match m.shown {

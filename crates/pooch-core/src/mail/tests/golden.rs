@@ -103,6 +103,20 @@ fn all_letters() -> Vec<(&'static str, Signed)> {
         ),
         ("group_of_ten", sign(group)),
         ("bare", bare),
+        // For one's own other devices. No app from today writes one.
+        (
+            "to_oneself",
+            sign(Letter {
+                people: vec![h(2)],
+                quiet: true,
+                content: Content::Unknown {
+                    kind: 40,
+                    about: None,
+                    body: vec![1],
+                },
+                ..base()
+            }),
+        ),
     ]
 }
 
@@ -195,6 +209,8 @@ fn golden_vectors_match() {
     all.push(("tree_root", tree(&[7; 32], &[h(3), h(4)]).0.0.to_vec()));
     all.extend(bag::samples(&all_letters()[1].1));
     all.extend(shelf::samples());
+    let text = vault::sealed(2, &[9; 32], b"l/name", b"what it says");
+    all.push(("app_text", text.unwrap()));
     let there = there();
     let differ = |(name, b): &&(&str, Vec<u8>)| there.get(name) != Some(&hex(b).as_str());
     let wrong: Vec<String> = all

@@ -75,10 +75,11 @@ pub mod letter;
 pub(crate) mod shelf;
 #[cfg(test)]
 mod tests;
+pub(crate) mod vault;
 
 pub use bag::{
-    Forgotten, Private, PrivateMessage, PrivateState, PrivateTalk, PrivateView, Shown, Unreadable,
-    Unsent,
+    CantWrite, Forgotten, Page, Private, PrivateMessage, PrivateState, PrivateTalk, PrivateView,
+    Shown, Unreadable, Unsent,
 };
 pub use desk::MailLimits;
 
@@ -86,6 +87,27 @@ use pooch_crypto::PublicKey;
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
 use pooch_wire::posted::Way;
 use pooch_wire::{Hash, WireError};
+
+/// **The switch.** As long as no app shows private messages, none asks for
+/// them, sends any or writes a file for them, and no server takes any.
+/// Tests turn it on. To take it out: delete this, and everything that asks
+/// [`switch::is_on`].
+pub mod switch {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PRIVATE_MESSAGES: AtomicBool = AtomicBool::new(cfg!(test));
+
+    /// Whether private messages go through the mailbox here.
+    pub fn is_on() -> bool {
+        PRIVATE_MESSAGES.load(Ordering::Relaxed)
+    }
+
+    /// Turns it on for this process (tests and measurements).
+    #[doc(hidden)]
+    pub fn turn_on() {
+        PRIVATE_MESSAGES.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Channel byte for these frames. A server or app that doesn't know it
 /// ignores them.

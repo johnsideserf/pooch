@@ -228,7 +228,7 @@ fn run(seed: u64) -> (usize, usize) {
         let mut lacks = Vec::new();
         let mut missing = core.private_missed() + refused;
         for talk in [pair, group] {
-            let v = core.private_view_of(&talk);
+            let v = core.private_view_of(&talk, ALL_OF_IT);
             missing += v.missing;
             let has: Vec<&Shown> = v.messages.iter().map(|m| &m.shown).collect();
             for s in said.iter().filter(|s| s.talk == talk && s.day > d.since) {

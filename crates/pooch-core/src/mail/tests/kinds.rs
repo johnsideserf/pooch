@@ -33,7 +33,7 @@ pub(super) fn write(c: &mut MemCommunity, who: &str, talk: &Hash, what: Content)
 }
 
 pub(super) fn shown(c: &MemCommunity, who: &str, talk: &Hash) -> Vec<String> {
-    let v = c.nodes[who].core.private_view_of(talk);
+    let v = c.nodes[who].core.private_view_of(talk, ALL_OF_IT);
     let said = v.messages.into_iter().map(|m| match m.shown {
         Shown::Text(t) if m.edited => format!("{t} (edited)"),
         Shown::Text(t) => t,
@@ -43,7 +43,7 @@ pub(super) fn shown(c: &MemCommunity, who: &str, talk: &Hash) -> Vec<String> {
 }
 
 fn ids(c: &MemCommunity, who: &str, talk: &Hash) -> Vec<LetterId> {
-    let v = c.nodes[who].core.private_view_of(talk);
+    let v = c.nodes[who].core.private_view_of(talk, ALL_OF_IT);
     v.messages.into_iter().map(|m| m.id).collect()
 }
 
@@ -67,7 +67,7 @@ fn a_group_has_it_once_and_in_order_and_nobody_else_has_anything() {
     }
     for who in ALL {
         assert_eq!(shown(&c, who, &talk), ["hello all", "hi", "hey", "good"]);
-        let v = c.nodes[who].core.private_view_of(&talk);
+        let v = c.nodes[who].core.private_view_of(&talk, ALL_OF_IT);
         assert_eq!((v.people.len(), v.missing), (3, 0), "{who}");
         assert!(c.nodes[who].core.private_all_done(), "{who}");
     }
@@ -151,7 +151,10 @@ fn ten_people_can_talk() {
     assert_eq!((order.len(), order.last().unwrap().as_str()), (12, "last"));
     for who in &names {
         assert_eq!(shown(&c, who, &talk), order, "{who}");
-        assert_eq!(c.nodes[who].core.private_view_of(&talk).missing, 0);
+        assert_eq!(
+            c.nodes[who].core.private_view_of(&talk, ALL_OF_IT).missing,
+            0
+        );
     }
 }
 
@@ -232,7 +235,7 @@ fn replies_edits_and_reactions_look_the_same_everywhere() {
     let both: BTreeSet<IdentityId> = [who("bob"), who("carl")].into();
     for n in ALL {
         assert_eq!(shown(&c, n, &talk), ["hello everybody (edited)", "hi!"]);
-        let v = c.nodes[n].core.private_view_of(&talk);
+        let v = c.nodes[n].core.private_view_of(&talk, ALL_OF_IT);
         let m = &v.messages[0];
         assert_eq!(m.reactions, [("🐶".to_string(), both.clone())].into());
         assert_eq!(v.messages[1].reply_to, Some(first));
@@ -277,7 +280,7 @@ fn what_is_taken_back_is_gone_from_every_disk() {
     write(&mut c, "alice", &talk, Content::Edit { target, text });
     steps(&mut c, 40);
     let text = |c: &MemCommunity, who: &str| {
-        let kept = files(&c.nodes[who].dir).remove(bag::FILE).unwrap();
+        let kept = kept(c, who);
         has(&kept, b"secret")
     };
     assert!(text(&c, "alice") && text(&c, "bob2"));
@@ -291,7 +294,10 @@ fn what_is_taken_back_is_gone_from_every_disk() {
     steps(&mut c, 300);
     for who in ALL {
         assert_eq!(shown(&c, who, &talk), ["hello all", "Deleted"], "{who}");
-        assert_eq!(c.nodes[who].core.private_view_of(&talk).missing, 0);
+        assert_eq!(
+            c.nodes[who].core.private_view_of(&talk, ALL_OF_IT).missing,
+            0
+        );
         assert!(!text(&c, who), "{who}");
     }
     let core = &mut c.node("alice").unwrap().core;
@@ -326,10 +332,10 @@ fn edits_that_are_taken_back_in_time_leave_no_gap() {
     steps(&mut c, 100);
     for who in ALL {
         assert_eq!(shown(&c, who, &talk), ["Deleted", "so"], "{who}");
-        let v = c.nodes[who].core.private_view_of(&talk);
+        let v = c.nodes[who].core.private_view_of(&talk, ALL_OF_IT);
         assert_eq!(v.missing, 0, "{who}");
     }
-    let kept = files(&c.nodes["carl"].dir).remove(bag::FILE).unwrap();
+    let kept = kept(&c, "carl");
     assert!(!has(&kept, b"secret"));
 }
 
@@ -355,7 +361,13 @@ fn a_new_device_doesnt_look_for_what_is_older() {
     write(&mut c, "bob", &talk, Content::React { target, emoji, on });
     steps(&mut c, 40);
     assert_eq!(shown(&c, "bob3", &talk), ["new", "new too"]);
-    assert_eq!(c.nodes["bob3"].core.private_view_of(&talk).missing, 0);
+    assert_eq!(
+        c.nodes["bob3"]
+            .core
+            .private_view_of(&talk, ALL_OF_IT)
+            .missing,
+        0
+    );
 }
 
 /// What was taken back before it went out shows nowhere.
@@ -378,9 +390,9 @@ fn what_is_taken_back_in_time_arrives_without_its_text() {
     steps(&mut c, 100);
     for who in ["bob", "bob2", "carl"] {
         assert_eq!(shown(&c, who, &talk), ["hello all"], "{who}");
-        let v = c.nodes[who].core.private_view_of(&talk);
+        let v = c.nodes[who].core.private_view_of(&talk, ALL_OF_IT);
         assert_eq!(v.missing, 0, "{who} has nothing to look for");
-        let kept = files(&c.nodes[who].dir).remove(bag::FILE).unwrap();
+        let kept = kept(&c, who);
         assert!(!has(&kept, b"oops"));
     }
 }

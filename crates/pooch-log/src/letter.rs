@@ -105,8 +105,11 @@ impl CommunityStore {
         }
         let mut changed = false;
         let had = graph.closure_of_ids(l.had);
+        let all_had = l.had.iter().all(|h| graph.contains(h));
         for &y in view.cut_offs_at(l.author, l.device, l.heads).iter() {
             let side = match l.root {
+                // (Some of what was here then isn't any more.)
+                _ if !had.contains(y) && !all_had => Side::Undecided,
                 _ if !had.contains(y) => Side::Before,
                 Some(root) => self.waited(y, root),
                 None => Side::After,

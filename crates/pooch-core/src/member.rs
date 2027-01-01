@@ -527,6 +527,16 @@ pub enum CoreEvent {
         /// The letter: a message, or something about one.
         id: crate::mail::letter::LetterId,
     },
+    /// A private message of yours that waited under a number is signed: it
+    /// has an ID from now on, and can't be thrown away any more.
+    PrivateSigned {
+        /// The number it had.
+        item: u64,
+        /// The conversation.
+        talk: pooch_wire::Hash,
+        /// Its ID.
+        id: crate::mail::letter::LetterId,
+    },
     /// The server has a private message of yours for the other person.
     PrivateSent(crate::mail::letter::LetterId),
     /// So many private messages waited too long for this device.
