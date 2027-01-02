@@ -573,14 +573,16 @@ fn thefts() -> impl Strategy<Value = Vec<Act>> {
     )
 }
 
-/// The way to have an app take half of what a signer said for all of it: two
-/// devices say something short or long, the app starts with little room, they
-/// go on, and the app starts with more.
+/// The way to have an app take half of what a signer said for all of it:
+/// three devices say something short or long, the app starts with little room,
+/// they go on, and the app starts with more.
 fn starts_again() -> impl Strategy<Value = Vec<Act>> {
     let one = || {
         let logs = prop_oneof![Just(0u32), 200..600u32];
-        (any_statement(2), prop::bool::weighted(0.8), logs).prop_map(|(mut a, next, logs)| {
+        (any_statement(3), prop::bool::weighted(0.8), logs).prop_map(|(mut a, next, logs)| {
             (a.next, a.hides) = (next, 0);
+            // (Before the removal, or after it.)
+            a.heads = [0, 1, 0, 2][a.heads];
             Act::States(a, logs)
         })
     };
@@ -659,7 +661,7 @@ proptest! {
     fn whoever_loses_devices_and_room_turns_nothing_round(
         acts in acts(),
         room in 60_000..1_000_000usize,
-        message in 0..8usize,
+        message in prop_oneof![Just(0usize), 0..8usize],
     ) {
         turns_nothing_round(&acts, room, message)?;
     }
