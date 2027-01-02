@@ -191,8 +191,12 @@ pub enum NotTaken {
     Waits,
     /// It didn't count by what its author knew
     /// (`MembershipView::counted_when_signed` in `pooch-auth`). No honest app
-    /// signs such a thing.
+    /// signs such a thing. Or it says whether this server is in, and isn't by
+    /// the owner (`MembershipView::only_the_owner_may`).
     NeverCounted,
+    /// A list of servers that could become void later, and the one before it
+    /// would be in force again (`MembershipView::list_can_fall`).
+    CanFall,
     /// It raises the community's level above what this server
     /// understands. The server is updated first: it has to judge what others
     /// sign. And whoever has the owner's device can't stop every app there is
@@ -2556,17 +2560,23 @@ impl SyncNode {
             (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen)
         };
         if f.kind == Kind::SERVER_LIST {
-            return unseen(view.voided_by_list(e));
+            let me = self.cfg.signer.as_ref().map(|me| me.identity);
+            return unseen(view.voided_by_list(e))
+                .or_else(|| (view.list_can_fall(e, me.as_ref())).then_some(NotTaken::CanFall));
         }
         if f.kind != Kind::DEVICE_REMOVE {
             // This server lets everybody in. Whether it is in, and as what,
-            // is the owner's to say. What anybody else says about it was
-            // refused above if they knew it as a server, and counts for
-            // nothing if they didn't. And with a stolen device of the
-            // owner's nobody can say it as if long ago: that would put out
-            // everybody who came since. (Without a key of its own it lets
-            // nobody in, and this doesn't apply.)
+            // is the owner's to say and nobody else's, also while it is off
+            // the list: the rules let an admin say it then, but that could
+            // fall and count again long after the server is back on. And with
+            // a stolen device of the owner's nobody can say it as if long
+            // ago: that would put out everybody who came since. (Without a
+            // key of its own it lets nobody in, and none of this applies.)
             let me = self.cfg.signer.as_ref()?;
+            let body = Body::decode(f.kind, &f.body);
+            if body.is_ok_and(|b| view.only_the_owner_may(&f.author, &b, &me.identity)) {
+                return Some(NotTaken::NeverCounted);
+            }
             return unseen(view.voided_by_ban_of_server(e, &me.identity, &me.key.public()));
         }
         let heads = view.heads();
@@ -2680,13 +2690,14 @@ impl SyncNode {
                 return Inserted::Known;
             }
             // Can happen to an honest app that was put out this moment. (Not
-            // the last two, but it isn't cut off for those either: what they
-            // cost is points.)
+            // the last three, but it isn't cut off for those either: what
+            // they cost is points.)
             Some(
                 NotTaken::SignerOut
                 | NotTaken::HasntSeen
                 | NotTaken::OutAlready
                 | NotTaken::NeverCounted
+                | NotTaken::CanFall
                 | NotTaken::AboveOurs,
             ) => {
                 self.turn_away(id);

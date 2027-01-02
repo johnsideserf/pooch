@@ -1447,6 +1447,11 @@ impl HostCore {
         let device = self.profile.device.public();
         let (code, words) = match view.check_new(&self.identity, &device, &body) {
             Ok(()) | Err(Reason::UnknownIdentity) => return None,
+            // It may have been different in what is missing.
+            Err(_) if self.node.lost_something() => (
+                "join.history_lost",
+                "This community's server lost a part of its history and is getting it back from the members. Try again in a few minutes.".into(),
+            ),
             Err(Reason::OnlyTheOwner) => (
                 "join.was_server",
                 "You are on the list of this community's servers. Only the owner can let you in.".into(),

@@ -125,6 +125,175 @@ fn no_list_that_the_server_takes_changes_anything_for_anybody() {
     assert!(taken > 5 && refused > 5, "{taken} taken, {refused} refused");
 }
 
+impl Town {
+    /// Somebody new comes in with a link, and that is all anybody ever says
+    /// about them.
+    fn joins(&mut self, who: &str) -> IdentityId {
+        self.settle();
+        let link = self.c.invite(None).unwrap();
+        self.c.join(who, &link, None).unwrap();
+        self.settle();
+        self.id(who)
+    }
+}
+
+/// Somebody with a stolen device of the owner's takes the server off the
+/// list for a moment. An admin's word about it from then could be switched
+/// off and on again with two old bans, and everybody who came since would be
+/// out. So the server takes that from nobody but the owner, on the list or
+/// not.
+#[test]
+fn nobody_else_puts_the_server_out_while_it_is_off_the_list() {
+    for (n, out) in [ban as About, remove].into_iter().enumerate() {
+        let (mut t, server) = three_admins(4135 + n as u64);
+        let dora = t.dora_joins();
+        let before = t.heads();
+        let (bob, carl) = (t.id("bob"), t.id("carl"));
+        assert!(t.takes("owner", t.heads(), &list(dora)));
+        let said = t.door_says("bob", t.heads(), &out(server));
+        assert!(t.takes("carl", before.clone(), &ban(bob)));
+        assert!(t.takes("owner", t.heads(), &list(server)));
+        let finn = t.joins("finn");
+        assert!(t.takes("eve", before, &ban(carl)));
+        assert!(t.has_member(&finn), "way {n}: Finn never was a member");
+        assert_eq!(said, Some(NotTaken::NeverCounted), "way {n}");
+    }
+}
+
+/// A list is void as a whole if somebody on it was no member. If an admin
+/// let them in, an old ban of that admin makes it so, long after the server
+/// took the list. Then the one before is in force again, without the server.
+#[test]
+fn no_list_that_the_server_took_falls_later() {
+    let (mut t, server) = three_admins(4137);
+    let (bob, dora) = (t.id("bob"), t.dora_joins());
+    let finn = t.joins("finn");
+    let before = t.heads();
+    assert!(t.takes("owner", t.heads(), &remove(dora)));
+    assert!(t.takes("bob", t.heads(), &add(dora)));
+    assert!(t.takes("owner", t.heads(), &list(finn)));
+    let said = t.door_says("owner", t.heads(), &servers(&[server, dora]));
+    if said.is_some() {
+        assert!(t.takes("owner", t.heads(), &list(server)));
+    }
+    let gina = t.joins("gina");
+    assert!(t.takes("carl", before, &ban(bob)));
+    assert!(t.has_member(&gina), "Gina never was a member");
+    assert_eq!(said, Some(NotTaken::CanFall));
+}
+
+/// The server lost the last part of its history, and in what is left it is
+/// off the list. That passes by itself, so it says something else than that
+/// only the owner can change it, and the same link works later.
+#[test]
+fn a_server_that_lost_its_history_asks_to_try_again() {
+    let mut t = town(4138);
+    let server = t.core("bob").server_identity().unwrap();
+    let carl = t.id("carl");
+    let link = t.c.invite(None).unwrap();
+    assert!(t.takes("owner", t.heads(), &list(carl)));
+    t.settle();
+    let log = std::fs::read_dir(&t.c.host_dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.ends_with("entries.log"))
+        .unwrap();
+    let then = std::fs::read(&log).unwrap();
+    assert!(t.takes("owner", t.heads(), &list(server)));
+    t.settle();
+    t.steps_of(100);
+    let everybody = ["owner", "bob", "carl", "phone"];
+    for who in everybody {
+        t.c.go_offline(who).unwrap();
+    }
+    std::fs::write(&log, then).unwrap();
+    t.c.restart_host().unwrap();
+    assert!(t.c.host.node().lost_something());
+    let before = t.membership();
+    let e = t.c.join("dora", &link, None).unwrap_err();
+    assert_eq!(e.code(), "join.history_lost", "{e}");
+    assert!(e.to_string().contains("Try again in a few minutes"), "{e}");
+    assert_eq!(t.membership(), before);
+    for who in everybody {
+        t.c.come_back(who).unwrap();
+    }
+    t.steps_of(400);
+    assert!(!t.c.host.node().lost_something());
+    t.c.join("finn", &link, None).unwrap();
+    assert!(t.has_member(&t.id("finn")));
+}
+
+/// Three admins and somebody with the owner's device say anything about
+/// anybody, the server too, and sign lists, on any point of the log or on
+/// all of it. Now and then the server is put on the list again, and somebody
+/// comes in about whom nobody ever says anything. They stay.
+#[test]
+fn no_chain_of_admins_and_lists_puts_out_who_came_by_the_server() {
+    let (mut taken, mut lists, mut about_me) = (0, 0, 0);
+    let towns = std::env::var("POOCH_TOWNS").map_or(8, |n| n.parse().unwrap());
+    for seed in 0..towns {
+        let (mut t, server) = three_admins(4150 + seed);
+        let dora = t.dora_joins();
+        let mut guests: Vec<IdentityId> = Vec::new();
+        let admins = ["bob", "carl", "eve"];
+        let mut people = vec![server, dora];
+        people.extend(admins.map(|a| t.id(a)));
+        let mut x = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut dice = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        let start = t.membership().len() - 1;
+        for round in 0..90 {
+            if round % 18 == 0 {
+                t.steps_of(pooch_sync::GRACE as u32 + 1);
+                assert!(t.takes("owner", t.heads(), &list(server)), "town {seed}");
+                guests.push(t.joins(&format!("guest{round}")));
+                // (Otherwise soon nobody is left who can do anything.)
+                for who in admins.map(|a| t.id(a)) {
+                    t.door_says("owner", t.heads(), &unban(who));
+                    t.door_says("owner", t.heads(), &add(who));
+                    t.door_says("owner", t.heads(), &role(who, Role::Admin));
+                }
+            }
+            let all = t.membership();
+            let on = match dice(3) {
+                0 => vec![all[start + dice(all.len() - start)]],
+                1 => vec![all[start]],
+                _ => t.heads(),
+            };
+            if dice(4) == 0 {
+                let mut listed: Vec<IdentityId> = people.clone();
+                listed.extend(&guests);
+                listed.retain(|_| dice(3) == 0);
+                if !listed.is_empty() {
+                    let said = t.door_says("owner", on, &servers(&listed));
+                    lists += usize::from(said.is_none());
+                }
+            } else {
+                let whom = people[dice(people.len())];
+                let body = match dice(6) {
+                    0 | 1 => ban(whom),
+                    2 => unban(whom),
+                    3 => add(whom),
+                    4 => remove(whom),
+                    _ => role(whom, [Role::Member, Role::Mod, Role::Admin][dice(3)]),
+                };
+                let said = t.door_says(admins[dice(3)], on, &body);
+                taken += usize::from(said.is_none());
+                about_me += usize::from(said.is_none() && whom == server);
+            }
+            for g in &guests {
+                assert!(t.has_member(g), "town {seed}, round {round}");
+            }
+        }
+    }
+    assert!(taken > 60 && lists > 15, "{taken} taken, {lists} lists");
+    assert_eq!(about_me, 0);
+}
+
 /// The owner (or a thief with their device) has put another server on the
 /// list, and not this one. This one can let nobody in then. It says so
 /// before it stores anything: each try would leave entries in everybody's
