@@ -506,7 +506,9 @@ impl Desk {
         envelope: Vec<u8>,
     ) -> Result<Result<Receipt, NotTaken>, CoreError> {
         if !self.may(from.identity, from.device) {
-            if self.used_up(&Payer::Person(from.identity)) {
+            // (When the file had to be set aside, everybody hands over again
+            // what was in it.)
+            if !self.shelf.damage().0 || self.tick > DAY {
                 self.floods.insert(from.identity);
             }
             return Ok(Err(NotTaken::Slow));
@@ -632,13 +634,15 @@ impl Desk {
     }
 
     fn got(&mut self, from: &Who, ids: Vec<EnvelopeId>) {
-        if !self.may(from.identity, from.device) {
-            return;
-        }
+        // Also from somebody who has used up their points: what they got would
+        // be sent again and again, and they pay for that. Made-up ones cost
+        // little: they aren't looked for among the copies.
         let named: BTreeSet<EnvelopeId> = ids.into_iter().collect();
         let mut ids = named.clone();
         ids.retain(|id| !self.shelf.remove(&from.device, id));
         let mut found = named.len() - ids.len();
+        let sent = self.here.get(&from.peer).map(|l| &l.sent);
+        ids.retain(|id| sent.is_some_and(|s| s.contains_key(id)));
         let copies = self.copies.get_mut(&from.device);
         let mut fetched = Vec::new();
         if let Some(copies) = copies.filter(|_| !ids.is_empty()) {

@@ -13,6 +13,7 @@ use pooch_store::StoreError;
 
 use crate::control::Ended;
 use crate::joining::LinkScope;
+use crate::mail::PrivateTrouble;
 
 /// Something went wrong.
 #[derive(Debug)]
@@ -85,6 +86,8 @@ pub enum CoreError {
     OldFormat(PathBuf),
     /// Something about a file (spike 9).
     Files(FilesError),
+    /// The private messages on this device can't be read or written.
+    Private(crate::mail::PrivateTrouble),
     /// A crash simulated by a test at a named point (never in normal use).
     #[doc(hidden)]
     SimulatedCrash(&'static str),
@@ -125,6 +128,9 @@ impl CoreError {
             CoreError::NotReady(_) => "keys.not_ready".into(),
             CoreError::OldFormat(_) => "profile.old_format".into(),
             CoreError::Files(e) => e.code().into(),
+            CoreError::Private(PrivateTrouble::Damaged) => "private.damaged".into(),
+            CoreError::Private(PrivateTrouble::Newer) => "private.newer".into(),
+            CoreError::Private(PrivateTrouble::Disk) => "private.disk".into(),
             CoreError::SimulatedCrash(_) => "test.crash".into(),
         }
     }
@@ -190,6 +196,15 @@ impl CoreError {
             CoreError::OldFormat(_) => {
                 "Move that folder out of the way. Then join again with a new invite: `pooch join <link>`. If the community was yours, start a new one."
             }
+            CoreError::Private(why) => match why {
+                PrivateTrouble::Damaged => {
+                    "If you have a copy of Pooch's folder from today, put it back. Otherwise start anew: Pooch keeps what can still be read, and the damaged files stay beside it."
+                }
+                PrivateTrouble::Newer => "Update Pooch.",
+                PrivateTrouble::Disk => {
+                    "Pooch keeps trying. Check that the disk isn't full and that nothing else has the folder locked."
+                }
+            },
             CoreError::Files(e) => match e {
                 FilesError::Empty => "Pick another file.",
                 FilesError::TooBig { .. } => {
@@ -301,6 +316,17 @@ impl fmt::Display for CoreError {
                 p.display()
             ),
             CoreError::Files(e) => write!(f, "{e}"),
+            CoreError::Private(why) => f.write_str(match why {
+                PrivateTrouble::Damaged => {
+                    "The private messages on this device are damaged. Nothing was deleted."
+                }
+                PrivateTrouble::Newer => {
+                    "A newer version of Pooch has written the private messages on this device."
+                }
+                PrivateTrouble::Disk => {
+                    "Pooch can't open or save the private messages on this device at the moment."
+                }
+            }),
             CoreError::SimulatedCrash(at) => write!(f, "Simulated crash ({at})."),
         }
     }

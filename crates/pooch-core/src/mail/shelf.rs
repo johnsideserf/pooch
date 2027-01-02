@@ -152,6 +152,9 @@ pub(crate) struct Shelf {
     /// The next [`Shelf::sync`] fails (tests).
     #[cfg(test)]
     pub(crate) sync_fails: bool,
+    /// The disk is full when a root is stated (tests).
+    #[cfg(test)]
+    pub(crate) root_stays: bool,
 }
 
 /// A tree whose ways aren't all written down yet.
@@ -161,8 +164,14 @@ struct Building {
     left: Vec<(PublicKey, EnvelopeId)>,
     /// What to note when it is done.
     heads: Vec<EntryId>,
+    /// So often something couldn't be written.
+    tries: u32,
 }
 
+/// Ticks for which it waits for a disk that is full (10 seconds): no
+/// statement is signed meanwhile. After that what couldn't be written down
+/// goes without its way.
+const PATIENCE: u32 = 200;
 /// Ways that are written down in one tick.
 const PIECE: usize = 1024;
 
@@ -374,6 +383,8 @@ impl Shelf {
             disk_full: false,
             #[cfg(test)]
             sync_fails: false,
+            #[cfg(test)]
+            root_stays: false,
         };
         s.look()?;
         Ok(s)
@@ -387,10 +398,14 @@ impl Shelf {
         let mut found: BTreeMap<(PublicKey, EnvelopeId), (Waits, bool)> = BTreeMap::new();
         let mut ways: Vec<(Head, u32)> = Vec::new();
         let mut b = vec![0; SLOT];
+        // Slots that couldn't be read, and those with a damaged header: they
+        // can belong to anything.
+        let (mut unread, mut no_head) = (0, 0);
         for n in 0..self.slots {
             // Perhaps it can be read at the next start.
             if self.read_at(n, &mut b).is_err() {
                 self.nonsense += 1;
+                unread += 1;
                 continue;
             }
             if b.iter().all(|x| *x == 0) {
@@ -399,6 +414,7 @@ impl Shelf {
             }
             let Some((h, data)) = read_slot(&b) else {
                 self.nonsense += 1;
+                no_head += 1;
                 bad.push(n);
                 continue;
             };
@@ -435,8 +451,19 @@ impl Shelf {
                         }
                     }
                 }
-                _ => bad.push(n),
+                _ => {
+                    self.nonsense += 1;
+                    bad.push(n);
+                }
             }
+        }
+        if self.record_at.1.is_none() && self.free.len() < self.slots as usize {
+            // What it noted is lost. So it can't tell who was there, and what
+            // has a way keeps it. Days go on from the newest.
+            let days = found.values().map(|(w, _)| w.day);
+            self.record.day = days.max().unwrap_or(0);
+            self.record.trees = ways.iter().map(|(h, _)| h.n).max().unwrap_or(0);
+            self.record.heads = Some(Vec::new());
         }
         let mut damaged = Vec::new();
         for ((to, id), (w, broken)) in found {
@@ -445,8 +472,13 @@ impl Shelf {
                 self.waits_now(to, id, w);
                 continue;
             }
+            if !whole && unread > 0 {
+                continue; // perhaps all of it is there at the next start
+            }
             bad.extend(w.slots.iter().filter(|n| **n != u32::MAX));
-            if whole {
+            // (A part is missing without any damage if the server stopped
+            // while it took it. Nobody was told that it had it.)
+            if whole || no_head > 0 {
                 damaged.push(to);
             }
         }
@@ -533,7 +565,8 @@ impl Shelf {
 
     /// Writes the record anew. The new one first: there is always one that
     /// can be read. If the disk is full, it holds until the next start.
-    fn save_record(&mut self) -> Result<(), CoreError> {
+    /// Returns whether it is on the disk.
+    fn save_record(&mut self) -> Result<bool, CoreError> {
         let h = Head {
             kind: RECORD,
             part: 0,
@@ -546,13 +579,15 @@ impl Shelf {
         let data = self.record.bytes();
         if let Some(n) = self.place(&h, &data)? {
             let old = std::mem::replace(&mut self.record_at, (h.n, Some(n)));
-            if self.sync() {
+            let saved = self.sync();
+            if saved {
                 self.wipe(&old.1.into_iter().collect::<Vec<_>>());
             } else {
                 self.unwiped.extend(old.1);
             }
+            return Ok(saved);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Whether [`Shelf::sync`] has something to do.
@@ -787,7 +822,12 @@ impl Shelf {
     /// A statement carries it, and is on the disk.
     pub(crate) fn root_is_stated(&mut self) -> Result<(), CoreError> {
         self.record.root = None;
-        self.save_record()
+        #[cfg(test)]
+        if self.root_stays {
+            return Ok(());
+        }
+        self.save_record()?;
+        Ok(())
     }
 
     /// The membership log has `heads` now. `lost`: somebody or some device
@@ -819,7 +859,13 @@ impl Shelf {
             if !all.is_empty() {
                 let tree = Tree::new(&random()?, &all);
                 let heads = heads.to_vec();
-                self.building = Some(Building { tree, left, heads });
+                let tries = 0;
+                self.building = Some(Building {
+                    tree,
+                    left,
+                    heads,
+                    tries,
+                });
                 return self.go_on();
             }
         }
@@ -861,6 +907,14 @@ impl Shelf {
                 n,
             };
             let at = self.place(&h, &e.into_bytes())?;
+            if at.is_none() && b.tries < PATIENCE {
+                // The disk is full, perhaps only for a moment. As long as it
+                // is being made, it has its way from memory.
+                b.left.push((to, id));
+                b.tries += 1;
+                self.building = Some(b);
+                return Ok(None);
+            }
             if let Some(w) = self.waiting.get_mut(&to).and_then(|w| w.get_mut(&id)) {
                 w.way = at;
             }
@@ -871,8 +925,14 @@ impl Shelf {
         }
         self.record.trees = n;
         self.record.root = Some(b.tree.root());
-        self.record.heads = Some(b.heads);
-        self.save_record()?;
+        self.record.heads = Some(b.heads.clone());
+        // A root that is stated has to be on the disk by then.
+        if !self.save_record()? && b.tries < PATIENCE {
+            self.record.trees -= 1;
+            b.tries += 1;
+            self.building = Some(b);
+            return Ok(None);
+        }
         Ok(Some(b.tree))
     }
 
@@ -923,7 +983,8 @@ impl Shelf {
             self.record.day += 1;
         }
         self.record.date = date;
-        self.save_record()
+        self.save_record()?;
+        Ok(())
     }
 
     /// The date at the last [`Shelf::date_is`].
