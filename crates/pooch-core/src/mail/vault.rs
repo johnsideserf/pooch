@@ -1162,6 +1162,42 @@ mod tests {
         }
     }
 
+    /// A name or an ID that somebody else chose looks like a record that
+    /// deletes everything. Nobody falls for it.
+    #[test]
+    fn a_record_in_a_record_deletes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "one"), put("l/b", "two")], false)
+            .unwrap();
+        let start = both(d.path()).0.unwrap().len();
+        // As `KvOp::DeletePrefix(b"l/")`, with the right checksum.
+        let other = d.path().join("other");
+        let (mut kv, _) = KvStore::open(&other).unwrap();
+        kv.commit(vec![KvOp::DeletePrefix(b"l/".to_vec())]).unwrap();
+        drop(kv);
+        let planted = std::fs::read(&other).unwrap()[8..].to_vec();
+        assert!(planted.len() <= 32);
+        v.commit(vec![Op::Put(b"f/x".to_vec(), planted)], false)
+            .unwrap();
+        v.commit(vec![put("l/c", "three")], false).unwrap();
+        drop(v);
+        let path = d.path().join(FILE);
+        let good = std::fs::read(&path).unwrap();
+        // One wrong byte in the record around it: in its text, or in how
+        // long it is.
+        for at in [start + 12, start] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            let other = d.path().join("bad");
+            std::fs::write(&other, bad).unwrap();
+            let all = salvage(&std::fs::read(&other).unwrap()).0;
+            for name in [&b"l/a"[..], b"l/b", b"l/c"] {
+                assert!(all.contains_key(name), "{at}");
+            }
+        }
+    }
+
     /// Everything that can happen to the two files, in any order, against a
     /// list of what was said.
     #[test]

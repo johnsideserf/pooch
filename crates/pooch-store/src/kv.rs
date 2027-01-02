@@ -267,14 +267,25 @@ fn record_at(data: &[u8]) -> Option<(Vec<KvOp>, usize)> {
     Some((decode_txn(body)?, RECORD_HEADER + body.len()))
 }
 
+/// How long the damaged record at the start of `data` is, if it is one.
+fn bad_record(data: &[u8]) -> Option<usize> {
+    let len = usize::try_from(u32::from_le_bytes(*data.first_chunk()?)).ok()?;
+    let len = RECORD_HEADER.checked_add(len)?;
+    (len > RECORD_HEADER && record_at(data.get(len..)?).is_some()).then_some(len)
+}
+
 /// Everything in `data`, a damaged file, that can still be read: the good records in
 /// their order, also those behind the damage. What a lost record set,
 /// replaced or removed is as it was before it. Also every value that a later
-/// record has replaced or removed.
+/// record has replaced or removed. For files in which nobody removes
+/// everything with a prefix ([`KvOp::DeletePrefix`]).
 pub fn salvage(data: &[u8]) -> (BTreeMap<Vec<u8>, Value>, Vec<(Vec<u8>, Value)>) {
     let (mut map, mut over, mut at) = (BTreeMap::new(), Vec::new(), 0);
     while at < data.len() {
-        match record_at(&data[at..]) {
+        // (What nobody here writes isn't a record: somebody else can have
+        // put those bytes into a value.)
+        let good = |r: &(Vec<KvOp>, usize)| !r.0.iter().any(|o| matches!(o, KvOp::DeletePrefix(_)));
+        match record_at(&data[at..]).filter(good) {
             Some((ops, len)) => {
                 for op in &ops {
                     let (KvOp::Put(k, _) | KvOp::Delete(k) | KvOp::DeletePrefix(k)) = op;
@@ -283,7 +294,9 @@ pub fn salvage(data: &[u8]) -> (BTreeMap<Vec<u8>, Value>, Vec<(Vec<u8>, Value)>)
                 apply(&mut map, ops);
                 at += len;
             }
-            None => at += 1,
+            // If a good one follows just where this one says that it ends,
+            // only its text is damaged, and nothing in it is a record.
+            None => at += bad_record(&data[at..]).unwrap_or(1),
         }
     }
     (map, over)
