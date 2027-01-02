@@ -191,6 +191,7 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
         server_said: false,
         earlier: Vec::new(),
         on_trial: None,
+        trial_called: false,
         agent: None,
         // Posted, sealed, by the server once it has created #general's
         // group (it is the first committer), so a joiner has something to
@@ -225,6 +226,7 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
         server_said: false,
         earlier: Vec::new(),
         on_trial: None,
+        trial_called: false,
         host: None,
         agent: None,
         pending_welcome: None,
@@ -257,11 +259,12 @@ pub fn community_name(genesis: &[u8]) -> String {
         .unwrap_or_else(|| "community".into())
 }
 
-/// Server info from an invite's Iroh dial info.
+/// Server info from an invite's Iroh dial info, without the relays that
+/// can't be called ([`crate::places::relays`]).
 pub fn server_info_from(dial: &IrohDial, statement_key: &PublicKey) -> ServerInfo {
     ServerInfo {
         endpoint: pooch_crypto::to_hex(&dial.endpoint),
-        relays: dial.relays.clone(),
+        relays: crate::places::relays(&dial.relays),
         direct: dial.direct.iter().map(|a| a.to_string()).collect(),
         statement_key: pooch_crypto::to_hex(&statement_key.0),
     }
@@ -279,11 +282,16 @@ pub fn dial_info(s: &ServerInfo) -> Result<DialInfo, CoreError> {
     Ok(DialInfo {
         peer: PeerId(peer),
         addr: DialAddr {
-            relay: s.relays.first().cloned(),
+            relay: relay_of(s),
             direct,
         }
         .encode(),
     })
+}
+
+/// The relay to use for a server: the first that can be called.
+pub fn relay_of(s: &ServerInfo) -> Option<String> {
+    crate::places::relays(&s.relays).into_iter().next()
 }
 
 /// The server's addresses that are given as numbers: direct ones, and its
@@ -345,6 +353,7 @@ pub fn create_member_profile(
         server_said: false,
         earlier: Vec::new(),
         on_trial: None,
+        trial_called: false,
         host: None,
         agent,
         pending_welcome: None,

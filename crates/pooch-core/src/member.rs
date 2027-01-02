@@ -36,7 +36,7 @@ use crate::host::{LINKS_FAILED, LINKS_NOT_ALLOWED};
 use crate::joining::{Keep, LinkScope, Tries, Unfinished};
 use crate::mail::{CH_MAIL, MailMsg};
 use crate::outbox::Outbox;
-use crate::places::Place;
+use crate::places::{Calls, Place, Turn};
 use crate::profile::Profile;
 use crate::{Core, Out};
 use pooch_group::Engine;
@@ -559,9 +559,8 @@ pub struct MemberCore {
     out: VecDeque<Out>,
     tick: u64,
     last_dial: Option<u64>,
-    /// Dials that came to nothing since the server last answered
-    /// ([`ProfileConfig::dial`](crate::profile::ProfileConfig)).
-    tries: u32,
+    /// Which of the server's addresses are called next.
+    calls: Calls,
     invite: Option<Result<String, CoreError>>,
     connect_count: u64,
     /// Presence messages the server hasn't answered yet
@@ -705,6 +704,7 @@ impl MemberCore {
             nicknames,
             files,
             files_due: false,
+            calls: Calls::new(&profile.config),
             files_error: None,
             profile,
             node,
@@ -714,7 +714,6 @@ impl MemberCore {
             out: VecDeque::new(),
             tick: 0,
             last_dial: None,
-            tries: 0,
             invite: None,
             connect_count: 0,
             unanswered: 0,
@@ -845,6 +844,8 @@ impl MemberCore {
     /// still in the community).
     pub(crate) fn dial_soon(&mut self) {
         if self.auth == AuthState::Offline && self.ended().is_none() {
+            // (A call under way is given up for it, and nobody says so.)
+            self.calls.over();
             self.last_dial = None;
         }
     }
@@ -890,7 +891,8 @@ impl MemberCore {
     /// community, for somebody who is in it: after the host's address has
     /// changed. Nothing else in the link counts: not its invite, and not
     /// whether that has expired. The known addresses stay, and the server
-    /// has to be the one that is known ([`crate::places`]).
+    /// has to be the one that is known ([`crate::places`]). Nothing counts
+    /// while we are connected: the server says itself where it is.
     pub fn look_at(&mut self, link: &str) -> Result<(), CoreError> {
         let invite = Invite::from_link(link)?;
         if invite.community != self.node.store().community() {
@@ -908,13 +910,15 @@ impl MemberCore {
                 "Ask the host for a new link, in a way that you know is really them.",
             ));
         }
+        if self.auth == AuthState::Ready {
+            return Ok(());
+        }
         self.put_on_trial(Place::of(dial))
     }
 
     fn put_on_trial(&mut self, place: Place) -> Result<(), CoreError> {
         if self.profile.config.try_place(place) {
             self.profile.save_config()?;
-            self.tries = 0;
         }
         self.dial_soon();
         Ok(())
@@ -1662,10 +1666,6 @@ impl Core for MemberCore {
                             if self.profile.config.ended.take().is_some() {
                                 self.save_or_report();
                             }
-                            if self.profile.config.trial_ends(self.tries) {
-                                self.save_or_report();
-                            }
-                            self.tries = 0;
                             if self.rejoin.take().is_some() {
                                 self.rejoined = Some(Ok(()));
                             }
@@ -1712,10 +1712,12 @@ impl Core for MemberCore {
                         Ok(Control::Addresses { relays, direct })
                             if self.auth == AuthState::Ready =>
                         {
-                            let direct = direct.iter().map(|a| a.to_string()).collect();
-                            let news = self.profile.config.server_is_at(Place { relays, direct });
-                            if news {
-                                self.save_or_report();
+                            let place = Place::named(&relays, &direct);
+                            if let Some(news) = self.profile.config.server_is_at(place) {
+                                self.calls.told();
+                                if news {
+                                    self.save_or_report();
+                                }
                             }
                         }
                         Ok(Control::InvitesRevoked { count }) => self.links_answered(Ok(count)),
@@ -1726,10 +1728,7 @@ impl Core for MemberCore {
                 }
             }
             TransportEvent::PeerGone { peer, reason } if peer == self.server.peer => {
-                if self.auth == AuthState::Offline {
-                    // That was a dial.
-                    self.tries = self.tries.wrapping_add(1);
-                }
+                self.calls.gone();
                 if !matches!(self.auth, AuthState::Refused { .. }) {
                     self.auth = AuthState::Offline;
                 }
@@ -1774,7 +1773,12 @@ impl Core for MemberCore {
             .is_none_or(|t| self.tick >= t + RECONNECT_EVERY);
         if self.auth == AuthState::Offline && due {
             self.last_dial = Some(self.tick);
-            let to = self.profile.config.dial(self.tries);
+            let turn = self.calls.next(&self.profile.config, self.tick);
+            if matches!(turn, Turn::Trial(_)) && !self.profile.config.trial_called {
+                self.profile.config.trial_called = true;
+                self.save_or_report();
+            }
+            let to = self.profile.config.dial(turn);
             self.out
                 .push_back(Out::Connect(to.unwrap_or_else(|_| self.server.clone())));
         }

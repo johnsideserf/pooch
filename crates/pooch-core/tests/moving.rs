@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pooch_core::CoreError;
+use pooch_core::member::AuthState;
 use pooch_core::net::{HostStart, JoinAs, RunningHost, Session, join, start_host};
 use pooch_core::places::Place;
 use pooch_core::profile::{ProfileConfig, Settings, read_config};
@@ -220,6 +221,79 @@ fn host_dir(data: &Path) -> PathBuf {
     let all: Vec<_> = communities.map(|e| e.unwrap().path()).collect();
     assert_eq!(all.len(), 1);
     all[0].join("host")
+}
+
+/// Passes on what comes, in both directions, as long as it belongs to the
+/// opening of a connection (QUIC's long headers). So the server proves its
+/// key through it, and then nothing more arrives.
+async fn forwarder(to: std::net::SocketAddr) -> std::net::SocketAddr {
+    let here = tokio::net::UdpSocket::bind("127.0.0.8:0").await.unwrap();
+    let there = tokio::net::UdpSocket::bind("127.0.0.8:0").await.unwrap();
+    let at = here.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut a, mut b) = ([0; 4096], [0; 4096]);
+        let mut from = None;
+        loop {
+            tokio::select! {
+                Ok((n, who)) = here.recv_from(&mut a) => {
+                    from = Some(who);
+                    if a[0] & 0x80 != 0 {
+                        let _ = there.send_to(&a[..n], to).await;
+                    }
+                }
+                Ok((n, _)) = there.recv_from(&mut b) => {
+                    if let (Some(who), true) = (from, b[0] & 0x80 != 0) {
+                        let _ = here.send_to(&b[..n], who).await;
+                    }
+                }
+            }
+        }
+    });
+    at
+}
+
+/// Two false links that kept a member out for good, also after a start: one
+/// with a relay that can't be read, and one to a [`forwarder`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_false_link_keeps_a_member_out() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _at) = host(a.path()).await;
+    let dir = profile(b.path(), &host.link);
+    let mut s = enter(b.path(), &host.link).await.unwrap();
+    s.wait(WAIT, "the server's own word", |c| {
+        c.profile().config.server_said
+    })
+    .await
+    .unwrap();
+    s.close().await;
+    let good = read_config(&dir).unwrap();
+    let port = good.server.direct[0].parse().unwrap();
+    let middle = forwarder(port).await;
+    let none: Vec<String> = Vec::new();
+    for (relays, direct) in [
+        (vec!["x".to_string()], "127.0.0.9:9".parse().unwrap()),
+        (none, middle),
+    ] {
+        let mut i = Invite::from_link(&host.link).unwrap();
+        for t in &mut i.transports {
+            if let TransportDial::Iroh(d) = t {
+                (d.relays, d.direct) = (relays.clone(), vec![direct]);
+            }
+        }
+        // (Silence ends a connection only after a while.)
+        let mut s = Session::start(&dir).await.unwrap();
+        s.core.look_at(&i.to_link()).unwrap();
+        let limit = Duration::from_secs(100);
+        s.wait(limit, "the known address", |c| {
+            let cfg = &c.profile().config;
+            *c.auth() == AuthState::Ready && cfg.on_trial.is_none()
+        })
+        .await
+        .unwrap();
+        s.close().await;
+        assert_eq!(read_config(&dir).unwrap().server, good.server);
+    }
+    host.stop().await.unwrap();
 }
 
 /// Anybody can write a link for a community whose name they know.

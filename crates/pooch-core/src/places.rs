@@ -12,8 +12,11 @@
 //!   may come back, or still be right at home. At most [`MOST_EARLIER`].
 //! - **A place on trial**, from an invite link that somebody pasted who is
 //!   in already. Anybody can write such a link. So it is only ever tried
-//!   beside the known places, never instead of them, and it is gone as soon
-//!   as the server has answered anywhere: then the server says where it is.
+//!   in turn with the known places ([`Calls`]), never instead of them, and it
+//!   is gone as soon as the server says where it is.
+//!
+//! What a link or the server names is looked through first
+//! ([`Place::named`]): a relay's address that can't be called is dropped.
 //!
 //! The server's key ([`ServerInfo::endpoint`](crate::profile::ServerInfo))
 //! never changes here, and every connection proves it. Whoever is at a wrong
@@ -24,7 +27,7 @@ use std::net::SocketAddr;
 
 use pooch_invite::IrohDial;
 use pooch_transport::{DialInfo, PeerId};
-use pooch_transport_iroh::DialAddr;
+use pooch_transport_iroh::{DialAddr, is_relay_url};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -51,10 +54,23 @@ pub struct Place {
 impl Place {
     /// From an invite link's.
     pub fn of(dial: &IrohDial) -> Place {
+        Place::named(&dial.relays, &dial.direct)
+    }
+
+    /// What somebody else named, a link or the server: without the relays
+    /// that can't be called ([`relays`]). Everything that comes from outside
+    /// goes through here.
+    pub fn named(named: &[String], direct: &[SocketAddr]) -> Place {
         Place {
-            relays: dial.relays.clone(),
-            direct: dial.direct.iter().map(|a| a.to_string()).collect(),
+            relays: relays(named),
+            direct: direct.iter().map(|a| a.to_string()).collect(),
         }
+    }
+
+    /// All of it is in `other` too.
+    fn within(&self, other: &Place) -> bool {
+        self.relays.iter().all(|r| other.relays.contains(r))
+            && self.direct.iter().all(|d| other.direct.contains(d))
     }
 
     fn is_empty(&self) -> bool {
@@ -68,6 +84,14 @@ impl Place {
         let mut all = relays.chain(self.direct.iter().map(String::as_str));
         !self.is_empty() && all.all(|a| a.starts_with("127.0.0.1:"))
     }
+}
+
+/// The relays among `named` that can be called: a plain web address of a
+/// computer, with nothing else in it. One that can't be read would end every
+/// call before it begins, and a path in it would be asked for on whatever
+/// computer it names.
+pub fn relays(named: &[String]) -> Vec<String> {
+    named.iter().filter(|r| is_relay_url(r)).cloned().collect()
 }
 
 /// `first`, then what else is in `more`.
@@ -94,24 +118,27 @@ impl ProfileConfig {
         self.server.direct = p.direct;
     }
 
-    /// The server said where it can be reached. True if that is news.
-    pub(crate) fn server_is_at(&mut self, place: Place) -> bool {
+    /// The server said where it can be reached, which ends a trial. `None` if
+    /// that is of no use here; otherwise whether there is something to save.
+    pub(crate) fn server_is_at(&mut self, place: Place) -> Option<bool> {
         let now = self.current();
         if place.is_empty() || place.is_here() || now.is_here() {
-            return false;
+            return None;
         }
+        self.trial_called = false;
+        let tried = self.on_trial.take().is_some();
         if place == now {
-            return !std::mem::replace(&mut self.server_said, true);
+            return Some(!std::mem::replace(&mut self.server_said, true) || tried);
         }
-        self.earlier.retain(|p| *p != place);
+        self.earlier.retain(|p| !p.within(&place));
         // What only a link said isn't worth keeping.
-        if self.server_said {
+        if self.server_said && !now.within(&place) {
             self.earlier.insert(0, now);
             self.earlier.truncate(MOST_EARLIER);
         }
         self.go_to(place);
         self.server_said = true;
-        true
+        Some(true)
     }
 
     /// Puts a link's addresses on trial. False if there is nothing to try.
@@ -123,49 +150,26 @@ impl ProfileConfig {
         true
     }
 
-    /// The server answered, at the `tries`th try: the trial is over. True if
-    /// there was one.
-    pub(crate) fn trial_ends(&mut self, tries: u32) -> bool {
-        let Some(place) = self.on_trial.take() else {
-            return false;
-        };
-        // (It says so itself in a moment.)
-        if tries.is_multiple_of(2) && place != self.current() {
-            if self.server_said {
-                self.earlier.insert(0, self.current());
-                self.earlier.truncate(MOST_EARLIER);
-            }
-            self.go_to(place);
-            self.server_said = false;
-        }
-        true
-    }
-
-    /// Whom to call, and where, at the `tries`th try since the server last
-    /// answered. First the current place alone: whoever has an earlier
-    /// address now needn't hear of us while that works. Then all known ones
-    /// together, with another relay each time. A place on trial takes every
-    /// other turn, and begins.
-    pub(crate) fn dial(&self, tries: u32) -> Result<DialInfo, CoreError> {
+    /// Whom to call, and where, when it is `turn`'s turn.
+    pub(crate) fn dial(&self, turn: Turn) -> Result<DialInfo, CoreError> {
         let peer = parse_hex32(&self.server.endpoint)
             .ok_or_else(|| CoreError::corrupt("profile.json", "server endpoint"))?;
-        let (relays, direct, turn) = match &self.on_trial {
-            Some(p) if tries.is_multiple_of(2) => (
+        let (relays, direct, n) = match (turn, &self.on_trial) {
+            (Turn::Trial(n), Some(p)) => (
                 joined(&p.relays, [].iter()),
                 joined(&p.direct, [].iter()),
-                tries / 2,
+                n,
             ),
-            trial => {
-                let turn = if trial.is_some() { tries / 2 } else { tries };
-                let more: &[Place] = if turn == 0 { &[] } else { &self.earlier };
+            (Turn::Known(n) | Turn::Trial(n), _) => {
+                let more: &[Place] = if n == 0 { &[] } else { &self.earlier };
                 (
                     joined(&self.server.relays, more.iter().flat_map(|p| &p.relays)),
                     joined(&self.server.direct, more.iter().flat_map(|p| &p.direct)),
-                    turn,
+                    n,
                 )
             }
         };
-        let relay = (!relays.is_empty()).then(|| relays[turn as usize % relays.len()].clone());
+        let relay = (!relays.is_empty()).then(|| relays[n as usize % relays.len()].clone());
         let direct = direct.iter().filter_map(|a| a.parse::<SocketAddr>().ok());
         Ok(DialInfo {
             peer: PeerId(peer),
@@ -175,6 +179,93 @@ impl ProfileConfig {
             }
             .encode(),
         })
+    }
+}
+
+/// Which addresses a call goes to, and how many of that kind were over
+/// before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// The known ones. First the current place alone: whoever has an earlier
+    /// address now needn't hear of us while that works. Then all of them
+    /// together, with another relay each time.
+    Known(u32),
+    /// The place on trial.
+    Trial(u32),
+}
+
+/// A call that nobody hears of again is over after this many ticks. (The
+/// transport itself gives up after 10 s.)
+const LOST: u64 = 300;
+
+/// Whose turn it is. A place on trial and the known ones take turns, whatever
+/// becomes of a call: it may fail, be given up for the next one, end without
+/// a word, or reach somebody who passes on the server's own key and then
+/// nothing more. Only the server's word on where it is starts this anew. So
+/// no link, however often it is pasted, keeps the known places from being
+/// called.
+#[derive(Debug, Default)]
+pub(crate) struct Calls {
+    known: u32,
+    trial: u32,
+    /// The last one went to the place on trial.
+    last_was_trial: bool,
+    /// The one under way, and the tick at which it began.
+    out: Option<(Turn, u64)>,
+    /// The server said on this connection where it is.
+    told: bool,
+}
+
+impl Calls {
+    /// For a profile that was just opened.
+    pub(crate) fn new(cfg: &ProfileConfig) -> Calls {
+        Calls {
+            last_was_trial: cfg.trial_called,
+            ..Calls::default()
+        }
+    }
+
+    /// Who is to be called now. The same again until that call is over.
+    pub(crate) fn next(&mut self, cfg: &ProfileConfig, tick: u64) -> Turn {
+        if self.out.is_some_and(|(_, since)| tick >= since + LOST) {
+            self.over();
+        }
+        if let Some((turn, _)) = self.out {
+            return turn;
+        }
+        let turn = if cfg.on_trial.is_some() && !self.last_was_trial {
+            Turn::Trial(self.trial)
+        } else {
+            Turn::Known(self.known)
+        };
+        self.out = Some((turn, tick));
+        turn
+    }
+
+    /// The call under way is over, if there is one, and led to nothing.
+    pub(crate) fn over(&mut self) {
+        let Some((turn, _)) = self.out.take() else {
+            return;
+        };
+        self.last_was_trial = matches!(turn, Turn::Trial(_));
+        match turn {
+            Turn::Known(n) => self.known = n.wrapping_add(1),
+            Turn::Trial(n) => self.trial = n.wrapping_add(1),
+        }
+    }
+
+    /// The server said where it is ([`ProfileConfig::server_is_at`]).
+    pub(crate) fn told(&mut self) {
+        self.told = true;
+    }
+
+    /// The connection, or the call for one, has ended.
+    pub(crate) fn gone(&mut self) {
+        if std::mem::take(&mut self.told) {
+            *self = Calls::default();
+        } else {
+            self.over();
+        }
     }
 }
 
@@ -205,8 +296,8 @@ mod tests {
         serde_json::from_value(text).unwrap()
     }
 
-    fn tried(c: &ProfileConfig, n: u32) -> (String, Vec<String>) {
-        let d = c.dial(n).unwrap();
+    fn tried(c: &ProfileConfig, turn: Turn) -> (String, Vec<String>) {
+        let d = c.dial(turn).unwrap();
         assert_eq!(d.peer, PeerId([7; 32]), "always the same key");
         let a = DialAddr::decode(&d.addr).unwrap();
         let direct = a.direct.iter().map(|a| a.to_string()).collect();
@@ -220,15 +311,23 @@ mod tests {
     #[test]
     fn a_new_address_is_tried_first_and_the_old_ones_after_it() {
         let mut c = member(at(1));
-        assert!(c.server_is_at(at(1)), "now it is the server's own word");
-        assert!(!c.server_is_at(at(1)), "nothing new to write down");
-        assert!(c.server_is_at(at(2)));
-        assert_eq!(tried(&c, 0), only(&at(2)));
-        let (relay, direct) = tried(&c, 1);
+        assert_eq!(
+            c.server_is_at(at(1)),
+            Some(true),
+            "now it is the server's own word"
+        );
+        assert_eq!(
+            c.server_is_at(at(1)),
+            Some(false),
+            "nothing new to write down"
+        );
+        assert_eq!(c.server_is_at(at(2)), Some(true));
+        assert_eq!(tried(&c, Turn::Known(0)), only(&at(2)));
+        let (relay, direct) = tried(&c, Turn::Known(1));
         assert_eq!(relay, at(1).relays[0]);
         assert_eq!(direct, [at(2).direct, at(1).direct].concat());
         // Back to where it was: no copy is kept of the current one.
-        assert!(c.server_is_at(at(1)));
+        assert_eq!(c.server_is_at(at(1)), Some(true));
         assert_eq!(c.earlier, [at(2)]);
     }
 
@@ -241,40 +340,48 @@ mod tests {
         assert_eq!(c.earlier, [at(8), at(7), at(6)]);
     }
 
+    /// What is told halfway (the router hasn't answered yet) pushes out
+    /// nothing that is worth more.
+    #[test]
+    fn a_part_of_the_new_place_isnt_kept_as_an_earlier_one() {
+        let with = |public: u8| {
+            let (mut p, home) = (at(public), at(1));
+            p.relays.extend(home.relays);
+            p.direct.extend(home.direct);
+            p
+        };
+        let mut c = member(with(50));
+        c.server_is_at(with(50));
+        c.server_is_at(at(1));
+        c.server_is_at(with(51));
+        assert_eq!(c.earlier, [with(50)]);
+    }
+
     /// Anybody can write a link.
     #[test]
-    fn a_false_link_replaces_nothing_and_is_gone_once_the_server_answers() {
+    fn a_false_link_replaces_nothing_and_is_gone_once_the_server_says_more() {
         let mut c = member(at(1));
         c.server_is_at(at(1));
         let good = c.clone();
         assert!(c.try_place(at(66)));
         assert_eq!(c.server, good.server);
-        assert_eq!(tried(&c, 0), only(&at(66)));
-        for n in [1, 3, 5] {
-            assert_eq!(
-                tried(&c, n),
-                only(&at(1)),
-                "the known one has every other turn"
-            );
+        let mut calls = Calls::new(&c);
+        for n in 0..3 {
+            let turn = calls.next(&c, 0);
+            assert_eq!(turn, Turn::Trial(n));
+            assert_eq!(tried(&c, turn), only(&at(66)));
+            calls.over();
+            let turn = calls.next(&c, 0);
+            assert_eq!(turn, Turn::Known(n), "the known one has every other turn");
+            assert_eq!(calls.next(&c, 1), turn, "until it is over");
+            calls.over();
         }
-        // It answers where it always was.
-        assert!(c.trial_ends(1));
+        assert_eq!(c.server_is_at(at(1)), Some(true), "to be saved");
         assert_eq!(c, good);
-    }
-
-    #[test]
-    fn a_link_that_led_to_the_server_counts_until_the_server_says_more() {
-        let mut c = member(at(1));
-        c.server_is_at(at(1));
-        let mut link = at(2);
-        link.direct.push("203.0.113.66:1".into());
-        c.try_place(link.clone());
-        assert!(c.trial_ends(0));
-        assert_eq!(tried(&c, 0), only(&link));
-        // What somebody added to the link isn't kept.
-        assert!(c.server_is_at(at(2)));
-        assert_eq!(c.server.direct, at(2).direct);
-        assert_eq!(c.earlier, [at(1)]);
+        // A link that leads to the server: its word counts, not the link's.
+        c.try_place(at(2));
+        c.server_is_at(at(3));
+        assert_eq!((c.current(), c.earlier), (at(3), vec![at(1)]));
     }
 
     #[test]
@@ -284,13 +391,13 @@ mod tests {
             direct: vec!["127.0.0.1:20002".into()],
         };
         let mut c = member(here.clone());
-        assert!(!c.server_is_at(at(5)));
+        assert_eq!(c.server_is_at(at(5)), None);
         assert!(!c.try_place(at(5)));
         assert_eq!(c.current(), here);
         // And nobody else is sent to their own computer.
         let mut c = member(at(1));
-        assert!(!c.server_is_at(here));
-        assert!(!c.server_is_at(Place::default()));
+        assert_eq!(c.server_is_at(here), None);
+        assert_eq!(c.server_is_at(Place::default()), None);
         assert_eq!(c.current(), at(1));
     }
 }

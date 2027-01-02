@@ -68,6 +68,8 @@ pub mod net;
 pub mod outbox;
 pub mod people;
 pub mod places;
+#[cfg(test)]
+mod places_tests;
 pub mod profile;
 pub mod reach;
 pub mod recovery;

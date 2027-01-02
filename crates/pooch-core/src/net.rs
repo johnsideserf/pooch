@@ -30,7 +30,7 @@ use crate::reach::{Case, LadderInput, ReachReport, Router, decide, lan_ipv4};
 use crate::recovery::{Contact, Recovery};
 use crate::relaying::RelayMembers;
 use crate::setup::{
-    create_member_profile, dial_info, local_reach, server_info_from, statement_key,
+    create_member_profile, dial_info, local_reach, relay_of, server_info_from, statement_key,
 };
 use crate::{Core, apply};
 
@@ -165,7 +165,7 @@ impl Session {
         // soon as it's up.
         let net = IrohTransport::bind(IrohConfig::new(
             profile.transport_secret,
-            profile.config.server.relays.first().cloned(),
+            relay_of(&profile.config.server),
         ))
         .await
         .map_err(|e| CoreError::Network(e.to_string()))?;
@@ -304,8 +304,8 @@ impl Session {
         if !self.offline {
             send(outs, &mut self.net);
             // The server has moved, and said so.
-            if let Some(r) = self.core.profile().config.server.relays.first() {
-                self.net.use_relay(r);
+            if let Some(r) = relay_of(&self.core.profile().config.server) {
+                self.net.use_relay(&r);
             }
         }
         Ok(())
@@ -488,9 +488,9 @@ pub async fn join(
     }
     keys.device = keep.device();
     let start = Instant::now();
-    let mut net = bind_member(keys.transport, dial.relays.first().cloned()).await?;
-    let local = net.local_peer();
     let mut provisional = server_info_from(&dial, &pooch_crypto::PublicKey([0; 32]));
+    let mut net = bind_member(keys.transport, relay_of(&provisional)).await?;
+    let local = net.local_peer();
     let server = dial_info(&provisional)?;
     let enroll = Enroll::new(
         EnrollMode::Join { invite, agent_of },
@@ -595,7 +595,7 @@ pub async fn enroll_device(
     device_name: &str,
     limit: Duration,
 ) -> Result<Session, CoreError> {
-    let mut net = bind_member(keys.transport, server.relays.first().cloned()).await?;
+    let mut net = bind_member(keys.transport, relay_of(&server)).await?;
     let local = net.local_peer();
     let dial = dial_info(&server)?;
     let enroll = Enroll::new(
@@ -685,7 +685,7 @@ async fn open_recovered(dir: &Path, limit: Duration) -> Result<Session, CoreErro
 /// again when it has to, and the clock starts again whenever the answer got
 /// further than before.
 async fn call(r: &Recovery, mut c: Contact, limit: Duration) -> Result<Contact, CoreError> {
-    let mut net = bind_member(r.transport(), r.server().relays.first().cloned()).await?;
+    let mut net = bind_member(r.transport(), relay_of(r.server())).await?;
     let what = "the community to answer";
     let ended = loop {
         let so_far = c.progress();

@@ -245,6 +245,10 @@ pub struct ProfileConfig {
     /// answers.
     #[serde(default)]
     pub on_trial: Option<crate::places::Place>,
+    /// Members: the place on trial was called at least once. After a start
+    /// the known places come first then.
+    #[serde(default)]
+    pub trial_called: bool,
 }
 
 /// Parses 64 hex characters.
