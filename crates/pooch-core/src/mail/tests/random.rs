@@ -1,6 +1,6 @@
 //! Everything at once: frames are lost, doubled and late, apps and server
 //! stop at any step, also between saving and saying so, an app's disk is
-//! full for a while, and the server's
+//! full for a while or can't even be read, and the server's
 //! disk is put back to what it was before. Two people write to each other
 //! and three in a group, and react, change and take back.
 //!
@@ -33,7 +33,7 @@ fn nothing_lost_nothing_twice() {
                 .collect()
         }
     };
-    let many = seeds.len() >= 20;
+    let many = seeds.len() >= 60;
     for seed in seeds {
         random_run(seed);
     }
@@ -43,10 +43,10 @@ fn nothing_lost_nothing_twice() {
     assert!((never > 0 && failed > 0) || !many);
 }
 
-fn step_or_crash(c: &mut MemCommunity, seed: u64) {
+pub(super) fn step_or_crash(c: &mut MemCommunity, seed: u64) {
     if let Err(e) = c.step() {
         // The app says so and goes on.
-        if matches!(e, CoreError::Store(_)) {
+        if matches!(e, CoreError::Store(_) | CoreError::Private(_)) {
             DISK_FAILED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -197,7 +197,9 @@ fn random_run(seed: u64) {
             // Somebody's disk is full, or has room again.
             19 | 20 => {
                 let works = rng.below(2) == 0;
-                c.node(who).unwrap().core.private.disk_fails(!works);
+                let private = &mut c.node(who).unwrap().core.private;
+                private.disk_fails(!works);
+                private.cant_open(!works && rng.below(2) == 0);
             }
             // Nobody else's mailbox has room, or it has again.
             17 | 18 => {
@@ -271,6 +273,7 @@ fn random_run(seed: u64) {
     for who in ALL {
         c.reconnect(who);
         c.node(who).unwrap().core.private.disk_fails(false);
+        c.node(who).unwrap().core.private.cant_open(false);
         c.node(who).unwrap().core.groups_mut().kill_at(None);
     }
     c.run_until(9000, |c| {

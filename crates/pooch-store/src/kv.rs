@@ -37,13 +37,15 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::StoreError;
-use crate::files::{Privacy, PrivacyCheck, check_private, make_private, replace, sync_dir};
+use crate::files::{
+    Privacy, PrivacyCheck, check_private, make_private, read_optional, replace, sync_dir,
+};
 use crate::log::{RECORD_HEADER, Repair, check};
 
 const MAGIC: &[u8; 8] = b"POOCHKV1";
@@ -175,14 +177,32 @@ fn decode_txn(mut data: &[u8]) -> Option<Vec<KvOp>> {
     Some(ops)
 }
 
+/// What is behind the last good record of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Nothing.
+    Whole,
+    /// A part of one more, or zeros where it belongs: so a write looks that
+    /// was interrupted. (Damage in the last record can look the same.)
+    Interrupted,
+    /// Something else. No interrupted write leaves that behind.
+    Damaged,
+}
+
+/// Why there is no good record, and whether that can be a write that was
+/// interrupted, as far as the record itself goes.
+type Bad = (&'static str, bool);
+
 /// The next record of a file of which `rest` bytes are left: its
-/// transaction. `Ok(Err(..))` says why there is no good one.
+/// transaction. `Ok(Err(..))` says why there is no good one. What is read
+/// next is behind it.
 fn next_record(
     file: &mut impl Read,
     rest: u64,
-) -> std::io::Result<Result<(Vec<KvOp>, usize), &'static str>> {
+) -> std::io::Result<Result<(Vec<KvOp>, usize), Bad>> {
     if rest < RECORD_HEADER as u64 {
-        return Ok(Err("incomplete record header"));
+        std::io::copy(file, &mut std::io::sink())?;
+        return Ok(Err(("incomplete record header", true)));
     }
     let mut head = [0u8; RECORD_HEADER];
     file.read_exact(&mut head)?;
@@ -191,18 +211,78 @@ fn next_record(
     let len32 = u32::from_le_bytes(len);
     let len = usize::try_from(len32).unwrap_or(usize::MAX);
     if len > MAX_TXN {
-        return Ok(Err("impossible record length"));
+        return Ok(Err(("impossible record length", false)));
     }
     if rest - (RECORD_HEADER as u64) < len as u64 {
-        return Ok(Err("incomplete record"));
+        std::io::copy(file, &mut std::io::sink())?;
+        return Ok(Err(("incomplete record", true)));
     }
     let mut body = vec![0; len];
     file.read_exact(&mut body)?;
     if head[4..] != check(len32, &body) {
-        return Ok(Err("checksum mismatch"));
+        return Ok(Err(("checksum mismatch", true)));
     }
-    let ops = decode_txn(&body).ok_or("unreadable transaction");
+    let ops = decode_txn(&body).ok_or(("unreadable transaction", false));
     Ok(ops.map(|ops| (ops, len)))
+}
+
+/// Whether there is nothing but zeros left in `file`.
+fn only_zeros(file: &mut impl BufRead) -> std::io::Result<bool> {
+    loop {
+        let b = file.fill_buf()?;
+        if b.is_empty() {
+            return Ok(true);
+        }
+        if b.iter().any(|b| *b != 0) {
+            return Ok(false);
+        }
+        let n = b.len();
+        file.consume(n);
+    }
+}
+
+/// The record at the start of `data`, if there is a good one: its
+/// transaction and how long it is. To ask at every place of a large file,
+/// it looks at the lengths first, and only then at the checksum.
+fn record_at(data: &[u8]) -> Option<(Vec<KvOp>, usize)> {
+    let (head, rest) = data.split_at_checked(RECORD_HEADER)?;
+    let len32 = u32::from_le_bytes(*head.first_chunk()?);
+    let body = rest.get(..usize::try_from(len32).ok()?)?;
+    let mut d = body;
+    if take(&mut d, 1)? != [TXN_VERSION] {
+        return None;
+    }
+    while !d.is_empty() {
+        let tag = take(&mut d, 1)?[0];
+        take_bytes(&mut d)?;
+        match tag {
+            0 => drop(take_bytes(&mut d)?),
+            1 | 2 => {}
+            _ => return None,
+        }
+    }
+    if head[4..] != check(len32, body) {
+        return None;
+    }
+    Some((decode_txn(body)?, RECORD_HEADER + body.len()))
+}
+
+/// Everything in a damaged file that can still be read: the good records in
+/// their order, also those behind the damage. Changes nothing. What a lost
+/// record set, replaced or removed is as it was before it.
+pub fn salvage(path: &Path) -> Result<BTreeMap<Vec<u8>, Value>, StoreError> {
+    let data = read_optional(path)?.unwrap_or_default();
+    let (mut map, mut at) = (BTreeMap::new(), 0);
+    while at < data.len() {
+        match record_at(&data[at..]) {
+            Some((ops, len)) => {
+                apply(&mut map, ops);
+                at += len;
+            }
+            None => at += 1,
+        }
+    }
+    Ok(map)
 }
 
 fn size(k: &[u8], v: &[u8]) -> u64 {
@@ -224,6 +304,16 @@ impl KvStore {
     /// Opens (or creates) the store at `path`. A torn last transaction is
     /// cut off and reported.
     pub fn open(path: &Path) -> Result<(KvStore, Option<Repair>), StoreError> {
+        KvStore::open_if(path, |_, _| Ok(()))
+    }
+
+    /// The same, but before anything in the file is changed it asks: with
+    /// everything up to the first record that isn't good, and with what is
+    /// behind that. If the answer is no, the file stays as it is.
+    pub fn open_if<E: From<StoreError>>(
+        path: &Path,
+        accept: impl FnOnce(&BTreeMap<Vec<u8>, Value>, End) -> Result<(), E>,
+    ) -> Result<(KvStore, Option<Repair>), E> {
         let existed = path.exists();
         let mut file = open_owner_only(path).map_err(|e| StoreError::io(path, "open", e))?;
         if existed && let Ok(PrivacyCheck::Exposed(_)) = check_private(path) {
@@ -244,8 +334,16 @@ impl KvStore {
         let mut most = 0;
         if magic.len() < MAGIC.len() {
             if !magic.is_empty() && !MAGIC.starts_with(&magic) {
-                return Err(StoreError::NotAPoochLog(path.to_path_buf()));
+                return Err(StoreError::NotAPoochLog(path.to_path_buf()).into());
             }
+            accept(
+                &map,
+                if len == 0 {
+                    End::Whole
+                } else {
+                    End::Interrupted
+                },
+            )?;
             if !magic.is_empty() {
                 repair = Some(Repair {
                     dropped_bytes: magic.len() as u64,
@@ -266,12 +364,13 @@ impl KvStore {
             }
         } else {
             if magic != MAGIC {
-                return Err(StoreError::NotAPoochLog(path.to_path_buf()));
+                return Err(StoreError::NotAPoochLog(path.to_path_buf()).into());
             }
             // One record after the other: the file can be several times as
             // long as what is live.
             let mut records = 0;
             let mut stop = None;
+            let mut end = End::Whole;
             let mut from = BufReader::new(&mut file);
             while kept < len {
                 let next = next_record(&mut from, len - kept)
@@ -283,12 +382,17 @@ impl KvStore {
                         most = most.max(RECORD_HEADER + size);
                         records += 1;
                     }
-                    Err(why) => {
+                    Err((why, cut)) => {
                         stop = Some(why);
+                        let cut = cut
+                            && only_zeros(&mut from)
+                                .map_err(|e| StoreError::io(path, "read", e))?;
+                        end = if cut { End::Interrupted } else { End::Damaged };
                         break;
                     }
                 }
             }
+            accept(&map, end)?;
             if let Some(reason) = stop {
                 file.set_len(kept)
                     .map_err(|e| StoreError::io(path, "repair", e))?;
@@ -318,6 +422,15 @@ impl KvStore {
             },
             repair,
         ))
+    }
+
+    /// Sees to it that what is in the file now, and its name, are on the
+    /// disk. Somebody who read them can't know that: they may be from a
+    /// program that stopped before it had flushed them.
+    pub fn flush(&self) -> Result<(), StoreError> {
+        let done = self.file.sync_all();
+        done.map_err(|e| StoreError::io(&self.path, "flush", e))?;
+        sync_dir(self.path.parent().unwrap_or_else(|| Path::new(".")))
     }
 
     /// The file path.
@@ -575,6 +688,59 @@ mod tests {
             assert_eq!(repair.dropped_bytes, (whole.len() - good) as u64);
             assert_eq!(std::fs::metadata(&p).unwrap().len(), good as u64);
         }
+    }
+
+    /// Whoever asks first can leave a file as it is, and is told whether
+    /// the end looks like a write that was interrupted.
+    #[test]
+    fn a_file_isnt_cut_if_the_answer_is_no() {
+        let (_d, p) = scratch();
+        let mut ends = vec![0];
+        {
+            let (mut kv, _) = KvStore::open(&p).unwrap();
+            for k in ["a", "b", "c"] {
+                kv.commit(vec![put(k, "1")]).unwrap();
+                ends.push(kv.file_len() as usize);
+            }
+        }
+        let whole = std::fs::read(&p).unwrap();
+        let ask = |bytes: &[u8]| {
+            std::fs::write(&p, bytes).unwrap();
+            let mut said = None;
+            let no = KvStore::open_if(&p, |map, end| {
+                said = Some((map.len(), end));
+                Err(StoreError::NotAPoochLog(p.clone()))
+            });
+            assert!(no.is_err());
+            assert_eq!(std::fs::read(&p).unwrap(), bytes);
+            said
+        };
+        assert_eq!(ask(&whole), Some((3, End::Whole)));
+        assert_eq!(ask(&whole[..3]), Some((0, End::Interrupted)));
+        for cut in ends[2] + 1..ends[3] {
+            assert_eq!(ask(&whole[..cut]), Some((2, End::Interrupted)), "{cut}");
+            let mut zeros = whole[..cut].to_vec();
+            zeros.resize(whole.len() + 9000, 0);
+            assert_eq!(ask(&zeros), Some((2, End::Interrupted)), "{cut}");
+        }
+        // In the middle there are good ones behind it.
+        for at in ends[1]..ends[2] {
+            let mut bad = whole.clone();
+            bad[at] ^= 1;
+            let (n, end) = ask(&bad).unwrap();
+            // (With a wrong length it looks as if it went on beyond the end.)
+            let long = (at - ends[1]) < 4;
+            assert!(n == 1 && (end == End::Damaged || long), "{at}");
+            let there: Vec<_> = salvage(&p).unwrap().into_keys().collect();
+            assert_eq!(there, [b"a", b"c"], "{at}");
+            assert_eq!(std::fs::read(&p).unwrap(), bad);
+        }
+        let mut bad = whole.clone();
+        bad[2] ^= 1;
+        assert_eq!(ask(&bad), None);
+        assert_eq!(salvage(&p).unwrap().len(), 3);
+        std::fs::remove_file(&p).unwrap();
+        assert!(salvage(&p).unwrap().is_empty() && !p.exists());
     }
 
     /// What somebody hands over is shared with them, not copied.

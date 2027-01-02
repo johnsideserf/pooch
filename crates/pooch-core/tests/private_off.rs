@@ -12,7 +12,8 @@ use pooch_transport::Transport;
 fn files(dir: &Path) -> Vec<String> {
     let all = std::fs::read_dir(dir).unwrap();
     let all = all.map(|e| e.unwrap().file_name().into_string().unwrap());
-    let ours = all.filter(|n| n.starts_with("private.") || n.starts_with("mailbox."));
+    // (The app's are in a folder that is called `private`.)
+    let ours = all.filter(|n| n.starts_with("private") || n.starts_with("mailbox."));
     ours.collect()
 }
 

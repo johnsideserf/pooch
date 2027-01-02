@@ -17,9 +17,14 @@
 //! w/<letter>        [arrived_ms, day, [head…], root / null, bytes]: one that
 //!                   doesn't count, or not yet
 //! x/<envelope>      [day, author / null, bytes / null, [head…], root / null,
-//!                    arrived_ms]:
+//!                    arrived_ms, shows]:
 //!                   one that couldn't be opened, or that needs a newer
-//!                   Pooch: with what that one has to know to judge it
+//!                   Pooch: with what that one has to know to judge it. It
+//!                   shows if it was signed by somebody, and with a device,
+//!                   in the community when it came
+//! f/<letter>        [conversation, start / null, [person…], author, device,
+//!                    number, arrived_ms]: one that needed a newer Pooch and
+//!                   was deleted
 //! t/<conversation>  [start, [person…]]: one that you started
 //! q/<item:u64be>    [conversation, start / null, [person…], kind,
 //!                    about / null, what it says, queued_ms, reason / null]:
@@ -40,7 +45,9 @@
 //! d                 [days counted, the date by the clock]
 //! s                 [missed, couldn't be opened, refused, never got]: how
 //!                   many of each you have been told
-//! z/<conversation>  how many missing ones there you have been told
+//! z/<conversation>  [[device, its last number]…, [letter…]]: what was missing
+//!                   there when you were told. Everything up to that number,
+//!                   and those
 //! v                 the version of all this
 //! ```
 //!
@@ -95,7 +102,7 @@ use super::letter::{
     MAX_TEXT, Place, Signed, Start, Stated, Unread, conversation, envelope_info, join, pad, split,
     unpad,
 };
-use super::vault::{Op as KvOp, Vault};
+use super::vault::{Op as KvOp, PrivateTrouble, Vault};
 use super::{EnvelopeId, KEEP_DAYS, MAX_IDS, MailMsg, NotTaken, Receipt, Run, sized};
 use crate::Out;
 use crate::error::CoreError;
@@ -298,6 +305,10 @@ pub enum CantWrite {
     NobodyLeft,
     /// Private messages don't work with them yet: an agent, or a server.
     NotAPerson,
+    /// Those on this device can't be read or written.
+    Trouble(PrivateTrouble),
+    /// Only a newer version can write in it.
+    NeedsNewer,
 }
 
 /// A conversation in the list of all.
@@ -454,8 +465,8 @@ struct Junk {
     day: u64,
     /// Whose letter from a later version it is, and how long that is.
     newer: Option<(IdentityId, usize)>,
-    /// The conversation in which it shows.
-    talk: Option<Hash>,
+    /// The conversation in which it shows, and which letter it is.
+    place: Option<(Hash, LetterId)>,
     /// What is kept with it (tests).
     #[cfg(test)]
     proof: (bool, Vec<EntryId>),
@@ -469,6 +480,8 @@ struct Newer<'a> {
     bytes: &'a [u8],
     had: &'a [EntryId],
     root: Option<Hash>,
+    /// Whether it shows in its conversation.
+    shows: bool,
 }
 
 /// A conversation, as far as it is known here.
@@ -492,6 +505,8 @@ struct Later {
     device: PublicKey,
     n: u64,
     arrived: u64,
+    /// It was deleted here, or its author took it back.
+    gone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -559,6 +574,9 @@ pub struct Private {
     /// So many judgements were made (tests).
     #[cfg(test)]
     pub(crate) judgements: usize,
+    /// The files can't be opened (tests).
+    #[cfg(test)]
+    locked_out: bool,
     junk: BTreeMap<EnvelopeId, Junk>,
     /// Records that can't be read, counted at each start.
     damaged: u64,
@@ -612,6 +630,8 @@ pub struct Private {
     heard: Vec<MailMsg>,
     /// Envelopes that wait until this device knows what the server knows.
     came: Came,
+    /// The files can't be opened: when it is tried again.
+    try_at: Option<u64>,
 }
 
 /// Says how much there is, never who or what.
@@ -628,6 +648,22 @@ fn key(kind: &[u8], id: &[u8]) -> Vec<u8> {
 fn number(b: Option<&[u8]>) -> u64 {
     b.and_then(|b| <[u8; 8]>::try_from(b).ok())
         .map_or(0, u64::from_be_bytes)
+}
+
+/// How many couldn't be opened, were refused, and weren't delivered.
+fn read_counts(b: Option<&[u8]>) -> (u64, u64, u64) {
+    let mut d = Dec::new(b.unwrap_or_default());
+    let mut read = || {
+        d.array_of(3)?;
+        Ok::<_, WireError>((d.u64()?, d.u64()?, d.u64()?))
+    };
+    read().unwrap_or_default()
+}
+
+fn write_counts(all: (u64, u64, u64)) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.array(3).u64(all.0).u64(all.1).u64(all.2);
+    e.into_bytes()
 }
 
 fn write_people(e: &mut Enc, all: &[IdentityId]) {
@@ -746,11 +782,20 @@ impl Post {
 const GONE: WireError = WireError::Shape(String::new());
 
 impl Private {
-    /// Opens (or creates) them in a profile folder. A record that makes no
-    /// sense is left alone and counted, and the others are there.
-    pub(crate) fn open(dir: &Path, me: IdentityId) -> Result<Private, CoreError> {
-        let kv = Vault::open(dir)?;
-        let mut p = Private {
+    /// Opens (or creates) them in a profile folder. If that can't be done,
+    /// they are closed, and everything else in the app works.
+    pub(crate) fn open(dir: &Path, me: IdentityId) -> Private {
+        Private::read(Vault::open(dir), me).unwrap_or_else(|e| {
+            let why = match e {
+                CoreError::Private(why) => why,
+                _ => PrivateTrouble::Disk,
+            };
+            Private::empty(Vault::closed(Some(why)), me)
+        })
+    }
+
+    fn empty(kv: Vault, me: IdentityId) -> Private {
+        Private {
             me,
             letters: BTreeMap::new(),
             talks: BTreeMap::new(),
@@ -761,6 +806,8 @@ impl Private {
             judged: (0, Vec::new()),
             #[cfg(test)]
             judgements: 0,
+            #[cfg(test)]
+            locked_out: false,
             junk: BTreeMap::new(),
             damaged: 0,
             unsure: BTreeSet::new(),
@@ -774,7 +821,7 @@ impl Private {
             day_at: None,
             items: BTreeMap::new(),
             no_device: BTreeSet::new(),
-            next_item: number(kv.get(b"i")).max(1),
+            next_item: 1,
             posts: BTreeMap::new(),
             missed: 0,
             tally: (Hash::ZERO, 0),
@@ -782,7 +829,7 @@ impl Private {
             copies: BTreeMap::new(),
             out: BTreeSet::new(),
             astray: BTreeSet::new(),
-            checked: kv.get(b"c").and_then(|b| Run::try_from(b).ok()),
+            checked: None,
             run: None,
             asked: None,
             unchecked: BTreeMap::new(),
@@ -792,8 +839,17 @@ impl Private {
             full: BTreeMap::new(),
             heard: Vec::new(),
             came: Came::new(),
+            try_at: None,
             kv,
-        };
+        }
+    }
+
+    /// A record that makes no sense is left alone and counted, and the
+    /// others are there.
+    fn read(kv: Result<Vault, CoreError>, me: IdentityId) -> Result<Private, CoreError> {
+        let mut p = Private::empty(kv?, me);
+        p.next_item = number(p.kv.get(b"i")).max(1);
+        p.checked = p.kv.get(b"c").and_then(|b| Run::try_from(b).ok());
         if let Some(b) = p.kv.get(b"m") {
             let mut d = Dec::new(b);
             let mut read = || {
@@ -802,14 +858,7 @@ impl Private {
             };
             (p.missed, p.tally) = read().unwrap_or_default();
         }
-        if let Some(b) = p.kv.get(b"u") {
-            let mut d = Dec::new(b);
-            let mut read = || {
-                d.array_of(3)?;
-                Ok::<_, WireError>((d.u64()?, d.u64()?, d.u64()?))
-            };
-            (p.unopened, p.refused, p.undelivered) = read().unwrap_or_default();
-        }
+        (p.unopened, p.refused, p.undelivered) = read_counts(p.kv.get(b"u"));
         if let Some(b) = p.kv.get(b"d") {
             let mut d = Dec::new(b);
             let mut read = || {
@@ -837,6 +886,27 @@ impl Private {
             if let Ok((start, people)) = read() {
                 let t = p.talks.entry(id(k)).or_default();
                 (t.start, t.people) = (start, people);
+            }
+        }
+        for (k, v) in p.kv.scan(b"f/") {
+            let mut d = Dec::new(v);
+            let mut read = || {
+                d.array_of(7)?;
+                let talk = d.hash()?;
+                let (start, people) = (d.opt(Start::read)?, d.list(|d| d.hash())?);
+                let later = Later {
+                    author: d.hash()?,
+                    device: d.key()?,
+                    n: d.u64()?,
+                    arrived: d.u64()?,
+                    gone: true,
+                };
+                Ok::<_, WireError>((talk, start, people, later))
+            };
+            if let Ok((talk, start, people, later)) = read() {
+                let t = p.talks.entry(talk).or_default();
+                (t.start, t.people) = (start, people);
+                t.newer.insert(id(k), later);
             }
         }
         let mut letters = Vec::new();
@@ -870,22 +940,25 @@ impl Private {
             let (k, v) = (&k[..], v.unwrap_or_default());
             let mut d = Dec::new(&v);
             let mut read = || {
-                d.array_of(6)?;
+                d.array_of(7)?;
                 let (day, by) = (d.u64()?, d.opt(|d| d.hash())?);
                 let bytes = d.opt(|d| d.bytes())?;
                 let _proof = (d.list(|d| d.hash())?, d.opt(|d| d.hash())?);
-                let arrived = d.u64()?;
-                let place = bytes.and_then(Signed::place_of);
+                let (arrived, shows) = (d.u64()?, d.bool()?);
+                let place = bytes.filter(|_| shows).and_then(Signed::place_of);
                 Ok::<_, WireError>(Junk {
                     day,
                     newer: by.zip(bytes.map(<[u8]>::len)),
-                    talk: place.and_then(|(by, place)| p.know_newer(&by, place, arrived)),
+                    place: place.and_then(|(by, place)| p.know_newer(&by, place, arrived)),
                     #[cfg(test)]
                     proof: (_proof.1.is_some(), _proof.0),
                 })
             };
-            if let Ok(j) = read() {
-                p.junk.insert(id(k), j);
+            match read() {
+                Ok(j) => {
+                    p.junk.insert(id(k), j);
+                }
+                Err(_) => damaged += 1,
             }
         }
         for (k, v) in p.kv.texts(b"q/")? {
@@ -920,13 +993,15 @@ impl Private {
             let t = p.talks.entry(i.talk).or_default();
             (t.start, t.people) = (i.start, i.people.clone());
         }
+        let last = p.items.keys().next_back();
+        p.next_item = p.next_item.max(last.map_or(0, |n| n + 1));
         p.damaged = damaged;
         Ok(p)
     }
 
     /// Shows a letter of a later version where it belongs, if this person is
-    /// in that conversation. Returns which one that is.
-    fn know_newer(&mut self, by: &By, place: Place, arrived: u64) -> Option<Hash> {
+    /// in that conversation. Returns where that is.
+    fn know_newer(&mut self, by: &By, place: Place, arrived: u64) -> Option<(Hash, LetterId)> {
         if !place.people.contains(&self.me) {
             return None;
         }
@@ -937,9 +1012,52 @@ impl Private {
             device: by.device,
             n: place.n,
             arrived,
+            gone: false,
         };
-        talk.newer.insert(place.id, later);
-        Some(place.talk)
+        talk.newer.entry(place.id).or_insert(later);
+        Some((place.talk, place.id))
+    }
+
+    /// Whether a letter of a later version is here already, or was.
+    fn has_newer(&self, talk: &Hash, id: &LetterId) -> bool {
+        let t = self.talks.get(talk);
+        t.is_some_and(|t| t.newer.contains_key(id))
+    }
+
+    /// Lets go of a letter of a later version. Its number and its ID stay:
+    /// nothing is missing there, and it doesn't come back. True if it was
+    /// here.
+    fn forget_newer(&mut self, talk: &Hash, id: &LetterId, ops: &mut Vec<KvOp>) -> bool {
+        let Some(t) = self.talks.get_mut(talk) else {
+            return false;
+        };
+        let Some(l) = t.newer.get_mut(id).filter(|l| !l.gone) else {
+            return false;
+        };
+        l.gone = true;
+        let mut e = Enc::new();
+        e.array(7).hash(talk).opt(&t.start, |e, s| s.write(e));
+        write_people(&mut e, &t.people);
+        e.hash(&l.author).key(&l.device).u64(l.n).u64(l.arrived);
+        ops.push(KvOp::Put(key(b"f/", &id.0), e.into_bytes()));
+        self.junk.retain(|envelope, j| {
+            let it = j.place == Some((*talk, *id));
+            if it {
+                ops.push(KvOp::Delete(key(b"x/", &envelope.0)));
+            }
+            !it
+        });
+        true
+    }
+
+    /// The same if its author took it back.
+    fn newer_taken_back(&mut self, talk: &Hash, id: &LetterId, ops: &mut Vec<KvOp>) -> bool {
+        let t = self.talks.get(talk);
+        let back = t.is_some_and(|t| {
+            let by = t.newer.get(id).zip(t.gone.get(id));
+            by.is_some_and(|(l, by)| by.contains(&l.author))
+        });
+        back && self.forget_newer(talk, id, ops)
     }
 
     fn know(&mut self, id: LetterId, k: Kept) {
@@ -993,7 +1111,8 @@ impl Private {
         match content {
             Content::Delete { target } => {
                 self.reopen(&target, ops);
-                self.strip(&talk, &target, ops) || any
+                let newer = self.newer_taken_back(&talk, &target, ops);
+                self.strip(&talk, &target, ops) || newer || any
             }
             _ => any,
         }
@@ -1173,8 +1292,9 @@ impl Private {
         let old: Vec<EnvelopeId> = old.map(|(id, _)| *id).collect();
         for id in old {
             let j = self.junk.remove(&id);
-            if let Some(t) = j.as_ref().and_then(|j| self.talks.get_mut(&j.talk?)) {
-                t.newer.retain(|_, l| l.arrived + LONG * DAY_MS > now);
+            if let Some(t) = j.as_ref().and_then(|j| self.talks.get_mut(&j.place?.0)) {
+                t.newer
+                    .retain(|_, l| l.gone || l.arrived + LONG * DAY_MS > now);
             }
             self.unopened += u64::from(j.is_some_and(|j| j.newer.is_some()));
             ops.push(KvOp::Delete(key(b"x/", &id.0)));
@@ -1294,6 +1414,18 @@ impl Private {
     #[cfg(test)]
     pub(crate) fn disk_fails(&mut self, yes: bool) {
         self.kv.disk_full = yes;
+    }
+
+    /// Opening fails, or works again (tests).
+    #[cfg(test)]
+    pub(crate) fn cant_open(&mut self, yes: bool) {
+        self.locked_out = yes;
+    }
+
+    /// Nothing from the server waits here (tests).
+    #[cfg(test)]
+    pub(crate) fn hears_nothing(&self) -> bool {
+        self.heard.is_empty()
     }
 
     #[cfg(test)]
@@ -1430,9 +1562,44 @@ impl Private {
         self.flying.retain(|_, (_, _, at)| *at >= since);
     }
 
-    /// Something from the server.
+    /// Something from the server. What can't be kept isn't confirmed, and so
+    /// it waits there.
     pub(crate) fn hear(&mut self, m: MailMsg) {
-        self.heard.push(m);
+        if self.kv.is_open() {
+            self.heard.push(m);
+        }
+    }
+
+    /// What goes on when it starts anew ([`MemberCore::private_start_anew`]),
+    /// of all that can still be read. What can't is counted.
+    fn choose(all: Vec<(Vec<u8>, Vec<u8>)>, lost: u64, device: &PublicKey) -> Vec<KvOp> {
+        let mut there: BTreeMap<Vec<u8>, Vec<u8>> = all.into_iter().collect();
+        // Where one of yours was handed over makes no sense without it.
+        let letters: BTreeSet<Vec<u8>> = there
+            .keys()
+            .filter_map(|k| Some(k.strip_prefix(b"l/")?.to_vec()))
+            .collect();
+        there.retain(|k, _| k.strip_prefix(b"p/").is_none_or(|id| letters.contains(id)));
+        // A number that you used already isn't used again, as far as can be
+        // told from what is here.
+        let mut last: BTreeMap<Hash, u64> = BTreeMap::new();
+        for (_, v) in there.iter().filter(|(k, _)| k.starts_with(b"l/")) {
+            if let Ok(k) = Kept::decode(v)
+                && k.letter().device == *device
+            {
+                let n = last.entry(k.letter().talk).or_default();
+                *n = k.letter().n.max(*n);
+            }
+        }
+        for (talk, n) in last {
+            let name = key(b"n/", &talk.0);
+            let n = n.max(number(there.get(&name).map(|v| &v[..])));
+            there.insert(name, n.to_be_bytes().to_vec());
+        }
+        let mut said = read_counts(there.get(&b"u"[..]).map(|v| &v[..]));
+        said.0 += lost;
+        there.insert(b"u".to_vec(), write_counts(said));
+        there.into_iter().map(|(k, v)| KvOp::Put(k, v)).collect()
     }
 
     fn put_post(&mut self, id: LetterId, post: Post) -> KvOp {
@@ -1550,6 +1717,82 @@ impl Private {
         out
     }
 
+    /// The numbers that are here of each device.
+    fn numbers(&self, t: &Talk) -> BTreeMap<PublicKey, BTreeSet<u64>> {
+        let mut all: BTreeMap<PublicKey, BTreeSet<u64>> = BTreeMap::new();
+        let here = t.letters.iter().filter_map(|id| self.letters.get(id));
+        let here = here.map(|k| (k.letter().device, k.letter().n));
+        for (device, n) in here.chain(t.newer.values().map(|l| (l.device, l.n))) {
+            all.entry(device).or_default().insert(n);
+        }
+        all
+    }
+
+    /// Letters that came without what they said, though nobody deleted them.
+    fn bare<'a>(&'a self, t: &'a Talk) -> impl Iterator<Item = &'a LetterId> {
+        t.letters.iter().filter(|id| {
+            let k = self.letters.get(id);
+            k.is_some_and(|k| k.signed.is_bare() && !k.deleted)
+        })
+    }
+
+    /// How many are missing in a conversation that you haven't been told of
+    /// ([`MemberCore::private_noticed`]). `absent`: see [`Private::absent`].
+    fn missing(&self, talk: &Hash, t: &Talk, absent: &BTreeSet<LetterId>) -> u64 {
+        let (upto, told) = self.told_missing(talk);
+        let gaps = self.numbers(t).into_iter().map(|(device, n)| {
+            let (Some(first), Some(last)) = (n.first(), n.last()) else {
+                return 0;
+            };
+            // From where on you haven't been told.
+            let from = upto
+                .get(&device)
+                .map_or(*first, |u| u.saturating_add(1).max(*first));
+            let here = n.range(from..).count() as u64;
+            let all = last.saturating_add(1).saturating_sub(from);
+            all.saturating_sub(here)
+        });
+        let gaps = gaps.fold(0, u64::saturating_add);
+        let absent = absent.difference(&told).count() as u64;
+        let bare = self.bare(t).filter(|id| !told.contains(id)).count() as u64;
+        gaps.max(absent).saturating_add(bare)
+    }
+
+    fn told_missing(&self, talk: &Hash) -> (BTreeMap<PublicKey, u64>, BTreeSet<LetterId>) {
+        let mut d = Dec::new(self.kv.get(&key(b"z/", &talk.0)).unwrap_or_default());
+        let mut read = || {
+            d.array_of(2)?;
+            let upto = d.list(|d| {
+                d.array_of(2)?;
+                Ok((d.key()?, d.u64()?))
+            })?;
+            Ok::<_, WireError>((upto, d.list(|d| d.hash())?))
+        };
+        let (upto, ids) = read().unwrap_or_default();
+        (upto.into_iter().collect(), ids.into_iter().collect())
+    }
+
+    /// Everything that is missing there now has been told.
+    fn tell_missing(&self, talk: &Hash) -> KvOp {
+        let none = Talk::default();
+        let t = self.talks.get(talk).unwrap_or(&none);
+        let upto: Vec<(PublicKey, u64)> = self
+            .numbers(t)
+            .into_iter()
+            .filter_map(|(d, n)| Some((d, *n.last()?)))
+            .collect();
+        let ids = self.absent(t).into_iter().chain(self.bare(t).copied());
+        let ids: Vec<LetterId> = ids.take(MANY as usize).collect();
+        let mut e = Enc::new();
+        e.array(2).list(&upto, |e, (d, n)| {
+            e.array(2).key(d).u64(*n);
+        });
+        e.list(&ids, |e, id| {
+            e.hash(id);
+        });
+        KvOp::Put(key(b"z/", &talk.0), e.into_bytes())
+    }
+
     /// What to hand over next: for others first, and in the order of
     /// writing. To a full mailbox only one, from time to time.
     fn next(&self, tick: u64) -> Vec<For> {
@@ -1612,7 +1855,7 @@ impl Private {
         }
         let day = self.day;
         let mut e = Enc::new();
-        e.array(6).u64(day);
+        e.array(7).u64(day);
         e.opt(&newer, |e, l| {
             e.hash(&l.by.author);
         });
@@ -1626,14 +1869,15 @@ impl Private {
             e.hash(r);
         });
         e.u64(newer.as_ref().map_or(0, |l| l.arrived));
+        e.bool(newer.as_ref().is_some_and(|l| l.shows));
         ops.push(KvOp::Put(key(b"x/", &id.0), e.into_bytes()));
-        let talk = newer.as_ref().and_then(|l| {
+        let place = newer.as_ref().filter(|l| l.shows).and_then(|l| {
             let place = l.by.place.clone()?;
             self.know_newer(&l.by, *place, l.arrived)
         });
         let junk = Junk {
             day,
-            talk,
+            place,
             #[cfg(test)]
             proof: newer
                 .as_ref()
@@ -1642,6 +1886,10 @@ impl Private {
             newer: newer.map(|l| (l.by.author, l.bytes.len())),
         };
         self.junk.insert(*id, junk);
+        if let Some((talk, letter)) = place {
+            // It was taken back before it came.
+            self.newer_taken_back(&talk, &letter, &mut ops);
+        }
         let small = || self.junk.iter().filter(|(_, j)| j.newer.is_none());
         if small().count() > MAX_JUNK
             && let Some(old) = small().min_by_key(|(_, j)| j.day).map(|(id, _)| *id)
@@ -1667,11 +1915,15 @@ impl Private {
     }
 
     fn counts(&self) -> KvOp {
-        let mut e = Enc::new();
-        e.array(3).u64(self.unopened).u64(self.refused);
-        e.u64(self.undelivered);
-        KvOp::Put(b"u".to_vec(), e.into_bytes())
+        let all = (self.unopened, self.refused, self.undelivered);
+        KvOp::Put(b"u".to_vec(), write_counts(all))
     }
+}
+
+/// Whether this version can have a conversation like that at all. What is
+/// written in another one makes no sense to anybody.
+fn is_ours(start: Option<&Start>, people: &[IdentityId]) -> bool {
+    people.len() <= MAX_PEOPLE && start.is_some() == (people.len() > 2)
 }
 
 /// Which letter has to be gone so that nothing is left of `l` either.
@@ -1768,6 +2020,7 @@ impl MemberCore {
     /// have several. Nobody hears of it before something is written.
     pub fn private_start(&mut self, others: &[IdentityId]) -> Result<Hash, CoreError> {
         self.check_private(others)?;
+        self.private_ready()?;
         let me = self.identity();
         let all: BTreeSet<IdentityId> = others.iter().copied().chain([me]).collect();
         if !(3..=MAX_PEOPLE).contains(&all.len()) {
@@ -1814,7 +2067,7 @@ impl MemberCore {
         }
         let all = p.talks.iter().filter_map(|(id, t)| {
             let last = t.letters.iter().filter_map(said);
-            let newer = t.newer.values().map(|l| l.arrived);
+            let newer = t.newer.values().filter(|l| !l.gone).map(|l| l.arrived);
             let last = last.chain(newer).chain(queued.get(id).copied()).max();
             (last.is_some() || t.start.is_some()).then(|| PrivateTalk {
                 id: *id,
@@ -1847,7 +2100,13 @@ impl MemberCore {
         if self.ended().is_some() || !self.state().is_member(&me) {
             return Err(CantWrite::YouAreOut);
         }
-        let people = self.talk_of(talk).map(|t| t.1).unwrap_or_default();
+        if let Some(why) = self.private_trouble() {
+            return Err(CantWrite::Trouble(why));
+        }
+        let (start, people) = self.talk_of(talk).unwrap_or_default();
+        if !is_ours(start.as_ref(), &people) {
+            return Err(CantWrite::NeedsNewer);
+        }
         let others = || people.iter().filter(|p| **p != me);
         if self.is_person(&me) && others().any(|p| self.is_person(p)) {
             return Ok(());
@@ -1876,18 +2135,26 @@ impl MemberCore {
     /// it can, also after a restart. Returns its number.
     pub fn private_write(&mut self, talk: &Hash, content: Content) -> Result<u64, CoreError> {
         self.check_private(&[])?;
+        self.private_ready()?;
         self.check_content(talk, &content)?;
         let me = self.identity();
         let Some((start, people)) = self.talk_of(talk) else {
             return Err(CoreError::NotFound("That conversation isn't here.".into()));
         };
+        if !is_ours(start.as_ref(), &people) {
+            return Err(CoreError::Cannot(
+                "Writing in this conversation needs a newer version of Pooch.".into(),
+                "Update Pooch.",
+            ));
+        }
         // Taking something back twice is the same as once.
         let mut queued = self.private.items.iter();
         let back = matches!(content, Content::Delete { .. });
         if let Some((n, _)) = queued.find(|(_, i)| back && i.content == content) {
             return Ok(*n);
         }
-        if !people.iter().any(|p| *p != me && self.is_person(p)) {
+        // (What you wrote is still on your own devices.)
+        if !back && !people.iter().any(|p| *p != me && self.is_person(p)) {
             return Err(CoreError::NotAllowed(
                 "Nobody else in it is in this community any more.".into(),
             ));
@@ -1918,7 +2185,7 @@ impl MemberCore {
         match self.run_private() {
             // It is saved. Sending it is tried again in a moment, and nobody
             // should write it a second time.
-            Err(CoreError::Store(_)) | Ok(()) => Ok(n),
+            Err(CoreError::Store(_) | CoreError::Private(_)) | Ok(()) => Ok(n),
             Err(e) => Err(e),
         }
     }
@@ -1927,22 +2194,85 @@ impl MemberCore {
     /// disk. So everything is read back before anything else is done or
     /// said, and the connection counts as new: what was on its way may have
     /// arrived, and what came wasn't confirmed and comes again.
+    ///
+    /// As long as that can't be read, what is in memory only shows. Nothing
+    /// is done with it.
     fn private_or_back<T>(&mut self, done: Result<T, CoreError>) -> Result<T, CoreError> {
-        if self.private.kv.failed() {
-            let was = &self.private;
-            let mut p = Private::open(self.profile.dir(), was.me)?;
-            p.day_at = was.day_at;
-            p.changed = true;
-            #[cfg(test)]
-            {
-                p.kv.disk_full = was.kv.disk_full;
+        if !self.private.kv.failed() {
+            return done;
+        }
+        let was = &self.private;
+        #[cfg(test)]
+        let out = was.locked_out;
+        #[cfg(not(test))]
+        let out = false;
+        let disk = CoreError::Private(PrivateTrouble::Disk);
+        let back = if out {
+            Err(disk)
+        } else {
+            Private::read(Vault::open(self.profile.dir()), was.me)
+        };
+        let mut p = match back {
+            Ok(p) => p,
+            Err(CoreError::Private(why)) if why != PrivateTrouble::Disk => {
+                Private::empty(Vault::closed(Some(why)), was.me)
             }
-            self.private = p;
-            if *self.auth() == AuthState::Ready {
-                self.collect_private();
+            Err(_) => {
+                let tick = self.ticks();
+                let p = &mut self.private;
+                p.changed |= p.try_at.is_none();
+                p.try_at = Some(tick + TIDY);
+                return done.and(Err(CoreError::Private(PrivateTrouble::Disk)));
             }
+        };
+        p.day_at = was.day_at;
+        p.changed = true;
+        #[cfg(test)]
+        {
+            p.kv.disk_full = was.kv.disk_full;
+        }
+        self.private = p;
+        if *self.auth() == AuthState::Ready {
+            self.collect_private();
         }
         done
+    }
+
+    /// Why private messages are closed on this device, if they are. Then
+    /// there is nothing to see, or only what was there before, and every
+    /// call that changes something fails and says the same.
+    pub fn private_trouble(&self) -> Option<PrivateTrouble> {
+        self.private.kv.trouble()
+    }
+
+    /// Before anything is changed: what is in memory is what is on the disk.
+    fn private_ready(&mut self) -> Result<(), CoreError> {
+        self.private_or_back(Ok(()))?;
+        let why = self.private.kv.trouble();
+        why.map_or(Ok(()), |why| Err(CoreError::Private(why)))
+    }
+
+    /// The files are damaged ([`PrivateTrouble::Damaged`]), and nobody has
+    /// the right ones: puts them aside, in the same folder, and goes on with
+    /// what can still be read of them. What can't is counted
+    /// ([`MemberCore::private_unreadable`]), and what is missing in a
+    /// conversation shows there. Nothing is deleted.
+    pub fn private_start_anew(&mut self) -> Result<(), CoreError> {
+        if self.private_trouble() != Some(PrivateTrouble::Damaged) {
+            return Err(CoreError::NotAllowed(
+                "The private messages on this device aren't damaged.".into(),
+            ));
+        }
+        let device = self.profile.device.public();
+        let dir = self.profile.dir();
+        let new = Vault::start_anew(dir, |all, lost| Private::choose(all, lost, &device))?;
+        let mut p = Private::read(Ok(new), self.private.me)?;
+        p.changed = true;
+        self.private = p;
+        if *self.auth() == AuthState::Ready {
+            self.collect_private();
+        }
+        Ok(())
     }
 
     /// Whether `content` makes sense from this person, here and now.
@@ -1996,6 +2326,7 @@ impl MemberCore {
     /// Tries again to send one that isn't signed yet and is marked as not
     /// sent.
     pub fn private_retry(&mut self, item: u64) -> Result<(), CoreError> {
+        self.private_ready()?;
         self.unsigned(item)?;
         let now = (self.clock)();
         let p = &mut self.private;
@@ -2021,6 +2352,7 @@ impl MemberCore {
     /// if it is signed by now ([`CoreEvent::PrivateSigned`]): then it can
     /// only be taken back.
     pub fn private_discard(&mut self, item: u64) -> Result<(), CoreError> {
+        self.private_ready()?;
         self.unsigned(item)?;
         let p = &mut self.private;
         p.items.remove(&item);
@@ -2033,6 +2365,7 @@ impl MemberCore {
     /// for what you changed about it or that you took it back
     /// ([`PrivateMessage::change`]).
     pub fn private_retry_letter(&mut self, id: &LetterId) -> Result<(), CoreError> {
+        self.private_ready()?;
         let now = (self.clock)();
         let p = &mut self.private;
         let of = |l: &Letter| !matches!(l.content, Content::Message { .. });
@@ -2068,6 +2401,7 @@ impl MemberCore {
     /// Throws away what you changed about a message and isn't signed yet.
     /// What is signed goes out.
     pub fn private_drop_change(&mut self, id: &LetterId) -> Result<(), CoreError> {
+        self.private_ready()?;
         let p = &mut self.private;
         let items = p.items.iter();
         let items = items.filter(|(_, i)| about_it(&i.content, id) && !p.belongs_to_nothing(i));
@@ -2100,7 +2434,6 @@ impl MemberCore {
         let mut numbers: BTreeMap<PublicKey, BTreeMap<u64, usize>> = BTreeMap::new();
         let mut edits: BTreeMap<(LetterId, IdentityId), (&str, bool)> = BTreeMap::new();
         let mut changes: BTreeMap<LetterId, PrivateState> = BTreeMap::new();
-        let mut no_text = 0;
         let mut reacts: BTreeMap<LetterId, BTreeMap<String, BTreeSet<IdentityId>>> =
             BTreeMap::new();
         for l in t.newer.values() {
@@ -2110,9 +2443,6 @@ impl MemberCore {
             let l = k.letter();
             let same = numbers.entry(l.device).or_default();
             *same.entry(l.n).or_default() += 1;
-            if k.signed.is_bare() && !k.deleted {
-                no_text += 1;
-            }
             if let Some(target) = l.content.target()
                 && about_it(&l.content, target)
                 && let Some(state) = self.letter_state(id, l)
@@ -2189,7 +2519,7 @@ impl MemberCore {
             messages.push(message);
         }
         // Nothing says what these follow: they are where they came in.
-        for (id, l) in &t.newer {
+        for (id, l) in t.newer.iter().filter(|(_, l)| !l.gone) {
             let at = messages.iter().rposition(|m| m.arrived <= l.arrived);
             let message = PrivateMessage::new(*id, l.author, l.arrived, l.arrived);
             messages.insert(at.map_or(0, |n| n + 1), message);
@@ -2200,14 +2530,7 @@ impl MemberCore {
         messages.truncate(end.unwrap_or(messages.len()));
         let first = messages.len().saturating_sub(page.most);
         let messages = messages.split_off(first);
-        let gaps = numbers.values().map(|n| {
-            let (first, last) = (n.keys().next(), n.keys().next_back());
-            let all = last.zip(first).map_or(0, |(b, a)| b.saturating_sub(*a));
-            all.saturating_sub(n.len() as u64 - 1)
-        });
-        let gaps = gaps.fold(0, u64::saturating_add);
-        let missing = gaps.max(absent.len() as u64).saturating_add(no_text);
-        let noticed = number(p.kv.get(&key(b"z/", &talk.0)));
+        let missing = p.missing(talk, t, &absent);
         let (me, state) = (self.identity(), self.state());
         let others = people.iter().copied().filter(|w| *w != me);
         let (here, gone): (Vec<_>, Vec<_>) = others.partition(|w| state.is_member(w));
@@ -2225,7 +2548,7 @@ impl MemberCore {
             gone,
             messages,
             earlier: first > 0,
-            missing: missing.saturating_sub(noticed).min(MANY),
+            missing: missing.min(MANY),
             unsent,
         }
     }
@@ -2235,13 +2558,9 @@ impl MemberCore {
     /// [`MemberCore::private_undelivered`] say now, or, with a conversation,
     /// what is missing there. From now on they say only what came since.
     pub fn private_noticed(&mut self, talk: Option<&Hash>) -> Result<(), CoreError> {
+        self.private_ready()?;
         let op = match talk {
-            Some(talk) => {
-                let name = key(b"z/", &talk.0);
-                let before = number(self.private.kv.get(&name));
-                let now = self.private_view_of(talk, Page::newest(0)).missing + before;
-                KvOp::Put(name, now.to_be_bytes().to_vec())
-            }
+            Some(talk) => self.private.tell_missing(talk),
             None => {
                 let p = &mut self.private;
                 p.noticed = p.losses();
@@ -2284,8 +2603,8 @@ impl MemberCore {
     pub fn private_shown(&self, id: &LetterId) -> Option<Shown> {
         let Some(k) = self.private.letters.get(id) else {
             let mut talks = self.private.talks.values();
-            let newer = talks.any(|t| t.newer.contains_key(id));
-            return newer.then_some(Shown::NeedsNewer);
+            let newer = talks.find_map(|t| t.newer.get(id));
+            return newer.filter(|l| !l.gone).map(|_| Shown::NeedsNewer);
         };
         let c = &k.letter().content;
         let shows = matches!(c, Content::Message { .. } | Content::Unknown { .. });
@@ -2302,6 +2621,7 @@ impl MemberCore {
     /// Returns what that meant for the others. Say so, and if it is or may
     /// be out, offer to take it back for everybody ([`Content::Delete`]).
     pub fn private_forget(&mut self, id: &LetterId) -> Result<Forgotten, CoreError> {
+        self.private_ready()?;
         let (now, others) = ((self.clock)(), {
             let people = self.private.letters.get(id).map(|k| &k.letter().people);
             let me = self.identity();
@@ -2311,6 +2631,13 @@ impl MemberCore {
         let p = &mut self.private;
         let would = p.would_forget(id);
         let mut ops = Vec::new();
+        let newer = p.talks.iter().find(|(_, t)| t.newer.contains_key(id));
+        if let Some(talk) = newer.map(|(talk, _)| *talk) {
+            let any = p.forget_newer(&talk, id, &mut ops);
+            let done = p.commit(ops, any);
+            self.private_or_back(done)?;
+            return Ok(Forgotten::OnlyHere);
+        }
         let (me, mut keep) = (p.me, Vec::new());
         for (of, k) in p.says(id) {
             if would != Forgotten::NeverSent && p.posts.get(of).is_some_and(|p| p.is_open(&me)) {
@@ -2372,7 +2699,7 @@ impl MemberCore {
         let held = |s| p.held.values().filter(|h| h.standing == Some(s)).count() as u64;
         let (refused, agents) = (held(Standing::Refused), held(Standing::Agent));
         let newer = p.junk.values();
-        let newer = newer.filter(|j| j.newer.is_some() && j.talk.is_none());
+        let newer = newer.filter(|j| j.newer.is_some() && j.place.is_none());
         Unreadable {
             unopened: p.news(1),
             newer: newer.count() as u64 + agents,
@@ -2423,8 +2750,8 @@ impl MemberCore {
     /// Asks the server for what waits. After every sign-in.
     pub(crate) fn collect_private(&mut self) {
         self.private.disconnected();
-        if !super::switch::is_on() {
-            return;
+        if !self.private.kv.is_open() {
+            return; // off, or closed: what waits there goes on waiting
         }
         self.private.asked = Some(self.ticks());
         self.send_mail(&MailMsg::Collect);
@@ -2441,8 +2768,21 @@ impl MemberCore {
         if !super::switch::is_on() {
             return Ok(());
         }
-        let done = self.step_private();
-        let done = self.private_or_back(done);
+        // First of all: if what is in memory isn't on the disk, not one more
+        // step may be taken with it.
+        let tick = self.ticks();
+        let waits = self.private.kv.failed() && self.private.try_at.is_some_and(|t| tick < t);
+        let done = if waits {
+            Ok(())
+        } else {
+            self.private_or_back(Ok(()))
+        };
+        let done = if done.is_ok() && self.private.kv.is_open() && !self.private.kv.failed() {
+            let done = self.step_private();
+            self.private_or_back(done)
+        } else {
+            done
+        };
         if std::mem::take(&mut self.private.changed) {
             self.emit(CoreEvent::PrivateChanged);
         }
@@ -2720,6 +3060,14 @@ impl MemberCore {
         by.community == store.community() && view.identities().names(&by.author, &by.device, &all)
     }
 
+    /// The same, and it still is, and its author is in the community. This
+    /// version can't judge a letter of a later one. So nobody who was put out
+    /// gets a line with it into a conversation.
+    fn is_theirs_now(&self, by: &By) -> bool {
+        let devices = self.store().membership().devices_of(&by.author);
+        self.state().is_member(&by.author) && devices.iter().any(|(d, _)| *d == by.device)
+    }
+
     /// Opens what came, writes it down, and only then lets the server
     /// delete it.
     fn private_in(&mut self) -> Result<(), CoreError> {
@@ -2740,16 +3088,19 @@ impl MemberCore {
             let opened = opened.and_then(|(kem, ct)| engine.open_sealed(&info, kem, ct));
             let plain = opened.as_deref().and_then(unpad);
             let read = plain.map(Signed::decode);
-            let from_member = match &read {
-                Some(Err(Unread::Newer(by))) => self.is_theirs(by),
-                _ => false,
+            let (from_member, shows) = match &read {
+                Some(Err(Unread::Newer(by))) => (self.is_theirs(by), self.is_theirs_now(by)),
+                _ => (false, false),
             };
             let p = &mut self.private;
             let letter = match read {
                 Some(Ok(l)) if l.letter().community == community => l,
                 Some(Err(Unread::Newer(by))) => {
                     let place = by.place.as_ref().filter(|p| p.people.contains(&me));
-                    if from_member && let Some(place) = place {
+                    if let Some(place) = place.filter(|_| from_member && shows) {
+                        if p.has_newer(&place.talk, &place.id) {
+                            continue;
+                        }
                         newer_ones.push((place.talk, place.id));
                     }
                     let newer = plain.filter(|_| from_member).map(|bytes| Newer {
@@ -2758,6 +3109,7 @@ impl MemberCore {
                         bytes,
                         had: &had,
                         root,
+                        shows,
                     });
                     ops.extend(p.cant_read(&id, newer));
                     continue;
@@ -2803,7 +3155,7 @@ impl MemberCore {
         self.private.commit(ops, compact)?;
         newer_ones.retain(|(talk, id)| {
             let t = self.private.talks.get(talk);
-            t.is_some_and(|t| t.newer.contains_key(id))
+            t.is_some_and(|t| t.newer.get(id).is_some_and(|l| !l.gone))
         });
         for (talk, id) in filled.into_iter().chain(newer_ones) {
             self.emit(CoreEvent::Private { talk, id });
@@ -2952,11 +3304,12 @@ impl MemberCore {
                 });
             } else if let Some(log) = log {
                 let mut others = item.people.iter().filter(|p| **p != me);
-                if !others.any(|p| self.is_person(p)) {
+                let alone = !others.any(|p| self.is_person(p));
+                if alone && !back {
                     why = Some("They aren't in this community any more.".into());
                 } else {
                     let (stops, mut left_out, lost) = self.private_stops(log, &item.people);
-                    if stops.iter().all(|s| s.whose == me) {
+                    if !alone && stops.iter().all(|s| s.whose == me) {
                         // They never signed in yet.
                         self.private.changed |= self.private.no_device.insert(n);
                         continue;
@@ -2999,7 +3352,7 @@ impl MemberCore {
                     let salt = random_bytes().map_err(|_| CoreError::NoRandomness)?;
                     let letter = letter.sign(&self.profile.device, &salt);
                     let post = Post {
-                        sent: false,
+                        sent: alone, // everybody else has it: nobody
                         day: p.day,
                         failed: None,
                         stops,
