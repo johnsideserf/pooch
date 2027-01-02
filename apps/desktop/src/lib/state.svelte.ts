@@ -180,7 +180,7 @@ export type Modal =
   | { kind: 'moderation-log' }
   | { kind: 'picture'; message: MessageRef; file: FileInfo }
   | { kind: 'closing' }
-  | { kind: 'on-close' }
+  | { kind: 'on-close'; asked: number; hosting: string[] }
   | { kind: 'start-thread'; channel: string; root: MessageRef; text: string }
   | { kind: 'assign'; thread: string }
   /** A change to your devices wasn't you: what to do. */
@@ -2036,8 +2036,9 @@ export class AppState {
         this.show({ kind: 'closing' });
         return;
       case 'ask_close':
-        // Nothing to keep running for before there is a community.
-        if (this.screen !== 'main' || !this.current) {
+        // Nothing to keep running for before there is a community, unless
+        // one is hosted that the window can't show.
+        if (!e.hosting.length && (this.screen !== 'main' || !this.current)) {
           void api.closeWindow().catch((x) => this.error(x));
           return;
         }
@@ -2045,8 +2046,11 @@ export class AppState {
         void api.setUnsent(this.unsent.length > 0).catch(() => undefined);
         // Without a tray only a host is asked, and hosting may have just
         // stopped.
-        if (!this.tray && !this.hostedNow().length) void this.closeNow();
-        else this.show({ kind: 'on-close' });
+        if (!this.tray && !e.hosting.length && !this.hostedNow().length) void this.closeNow();
+        else {
+          const asked = this.modal?.kind === 'on-close' ? this.modal.asked + 1 : 1;
+          this.show({ kind: 'on-close', asked, hosting: e.hosting });
+        }
         return;
       case 'open':
         void this.openPlace(e.place);

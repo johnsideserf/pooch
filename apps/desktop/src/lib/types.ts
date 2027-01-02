@@ -740,8 +740,9 @@ export type UiEvent =
   | { kind: 'hosting'; community: string; hosting: Hosting }
   /** Someone closes the window while files wait to be sent (spike 11). */
   | { kind: 'closing' }
-  /** Someone presses X and hasn't chosen yet what that does. */
-  | { kind: 'ask_close' }
+  /** Someone presses X and hasn't chosen yet what that does. `hosting`: the
+   * communities this computer hosts, by name, also those that aren't shown. */
+  | { kind: 'ask_close'; hosting: string[] }
   /** Someone clicked a notification (spike 13). */
   | { kind: 'open'; place: Place };
 

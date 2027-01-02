@@ -142,6 +142,52 @@ test('without an answer a host closes after eight seconds, so that logging out g
   await expect.poll(async () => (await state(page)).closed).toBe(true);
 });
 
+// A key shows that somebody is there, and not that they stay: whoever
+// pressed one and went away must not hold up a logout for good.
+test('a key gives a host more time, not all the time', async ({ page }) => {
+  await page.clock.install();
+  await openSeeded(page);
+  await pressX(page);
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(q).toBeVisible();
+  await page.keyboard.press('Tab');
+  await page.clock.runFor(50_000);
+  expect((await state(page)).closed).toBe(false);
+  await page.clock.runFor(11_000);
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
+test('logging out while the question is on screen counts its eight seconds anew', async ({ page }) => {
+  await page.clock.install();
+  await openSeeded(page);
+  await pressX(page);
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(q).toBeVisible();
+  await page.keyboard.press('Tab');
+  await page.clock.runFor(5_000);
+  await pressX(page);
+  await page.clock.runFor(7_000);
+  expect((await state(page)).closed).toBe(false);
+  await page.clock.runFor(1_500);
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
+// Its own profile is open in another program, so the window doesn't show
+// the community that it hosts.
+test('a host is asked about a community that the window does not show', async ({ page }) => {
+  await openSeeded(page);
+  await page.evaluate(async () => {
+    const m = window.__poochMock!;
+    await m.handle('stop_hosting', { community: m.order[0] });
+    m.alsoHosts = ['Book club at home'];
+  });
+  await expect(page.getByText('Not hosting right now')).toBeVisible();
+  await pressX(page);
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(q.getByText('You host Book club at home on this computer.')).toBeVisible();
+  expect((await state(page)).closed).toBe(false);
+});
+
 test('nobody answers a host with a file that was not sent: no second question holds it up', async ({ page }) => {
   await page.clock.install();
   await openSeeded(page);
@@ -185,6 +231,18 @@ test('before there is a community, X just closes', async ({ page }) => {
   await page.goto('/?fresh&tray');
   await expect(page.getByRole('heading', { name: 'Welcome to Pooch' })).toBeVisible();
   await pressX(page);
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
+test('the only community is hosted but not shown: closing still asks', async ({ page }) => {
+  await page.goto('/?fresh');
+  await expect(page.getByRole('heading', { name: 'Welcome to Pooch' })).toBeVisible();
+  await page.evaluate(() => void (window.__poochMock!.alsoHosts = ['Book club at home']));
+  await pressX(page);
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(q.getByText('You host Book club at home on this computer.')).toBeVisible();
+  expect((await state(page)).closed).toBe(false);
+  await q.getByRole('button', { name: 'Close Pooch' }).click();
   await expect.poll(async () => (await state(page)).closed).toBe(true);
 });
 

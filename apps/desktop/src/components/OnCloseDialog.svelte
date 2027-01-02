@@ -3,27 +3,37 @@
   // or close it? The answer is remembered; Settings changes it.
   // Without an icon in the tray there is no background to go to. Then only
   // a host is asked, and each time: closing takes the community offline.
-  import { onMount } from 'svelte';
   import { app } from '../lib/state.svelte';
   import Modal from './Modal.svelte';
 
-  const hosted = $derived(app.hostedNow());
+  /** `asked`: how often somebody wanted to close. `hosting`: what this
+   * computer hosts, also what the window doesn't show. */
+  let { asked, hosting }: { asked: number; hosting: string[] } = $props();
+
+  const hosted = $derived([...new Set([...app.hostedNow(), ...hosting])]);
 
   /** How long the question waits without a tray (ms). Logging out closes
    * every window in the same way, and KDE holds the logout up when one is
    * still there after 10 s. */
   const WAIT = 8000;
+  /** The same after a key was pressed: somebody was there, and may have gone
+   * since. */
+  const WITH_KEYS = 60_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const stay = () => clearTimeout(timer);
+  function wait(ms: number) {
+    clearTimeout(timer);
+    if (!app.tray) timer = setTimeout(() => void app.closeNow(true), ms);
+  }
 
-  onMount(() => {
-    if (!app.tray) timer = setTimeout(() => void app.closeNow(true), WAIT);
-    return stay;
+  // Each request to close counts anew: the next may be the logout.
+  $effect(() => {
+    void asked;
+    wait(WAIT);
+    return () => clearTimeout(timer);
   });
 </script>
 
-<!-- Somebody who uses the keyboard here is there, and may take their time. -->
-<svelte:window onkeydown={stay} />
+<svelte:window onkeydown={() => wait(WITH_KEYS)} />
 
 {#snippet warning()}
   <strong>You host {hosted.join(' and ')} on this computer.</strong> If you close Pooch, nobody can connect until you open it

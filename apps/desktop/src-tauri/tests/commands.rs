@@ -572,13 +572,17 @@ fn search_and_kept_files_over_ipc() {
     );
     ok(&w, "clear_files", json!({"community": id}));
 
-    // Closing asks while files wait to be sent, unless the window hangs.
+    // Closing asks while files wait to be sent, unless the window hangs. Two
+    // presses at once (a double click) don't show that it does.
+    let hangs = || std::thread::sleep(std::time::Duration::from_millis(2100));
     let backend = app.state::<Backend>();
     assert!(!backend.ask_before_closing());
     ok(&w, "set_unsent", json!({"unsent": true}));
     assert!(backend.ask_before_closing());
     ok(&w, "set_unsent", json!({"unsent": true}));
     assert!(backend.ask_before_closing(), "asks each time");
+    assert!(backend.ask_before_closing(), "a double click");
+    hangs();
     assert!(!backend.ask_before_closing(), "the window didn't react");
     ok(&w, "set_unsent", json!({"unsent": false}));
     assert!(!backend.ask_before_closing());
@@ -590,6 +594,8 @@ fn search_and_kept_files_over_ipc() {
     assert_eq!(backend.press_x(false), Press::Asked, "it hosts");
     ok(&w, "set_unsent", json!({"unsent": false}));
     assert_eq!(backend.press_x(false), Press::Asked, "asks each time");
+    assert_eq!(backend.press_x(false), Press::Asked, "a double click");
+    hangs();
     assert_eq!(
         backend.press_x(false),
         Press::Close,
@@ -605,6 +611,7 @@ fn search_and_kept_files_over_ipc() {
     assert_eq!(backend.press_x(true), Press::Asked);
     ok(&w, "set_unsent", json!({"unsent": false}));
     assert_eq!(backend.press_x(true), Press::Asked, "asks each time");
+    hangs();
     assert_eq!(
         backend.press_x(true),
         Press::Close,

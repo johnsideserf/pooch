@@ -87,7 +87,11 @@ pub enum UiEvent {
     /// Someone closes the window, and has to be asked first: whether to keep
     /// running in the background or, where there is no tray, whether to take
     /// the community they host offline.
-    AskClose,
+    AskClose {
+        /// What is hosted here, by name. The window may not know of it: its
+        /// own profile there can be open in another program.
+        hosting: Vec<String>,
+    },
     /// Someone clicked a notification: show what it was about (spike 13).
     Open {
         /// Where.
@@ -262,9 +266,14 @@ enum Closing {
     Free,
     /// Files in a message box that weren't sent.
     Unsent,
-    /// The window was told to ask, and hasn't said that it does.
-    Asked,
+    /// The window was told to ask, at that time, and hasn't said that it
+    /// does.
+    Asked(Instant),
 }
+
+/// A window that hasn't said for this long that it asks is taken to hang,
+/// and the next press closes it. (Less, and a double click would do.)
+const HANGS_AFTER: Duration = Duration::from_secs(2);
 
 impl std::fmt::Debug for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -366,11 +375,12 @@ impl Backend {
     /// time: a shortcut that closes windows would take the community offline
     /// without a word. Some desktops end a session with the same request to
     /// every window (KDE, Omarchy), and can't be told apart. So the window
-    /// closes by itself if nobody answers (OnCloseDialog.svelte).
+    /// closes by itself if nobody answers (OnCloseDialog.svelte), and is
+    /// closed if it doesn't react ([`crate::tray::close_if_ignored`]).
     pub fn press_x(&self, tray: bool) -> Press {
         let choice = if tray {
             crate::tray::choice(&self.prefs())
-        } else if self.hosts_something() {
+        } else if !self.hosted_now().is_empty() {
             Choice::Ask
         } else {
             Choice::Close
@@ -387,21 +397,29 @@ impl Backend {
     fn ask_with(&self, choice: bool) -> bool {
         let mut closing = self.closing();
         let ask = match *closing {
-            Closing::Asked => false,
+            Closing::Asked(at) if at.elapsed() < HANGS_AFTER => return true,
+            Closing::Asked(_) => false,
             Closing::Unsent => true,
             Closing::Free => choice,
         };
         if !ask {
             return false;
         }
-        *closing = Closing::Asked;
+        *closing = Closing::Asked(Instant::now());
         drop(closing);
         self.emit(if choice {
-            UiEvent::AskClose
+            let hosting = self.hosted_now();
+            UiEvent::AskClose { hosting }
         } else {
             UiEvent::Closing
         });
         true
+    }
+
+    /// Whether the window was told at least `wait` ago to ask, and hasn't
+    /// said that it does.
+    pub fn ignores_the_question(&self, wait: Duration) -> bool {
+        matches!(*self.closing(), Closing::Asked(at) if at.elapsed() >= wait)
     }
 
     /// The data folder.
@@ -644,10 +662,34 @@ impl Backend {
         }
     }
 
-    /// Whether this computer serves a community now, or is about to. (If the
-    /// list is in use, perhaps: the window knows, and closes if not.)
-    fn hosts_something(&self) -> bool {
-        !self.starting().is_empty() || self.hosts.try_lock().map_or(true, |h| !h.is_empty())
+    /// The communities that this computer serves now, or is about to, by
+    /// name.
+    fn hosted_now(&self) -> Vec<String> {
+        let mut ids = self.starting().clone();
+        // (The list is in use only while hosting starts or stops. If it
+        // stays so, whoever hosts here at all is asked.)
+        let mut known = false;
+        for _ in 0..20 {
+            if let Ok(hosts) = self.hosts.try_lock() {
+                ids.extend(hosts.keys().cloned());
+                known = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if known && ids.is_empty() {
+            return Vec::new();
+        }
+        let all = self.client.communities().unwrap_or_default();
+        let mut names: Vec<String> = all
+            .into_iter()
+            .filter(|c| ids.contains(&c.id) || (!known && c.hosted_here))
+            .map(|c| c.name)
+            .collect();
+        if names.is_empty() && known {
+            names.push("a community".into());
+        }
+        names
     }
 
     fn starting(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {

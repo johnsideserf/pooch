@@ -291,6 +291,8 @@ export class MockBackend {
 
   /** The next invite link is for this community (by ID), which you are in. */
   linkOf: string | null = null;
+  /** Communities hosted here that the window doesn't know of, by name. */
+  alsoHosts: string[] = [];
   /** Nobody answers while a code is being used. */
   unreachable = false;
   /** What the server says to whoever uses a code, instead of looking. */
@@ -863,8 +865,10 @@ export class MockBackend {
         await new Promise((r) => setTimeout(r, this.delay));
         const known = this.communities.get(this.linkOf ?? '');
         if (known) {
+          // Put out: the invite counts, and you are in again.
+          if (known.connection.state === 'ended') this.youAre(null, { community: known.info.id });
           // In already: the host has a new address, and there it is.
-          this.connect(known, { state: 'online' });
+          else this.connect(known, { state: 'online' });
           return this.snapshot(known);
         }
         const c = this.newCommunity('Climbing crew', false, true, yourName);
@@ -2677,10 +2681,11 @@ export class MockBackend {
 
   /** Someone presses the window's close button (as `press_x` decides). */
   closing() {
-    const hosts = [...this.communities.values()].some((c) => c.hosting.running || c.hosting.starting);
-    const choice = this.tray ? this.prefs.onClose : hosts ? undefined : 'close';
+    const shown = [...this.communities.values()].filter((c) => c.hosting.running || c.hosting.starting);
+    const hosting = [...shown.map((c) => c.info.name), ...this.alsoHosts];
+    const choice = this.tray ? this.prefs.onClose : hosting.length ? undefined : 'close';
     if (choice === 'keep') this.hidden = true;
-    else if (!choice) this.emit({ kind: 'ask_close' });
+    else if (!choice) this.emit({ kind: 'ask_close', hosting });
     else this.quit();
   }
 
