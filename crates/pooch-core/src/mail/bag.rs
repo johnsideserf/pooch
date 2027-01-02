@@ -580,9 +580,6 @@ pub struct Private {
     junk: BTreeMap<EnvelopeId, Junk>,
     /// Records that can't be read, counted at each start.
     damaged: u64,
-    /// Letters of this device of which nobody can tell any more how far they
-    /// came.
-    unsure: BTreeSet<LetterId>,
     /// What you have been told ([`MemberCore::private_noticed`]).
     noticed: [u64; 4],
     unopened: u64,
@@ -651,6 +648,16 @@ fn number(b: Option<&[u8]>) -> u64 {
 }
 
 /// How many couldn't be opened, were refused, and weren't delivered.
+/// How many days it has counted, and the date of the last.
+fn read_day(b: Option<&[u8]>) -> (u64, u64) {
+    let mut d = Dec::new(b.unwrap_or_default());
+    let mut read = || {
+        d.array_of(2)?;
+        Ok::<_, WireError>((d.u64()?, d.u64()?))
+    };
+    read().unwrap_or_default()
+}
+
 fn read_counts(b: Option<&[u8]>) -> (u64, u64, u64) {
     let mut d = Dec::new(b.unwrap_or_default());
     let mut read = || {
@@ -751,6 +758,19 @@ impl Post {
         })
     }
 
+    /// For a letter of which nobody can tell any more who has it. It can be
+    /// handed over again: who has it knows it.
+    fn forgotten(day: u64) -> Post {
+        Post {
+            sent: false,
+            day,
+            failed: Some("This device can't tell any more whether it went out.".into()),
+            stops: Vec::new(),
+            lost: Vec::new(),
+            stayed: false,
+        }
+    }
+
     fn only_mine(&self, me: &IdentityId) -> bool {
         self.stops.iter().all(|s| s.whose == *me)
     }
@@ -810,7 +830,6 @@ impl Private {
             locked_out: false,
             junk: BTreeMap::new(),
             damaged: 0,
-            unsure: BTreeSet::new(),
             noticed: [0; 4],
             unopened: 0,
             refused: 0,
@@ -859,14 +878,7 @@ impl Private {
             (p.missed, p.tally) = read().unwrap_or_default();
         }
         (p.unopened, p.refused, p.undelivered) = read_counts(p.kv.get(b"u"));
-        if let Some(b) = p.kv.get(b"d") {
-            let mut d = Dec::new(b);
-            let mut read = || {
-                d.array_of(2)?;
-                Ok::<_, WireError>((d.u64()?, d.u64()?))
-            };
-            (p.day, p.date) = read().unwrap_or_default();
-        }
+        (p.day, p.date) = read_day(p.kv.get(b"d"));
         if let Some(b) = p.kv.get(b"s") {
             let mut d = Dec::new(b);
             let mut read = || {
@@ -976,11 +988,10 @@ impl Private {
             p.know(id, l);
         }
         for (id, post) in posts {
-            let Ok(post) = post else {
+            let post = post.unwrap_or_else(|_| {
                 damaged += 1;
-                p.unsure.insert(id);
-                continue;
-            };
+                Post::forgotten(p.day)
+            });
             p.look_astray(&id, &post);
             let stayed = post.stayed && post.failed.is_some();
             p.put_post(id, post);
@@ -1188,7 +1199,7 @@ impl Private {
         });
         let unsure = |of: &LetterId| {
             let given_up = |p: &Post| !p.sent && p.failed.is_some();
-            self.unsure.contains(of) || self.posts.get(of).is_some_and(given_up)
+            self.posts.get(of).is_some_and(given_up)
         };
         if edited || all().any(unsure) {
             return Forgotten::OnItsWay { to_others: true };
@@ -1581,14 +1592,24 @@ impl Private {
             .collect();
         there.retain(|k, _| k.strip_prefix(b"p/").is_none_or(|id| letters.contains(id)));
         // A number that you used already isn't used again, as far as can be
-        // told from what is here.
+        // told from what is here. And of one of yours that is younger than
+        // what is kept of each, it was written where it was handed over. If
+        // that is lost, it doesn't pass for sent.
         let mut last: BTreeMap<Hash, u64> = BTreeMap::new();
-        for (_, v) in there.iter().filter(|(k, _)| k.starts_with(b"l/")) {
-            if let Ok(k) = Kept::decode(v)
-                && k.letter().device == *device
-            {
-                let n = last.entry(k.letter().talk).or_default();
-                *n = k.letter().n.max(*n);
+        let all = there.iter().filter_map(|(k, v)| {
+            let id = k.strip_prefix(b"l/")?;
+            Some((id.to_vec(), Kept::decode(v).ok()?))
+        });
+        let all: Vec<(Vec<u8>, Kept)> = all.collect();
+        let (day, date) = read_day(there.get(&b"d"[..]).map(|v| &v[..]));
+        let newest = all.iter().map(|(_, k)| k.arrived).max().unwrap_or(0);
+        let now = newest.max(date.saturating_mul(DAY_MS));
+        for (id, k) in all.iter().filter(|(_, k)| k.letter().device == *device) {
+            let n = last.entry(k.letter().talk).or_default();
+            *n = k.letter().n.max(*n);
+            let post = there.entry([b"p/", &id[..]].concat());
+            if k.arrived.saturating_add(LONG * DAY_MS) > now {
+                post.or_insert_with(|| Post::forgotten(day).encode());
             }
         }
         for (talk, n) in last {
@@ -2582,11 +2603,6 @@ impl MemberCore {
             return None;
         }
         let p = &self.private;
-        if p.unsure.contains(id) {
-            return Some(PrivateState::NotSent(
-                "This device can't tell any more whether it went out.".into(),
-            ));
-        }
         let Some(post) = p.posts.get(id).filter(|post| !post.sent) else {
             return Some(PrivateState::Sent);
         };
