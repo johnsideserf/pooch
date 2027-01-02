@@ -203,6 +203,8 @@ pub(crate) mod broken {
     thread_local! {
         /// The messages can't be flushed when they are opened.
         pub(crate) static FLUSH: Cell<bool> = const { Cell::new(false) };
+        /// So often files were opened.
+        pub(crate) static OPENED: Cell<u32> = const { Cell::new(0) };
         /// This part of this file can't be read.
         pub(crate) static UNREADABLE: RefCell<Option<(&'static str, Range<u64>)>> =
             const { RefCell::new(None) };
@@ -304,6 +306,8 @@ impl Vault {
         if !super::switch::is_on() {
             return Ok(Vault::closed(None));
         }
+        #[cfg(test)]
+        broken::OPENED.set(broken::OPENED.get() + 1);
         let (now, new) = (dir.join(DIR), dir.join(NEW));
         let is_new = new.try_exists().map_err(io(&new, "look for"))?;
         if is_new && !now.try_exists().map_err(io(&now, "look for"))? {
@@ -505,6 +509,11 @@ impl Vault {
     pub(crate) fn trouble(&self) -> Option<PrivateTrouble> {
         let failed = self.failed.then_some(PrivateTrouble::Disk);
         self.trouble.or(failed)
+    }
+
+    /// The number of the last transaction.
+    pub(crate) fn number(&self) -> u64 {
+        self.number
     }
 
     /// Whether there are files.

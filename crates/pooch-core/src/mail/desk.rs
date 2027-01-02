@@ -463,6 +463,12 @@ impl Desk {
                 });
                 if new || tick >= l.hello_at + AGAIN {
                     l.hello_at = tick;
+                    // Who asks again may have lost what was sent, or couldn't
+                    // save it. It doesn't wait as long as for somebody who
+                    // doesn't answer.
+                    for (_, tries) in l.sent.values_mut() {
+                        *tries = 1.min(*tries);
+                    }
                     let run = self.shelf.run();
                     self.out.push_back((from.peer, MailMsg::Hello { run }));
                 }

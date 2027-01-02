@@ -614,8 +614,6 @@ pub struct MemberCore {
     pub(crate) replacement: crate::recovery::Replacement,
     /// Private messages through the mailbox (experiment).
     pub(crate) private: crate::mail::Private,
-    /// Something went wrong with them that nobody has heard of yet.
-    private_error: Option<CoreError>,
 }
 
 /// What names looked like, and in which state of the community.
@@ -686,7 +684,6 @@ impl MemberCore {
         let mut m = MemberCore {
             replacement: crate::recovery::Replacement::open(profile.dir()),
             private: crate::mail::Private::open(profile.dir(), profile.config.identity_id()?),
-            private_error: None,
             cleanup,
             cleanup_due: false,
             rejoin: None,
@@ -1749,11 +1746,10 @@ impl Core for MemberCore {
             self.run_clean_up()?;
         }
         self.persist()?;
-        // Nobody has to wait with chat because those can't be saved.
+        // Nobody has to wait with chat because those can't be saved. What is
+        // wrong says [`MemberCore::private_trouble`].
         match self.run_private() {
-            Err(e @ (CoreError::Store(_) | CoreError::Private(_))) => {
-                self.private_error = Some(e);
-            }
+            Err(CoreError::Store(_) | CoreError::Private(_)) => {}
             done => done?,
         }
         if self.auth != self.last_auth {
@@ -1781,10 +1777,6 @@ impl Core for MemberCore {
             self.run_files(self.tick)?;
             outs.extend(self.out.drain(..));
         }
-        // Whatever is to be sent goes out first.
-        match self.private_error.take_if(|_| outs.is_empty()) {
-            Some(e) => Err(e),
-            None => Ok(outs),
-        }
+        Ok(outs)
     }
 }

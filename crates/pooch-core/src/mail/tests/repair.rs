@@ -98,3 +98,35 @@ fn a_file_that_cant_be_read_counts_as_damaged_after_a_minute() {
         assert!(there.contains(&"one".into()) || said > 0, "{there:?}");
     }
 }
+/// The disk fails for minutes. Nothing piles up, the files aren't read over
+/// and over, chat doesn't wait, and no step fails because of it. Then all is
+/// there.
+#[test]
+fn a_disk_that_fails_for_long_costs_little() {
+    for opens in [false, true] {
+        let (_d, mut c) = pack(803);
+        c.go_offline("bob2").unwrap();
+        disk(&mut c, "bob", false);
+        c.node("bob").unwrap().core.private.cant_open(!opens);
+        for n in 0..5 {
+            say(&mut c, "alice", "bob", &format!("{n}"));
+        }
+        let before = vault::broken::OPENED.get();
+        steps(&mut c, 1000);
+        let core = &mut c.node("bob").unwrap().core;
+        assert_eq!(core.private_trouble(), Some(PrivateTrouble::Disk));
+        let general = core.channel("general").unwrap();
+        core.queue(general, draft("still here")).unwrap();
+        steps(&mut c, 1000);
+        let opened = vault::broken::OPENED.get() - before;
+        assert!(opened <= 14, "{opens}: read {opened} times");
+        assert_eq!(c.nodes["bob"].core.private_unread(), 0, "{opens}");
+        let heard = c.nodes["alice"].core.view(&general).unwrap();
+        assert!(heard.messages.iter().any(|m| m.text == "still here"));
+        disk(&mut c, "bob", true);
+        c.node("bob").unwrap().core.private.cant_open(false);
+        steps(&mut c, 800);
+        assert_eq!(c.nodes["bob"].core.private_trouble(), None);
+        assert_eq!(texts(&c, "bob", "alice").len(), 5, "{opens}");
+    }
+}

@@ -639,6 +639,10 @@ pub struct Private {
     came: Came,
     /// The files can't be opened: when it is tried again.
     try_at: Option<u64>,
+    /// A write failed, and the files could be opened again. They are left
+    /// alone until then, unless somebody writes something: the number of
+    /// the last transaction was this.
+    resting: Option<(u64, u64)>,
     /// So often in a row something went wrong with the files.
     failures: u32,
     /// Since when they can be opened and not read.
@@ -876,6 +880,7 @@ impl Private {
             heard: Vec::new(),
             came: Came::new(),
             try_at: None,
+            resting: None,
             failures: 0,
             unread_since: None,
             kv,
@@ -1595,7 +1600,8 @@ impl Private {
     /// Something from the server. What can't be kept isn't confirmed, and so
     /// it waits there.
     pub(crate) fn hear(&mut self, m: MailMsg) {
-        if self.kv.is_open() {
+        // (While the disk fails nobody reads it, and it comes again.)
+        if self.kv.is_open() && !self.kv.failed() && self.resting.is_none() {
             self.heard.push(m);
         }
     }
@@ -2275,12 +2281,18 @@ impl MemberCore {
         let was = &self.private;
         p.day_at = was.day_at;
         p.changed = true;
+        p.failures = was.failures + 1;
+        // (If they couldn't be opened, it has waited already.)
+        let waited = was.try_at.is_some();
+        if p.kv.is_open() && !waited {
+            p.resting = Some((tick + rest(was.failures), p.kv.number()));
+        }
         #[cfg(test)]
         {
             p.kv.disk_full = was.kv.disk_full;
         }
         self.private = p;
-        if *self.auth() == AuthState::Ready {
+        if waited && *self.auth() == AuthState::Ready {
             self.collect_private();
         }
         done
@@ -2290,7 +2302,8 @@ impl MemberCore {
     /// there is nothing to see, or only what was there before, and every
     /// call that changes something fails and says the same.
     pub fn private_trouble(&self) -> Option<PrivateTrouble> {
-        self.private.kv.trouble()
+        let resting = self.private.resting.map(|_| PrivateTrouble::Disk);
+        self.private.kv.trouble().or(resting)
     }
 
     /// Before anything is changed: what is in memory is what is on the disk.
@@ -2820,8 +2833,23 @@ impl MemberCore {
         } else {
             self.private_or_back(Ok(()))
         };
-        let done = if done.is_ok() && self.private.kv.is_open() && !self.private.kv.failed() {
+        if let Some((until, number)) = self.private.resting
+            && (tick >= until || self.private.kv.number() > number)
+        {
+            self.private.resting = None;
+            self.private.changed = true;
+            if *self.auth() == AuthState::Ready {
+                self.collect_private();
+            }
+        }
+        let p = &self.private;
+        let works = p.kv.is_open() && !p.kv.failed() && p.resting.is_none();
+        let done = if done.is_ok() && works {
+            let number = p.kv.number();
             let done = self.step_private();
+            if done.is_ok() && self.private.kv.number() > number {
+                self.private.failures = 0;
+            }
             self.private_or_back(done)
         } else {
             done
