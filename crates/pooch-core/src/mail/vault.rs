@@ -433,7 +433,8 @@ impl Vault {
         }
         let (keys, bad_keys) = read_some(&path)?;
         let (records, bad) = read_some(&file)?;
-        let all = salvage(&records).into_iter();
+        let (all, over) = salvage(&records);
+        let all = all.into_iter();
         let all = all.filter(|(k, _)| k != b"v" && k != LAST);
         // Of a text whose record is gone the key is still there, unless it was
         // deleted.
@@ -468,6 +469,21 @@ impl Vault {
         }
         drop(v);
         step(1)?;
+        // If the keys are from an earlier day, they have some of texts that
+        // were deleted since. Those go: what is put aside stays there.
+        let gone = over.iter().filter(|(k, _)| is_text(k));
+        let gone = gone.filter(|(k, v)| text_of(&keys, k, v).is_some());
+        let gone: BTreeSet<u32> = gone.filter_map(|(_, v)| slot_of(v)).collect();
+        if !gone.is_empty() {
+            let mut options = OpenOptions::new();
+            let mut of = options.write(true).open(&path).map_err(io(&path, "open"))?;
+            for slot in gone {
+                let at = of.seek(SeekFrom::Start(place(slot)));
+                at.and_then(|_| of.write_all(&[0; KEY]))
+                    .map_err(io(&path, "write"))?;
+            }
+            of.sync_data().map_err(io(&path, "flush"))?;
+        }
         let free = |n: &u32| !dir.join(format!("{ASIDE}-{n}")).exists();
         let n = (1..).find(free).unwrap_or(1);
         let aside = dir.join(format!("{ASIDE}-{n}"));
@@ -709,7 +725,7 @@ mod tests {
         let keys = std::fs::read(d.path().join(KEYS)).unwrap();
         let old = d.path().join("old");
         std::fs::write(&old, &bytes).unwrap();
-        let then = salvage(&std::fs::read(&old).unwrap()).into_iter();
+        let then = salvage(&std::fs::read(&old).unwrap()).0.into_iter();
         let then = then.filter(|(k, _)| is_text(k));
         let then: Vec<_> = then.map(|(k, v)| text_of(&keys, &k, &v)).collect();
         assert_eq!(then, [None, Some(b"two again".to_vec())]);
@@ -1109,6 +1125,40 @@ mod tests {
             // The second time the file is one that starting anew has made.
             let there = all(&v).len();
             assert!(there > 900, "{round}: {there}");
+        }
+    }
+
+    /// The keys are from before a text was deleted. They don't stay beside
+    /// it.
+    #[test]
+    fn what_was_deleted_cant_be_read_in_what_is_put_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "a secret"), put("l/b", "two")], false)
+            .unwrap();
+        let keys = both(d.path()).1.unwrap();
+        v.commit(vec![Op::Delete(b"l/a".to_vec())], true).unwrap();
+        v.commit(vec![put("l/c", "three")], false).unwrap();
+        v.commit(vec![put("l/b", "two again")], true).unwrap();
+        drop(v);
+        let records = both(d.path()).0.unwrap();
+        std::fs::write(d.path().join(KEYS), keys).unwrap();
+        is_left_alone(d.path(), "older keys");
+        drop(Vault::start_anew(d.path(), keep).unwrap());
+        let aside = d.path().join(format!("{ASIDE}-1"));
+        let keys = std::fs::read(aside.join("private.keys")).unwrap();
+        assert!(std::fs::read(aside.join("private.kv")).unwrap() == records);
+        // Whatever name and place: nothing opens the two that are gone.
+        for name in [&b"l/a"[..], b"l/b"] {
+            for at in 0..records.len() {
+                let Some(len) = records[at..].first_chunk() else {
+                    break;
+                };
+                let len = u32::from_le_bytes(*len) as usize;
+                let value = records[at + 4..].get(..len).filter(|_| len < 200);
+                let text = value.and_then(|v| text_of(&keys, name, v));
+                assert_eq!(text, None);
+            }
         }
     }
 
