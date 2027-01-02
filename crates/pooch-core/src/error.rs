@@ -194,7 +194,7 @@ impl CoreError {
             CoreError::Rejected(_) => "Run `pooch doctor`, then try again.",
             CoreError::NotReady(_) => "Wait a few seconds while connected, then try again.",
             CoreError::OldFormat(_) => {
-                "If you host this community, start a new one and invite everybody again. If not, ask its host for a new invite link."
+                "Move that folder out of the way first. If you host this community, start a new one and invite everybody again. If not, ask its host for a new invite link and join with it: `pooch join <link>`."
             }
             CoreError::Private(why) => match why {
                 PrivateTrouble::Damaged => {

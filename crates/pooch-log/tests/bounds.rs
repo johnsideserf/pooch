@@ -94,8 +94,10 @@ fn an_admins_statements_cost_little() {
 fn many_short_statements_stay_within_bounds() {
     let (mut w, owner, alice, _bob, carol, ch) = community();
     let c = w.community;
-    let servers = vec![owner.id];
-    let on = w.mem(&owner, Body::ServerList(ServerList { servers }), &[ch]);
+    let server = w.identity(90, &[ch]);
+    let joined = w.add(&owner, &server, &[server.id]);
+    let servers = vec![server.id];
+    let on = w.mem(&owner, Body::ServerList(ServerList { servers }), &[joined]);
     let msg = w.say(&carol, ch, "hi", &[], &[on]);
     // The server's own: one that waits for an entry nobody has yet.
     let body = Body::Message(Message {
@@ -104,15 +106,15 @@ fn many_short_statements_stay_within_bounds() {
     });
     let later = w.sign(&carol.key, carol.id, ch, &body, &[msg], &[on], None, None);
     let row = |log, heads| LogHeads { log, heads };
-    let first = next(&owner, c, None, vec![row(c, vec![on]), row(ch, vec![msg])]);
+    let first = next(&server, c, None, vec![row(c, vec![on]), row(ch, vec![msg])]);
     let second = next(
-        &owner,
+        &server,
         c,
         Some(&first),
         vec![row(c, vec![on]), row(ch, vec![later.id()])],
     );
     // And one that has dropped what the first listed: a fork.
-    let bad = next(&owner, c, Some(&second), vec![row(c, vec![on])]);
+    let bad = next(&server, c, Some(&second), vec![row(c, vec![on])]);
     w.store.add_statement(first.clone());
     w.store.add_statement(second.clone());
     let mut changes = Vec::new();
@@ -148,7 +150,7 @@ fn many_short_statements_stay_within_bounds() {
     w.store.add_statement(bad.clone());
     assert_eq!(w.store.statement_forks().len(), 1);
     // Nothing more is taken of that chain.
-    let more = next(&owner, c, Some(&bad), vec![row(c, vec![on])]);
+    let more = next(&server, c, Some(&bad), vec![row(c, vec![on])]);
     let before = w.store.statement_ids();
     w.store.add_statement(more.clone());
     assert!(!w.store.has_statement(&more.id()));
@@ -160,11 +162,12 @@ fn many_short_statements_stay_within_bounds() {
 /// of them.
 #[test]
 fn whoever_is_new_takes_the_servers_long_list() {
-    let (mut w, owner, alice, ..) = community();
+    let (mut w, owner, alice, _bob, _carol, ch) = community();
     let c = w.community;
-    let on = w.store.heads(&c);
-    let servers = vec![owner.id];
-    let on = w.mem(&owner, Body::ServerList(ServerList { servers }), &on);
+    let server = w.identity(90, &[ch]);
+    let on = w.add(&owner, &server, &[server.id]);
+    let servers = vec![server.id];
+    let on = w.mem(&owner, Body::ServerList(ServerList { servers }), &[on]);
     let list = |many: u32| {
         let one = |n| LogHeads {
             log: made_up(0, n),
@@ -178,9 +181,9 @@ fn whoever_is_new_takes_the_servers_long_list() {
         all
     };
     for (who, many, taken) in [
-        (&owner, 3_000, true),
-        (&owner, 24_000, true),
-        (&owner, 30_000, false),
+        (&server, 3_000, true),
+        (&server, 24_000, true),
+        (&server, 30_000, false),
         (&alice, 900, true),
         (&alice, 3_000, false),
     ] {

@@ -181,20 +181,23 @@ pub enum NotTaken {
     /// The removal of a device that hasn't seen what that device did: it
     /// would all fall. Whoever means it signs it again once they have. Or a
     /// ban, removal or demotion of this server by the owner that hasn't seen
-    /// what the server did.
+    /// what the server did. Or a list of servers that hasn't seen what was
+    /// said about somebody on it.
     HasntSeen,
     /// The removal of a device that isn't the person's any more.
     OutAlready,
-    /// It says whether this server is in the community, or as what, and
-    /// isn't by the community's owner. No honest app signs such a thing.
-    OnlyTheOwner,
     /// Somebody is using this person's recovery code right now
     /// ([`SyncNode::hold`]).
     Waits,
     /// It didn't count by what its author knew
     /// (`MembershipView::counted_when_signed` in `pooch-auth`). No honest app
-    /// signs such a thing.
+    /// signs such a thing. Or it says whether this server is in, and isn't by
+    /// the owner (`MembershipView::only_the_owner_may`).
     NeverCounted,
+    /// A list of servers that isn't this server alone. There is no second
+    /// server yet, so nobody honest signs one, and a list falls later with
+    /// whoever else is on it.
+    OtherServer,
     /// It raises the community's level above what this server
     /// understands. The server is updated first: it has to judge what others
     /// sign. And whoever has the owner's device can't stop every app there is
@@ -2523,6 +2526,17 @@ impl SyncNode {
     fn closed_to(&self, e: &SignedEntry) -> Option<NotTaken> {
         let f = e.entry();
         let view = self.store.membership();
+        // As long as there is one server, it takes no list but the one with
+        // itself alone on it, also while it gets its history back. A list is
+        // void as a whole if anybody on it was no member or had a rank. What
+        // anybody said about somebody else can fall months later, and then
+        // this server would be off the list, with everybody who came since.
+        if let (Some(me), Ok(Body::ServerList(l))) =
+            (&self.cfg.signer, Body::decode(f.kind, &f.body))
+            && l.servers != [me.identity]
+        {
+            return Some(NotTaken::OtherServer);
+        }
         if f.kind == Kind::IDENTITY_RECOVER {
             // It may not wait for itself, so before `held`.
             return if self.lost_something() {
@@ -2554,19 +2568,26 @@ impl SyncNode {
         let time = self.time();
         let since = self.recent.iter().filter(|(at, _)| time < at + GRACE);
         let new: BTreeSet<EntryId> = since.map(|(_, id)| *id).collect();
+        let unseen = |voided: Vec<EntryId>| {
+            (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen)
+        };
+        if f.kind == Kind::SERVER_LIST {
+            return unseen(view.voided_by_list(e));
+        }
         if f.kind != Kind::DEVICE_REMOVE {
-            // This server lets everybody in, so whether it is in, and as
-            // what, is the owner's to say and nobody else's. And with a
-            // stolen device of the owner's nobody can say it as if long
+            // This server lets everybody in. Whether it is in, and as what,
+            // is the owner's to say and nobody else's, also while it is off
+            // the list: the rules let an admin say it then, but that could
+            // fall and count again long after the server is back on. And with
+            // a stolen device of the owner's nobody can say it as if long
             // ago: that would put out everybody who came since. (Without a
             // key of its own it lets nobody in, and none of this applies.)
             let me = self.cfg.signer.as_ref()?;
             let body = Body::decode(f.kind, &f.body);
             if body.is_ok_and(|b| view.only_the_owner_may(&f.author, &b, &me.identity)) {
-                return Some(NotTaken::OnlyTheOwner);
+                return Some(NotTaken::NeverCounted);
             }
-            let voided = view.voided_by_ban_of_server(e, &me.identity, &me.key.public());
-            return (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen);
+            return unseen(view.voided_by_ban_of_server(e, &me.identity, &me.key.public()));
         }
         let heads = view.heads();
         let out = |device| !view.device_valid_at(&f.author, device, &heads);
@@ -2577,8 +2598,7 @@ impl SyncNode {
         if matches!(Body::decode(f.kind, &f.body), Ok(Body::DeviceRemove(b)) if out(&b.device)) {
             return Some(NotTaken::OutAlready);
         }
-        let voided = view.voided_by_removal(e);
-        (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen)
+        unseen(view.voided_by_removal(e))
     }
 
     /// Whether a statement of this node's own lists something that it
@@ -2680,14 +2700,14 @@ impl SyncNode {
                 return Inserted::Known;
             }
             // Can happen to an honest app that was put out this moment. (Not
-            // the last two, but it isn't cut off for those either: what they
-            // cost is points.)
+            // the last three, but it isn't cut off for those either: what
+            // they cost is points.)
             Some(
                 NotTaken::SignerOut
                 | NotTaken::HasntSeen
                 | NotTaken::OutAlready
-                | NotTaken::OnlyTheOwner
                 | NotTaken::NeverCounted
+                | NotTaken::OtherServer
                 | NotTaken::AboveOurs,
             ) => {
                 self.turn_away(id);

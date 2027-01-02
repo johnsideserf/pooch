@@ -15,7 +15,7 @@ use pooch_log::CommunityStore;
 use pooch_store::{KvOp, KvStore};
 use pooch_wire::body::{
     Body, ChannelCreate, CommunityGenesis, CommunityKind, IdentityGenesis, KeyPackageBody,
-    MemberAdd, Role, RoleSet, ServerList,
+    MemberAdd, ServerList,
 };
 use pooch_wire::{Entry, Hash, Kind, SignedEntry};
 
@@ -110,14 +110,6 @@ fn community_of(devices: usize, channels: usize, now: u64, want: usize) -> Vec<A
         made.push((k, id));
     }
     let server = made[0].1;
-    let role = Role::Admin;
-    by_owner(
-        &mut store,
-        Body::RoleSet(RoleSet {
-            target: server,
-            role,
-        }),
-    );
     let servers = vec![server];
     by_owner(&mut store, Body::ServerList(ServerList { servers }));
     for i in 0..channels {
@@ -474,6 +466,52 @@ fn a_copy_from_before_is_enough_to_go_back() {
     assert!(split > 2 && chain.len() > split, "{split}, {}", chain.len());
     assert_eq!(ann.engine.epoch(general), Some(chain.len() as u64));
     assert_eq!(ann.engine.leaves(general), server.engine.leaves(general));
+}
+
+/// Going back applies Commits again, and takes the copy from before them
+/// again. It holds what a thief with the device could open, so it goes when
+/// the first one would have, 72 hours after that was taken.
+#[test]
+fn going_back_does_not_make_a_copy_younger() {
+    const HOUR: u64 = 3_600_000;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = u64::try_from(now.as_millis()).unwrap();
+    let mut apps = community_of(6, 1, now, 3).into_iter();
+    let mut next = || apps.next().unwrap();
+    let (mut owner, mut server, mut ann) = (next(), next(), next());
+    server.run(now);
+    for app in [&mut owner, &mut ann] {
+        app.hear_all_of(&server);
+        app.run(now + 100_000);
+    }
+    let channels = server.store.membership().state().channels;
+    let general = GroupKind::Channel(*channels.keys().next().unwrap());
+    for w in 1..=2 {
+        owner.renew(now + w * WEEK);
+        server.renew(now + w * WEEK);
+    }
+    let taken = now + 3 * WEEK;
+    ann.hear_all_of(&owner);
+    ann.run(taken);
+    ann.run(taken + 100_000);
+    let copies = ann.engine.copies(general);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    for h in 1..=71 {
+        ann.run(taken + h * HOUR);
+    }
+    assert_eq!(ann.engine.copies(general), copies, "nobody has decided");
+    ann.hear_all_of(&server);
+    ann.run(taken + 71 * HOUR + 100_000);
+    assert_eq!(ann.engine.chain(general), server.engine.chain(general));
+    // (And one from after the split: that Commit is applied only now.)
+    let again = ann.engine.copies(general);
+    assert!(again.starts_with(&copies), "{again:?}");
+    // (A clock that leaps isn't believed at once.)
+    for h in 73..=75 {
+        ann.run(taken + h * HOUR);
+    }
+    let left = ann.engine.copies(general);
+    assert!(!left.contains(&copies[0]), "the server decided: {left:?}");
 }
 
 /// For each device in each channel a server asks which Commit let it in, to

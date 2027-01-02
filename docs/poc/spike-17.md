@@ -373,7 +373,9 @@ is overwritten after use, as far as a program can do that. `pooch doctor`
 checks who can read the files with a code, also those of an unfinished join.
 
 **Data folders from older test versions are refused in plain words and left
-as they are.** `profile.json` has version 2 now, and nothing else in a folder
+as they are.** `profile.json` has version 5 now (version 4 came with the
+server's statements about its mailbox, version 5 when servers lost their
+rank, [spike 10](spike-10.md)), and nothing else in a folder
 is read before that is checked. Only a leftover of an unfinished join is
 deleted, as always when it can't be used.
 

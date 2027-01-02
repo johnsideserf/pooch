@@ -795,6 +795,12 @@ impl MembershipView {
         if !self.device_valid_at(author, device, &heads) {
             return Err(Reason::DeviceNotValid);
         }
+        let server = crate::rules::about_a_server(body, *author == self.owner());
+        let conflicts = &self.resolution.conflicts;
+        let listed = |who: &IdentityId| conflicts.is_listed(&self.graph, who, &self.all);
+        if let Some((_, why)) = server.filter(|(who, _)| listed(who)) {
+            return Err(why);
+        }
         let all = &self.all;
         let state = self.seen(all);
         let exists = |id: &IdentityId| self.identities.exists_in(&self.graph, id, all);

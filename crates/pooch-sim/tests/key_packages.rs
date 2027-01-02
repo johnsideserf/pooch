@@ -211,7 +211,7 @@ fn alone_with_statements_of_its_own(seed: u64, who: &str, others: &[&str]) {
     sim.partition(&[others, &[who]]).unwrap();
     days_pass(&mut sim, 50);
     sim.run(100);
-    let log = new_channel_by(&mut sim, "server", "while-away");
+    let log = new_channel_by(&mut sim, others[1], "while-away");
     sim.run(200);
     post(&mut sim, "alice", log, "you missed this");
     for _ in 0..15 {

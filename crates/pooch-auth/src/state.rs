@@ -4,8 +4,8 @@
 //!
 //! | register             | written by                              | concurrent writes resolve by          |
 //! |----------------------|-----------------------------------------|---------------------------------------|
-//! | member `T`           | `member_add`, `role_set`, `ban`,        | most restrictive, then lowest ID      |
-//! |                      | `unban`, `member_remove` (spike 10)     |                                       |
+//! | member `T`           | `member_add`, `role_set`, `ban`,        | most restrictive, then lowest ID; a   |
+//! |                      | `unban`, `member_remove` (spike 10)     | server's `member_add` last of all     |
 //! | channel `C` name     | `channel_create`, `channel_set`         | last writer: highest entry ID         |
 //! | channel `C` topic    | `channel_create`, `channel_set`         | last writer: highest entry ID         |
 //! | agent `A` cert       | `agent_cert`                            | highest entry ID                      |
@@ -43,6 +43,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 use std::rc::Rc;
 
 use pooch_wire::body::{AgentCaps, AgentCert, Body, Role};
@@ -207,6 +208,8 @@ pub(crate) trait Standing {
     fn role(&self, id: &IdentityId) -> Option<Role>;
     /// True if `id` is banned.
     fn is_banned(&self, id: &IdentityId) -> bool;
+    /// True if `id` is on the server list.
+    fn is_server(&self, id: &IdentityId) -> bool;
     /// True if a ban against `id` awaits owner review.
     fn has_pending(&self, id: &IdentityId) -> bool;
     /// True for an agent that is paused or muted.
@@ -226,6 +229,9 @@ impl Standing for CommunityState {
     }
     fn is_banned(&self, id: &IdentityId) -> bool {
         CommunityState::is_banned(self, id)
+    }
+    fn is_server(&self, id: &IdentityId) -> bool {
+        self.servers.contains(id)
     }
     fn has_pending(&self, id: &IdentityId) -> bool {
         CommunityState::has_pending(self, id)
@@ -316,6 +322,11 @@ impl Registers {
         self.about.get(who)
     }
 
+    /// The entries that say which servers there are.
+    pub(crate) fn servers(&self) -> &NodeList {
+        &self.servers
+    }
+
     /// The entries that raise the community's level.
     pub(crate) fn levels(&self) -> &NodeList {
         &self.levels
@@ -341,6 +352,14 @@ pub(crate) struct Written {
     values: [BitSet; 8],
     /// Of those, the ones about somebody who was in.
     was_in: BitSet,
+    /// What a server signed to let somebody in ([`Facts::let_in`]).
+    let_in: BitSet,
+    /// Everything that let somebody in, whoever signed it.
+    enters: BitSet,
+    /// What lifted a ban.
+    lifts: BitSet,
+    /// Bans and removals, also those that wait for the owner.
+    puts_out: BitSet,
     /// What stops an agent.
     on: BitSet,
 }
@@ -361,8 +380,20 @@ impl Written {
     /// Notes that the entry at `n` takes effect.
     pub(crate) fn push(&mut self, n: usize, facts: &Facts, contested: bool) {
         if let Some(v) = value_of(facts, contested) {
-            self.values[v.restrictiveness() as usize].insert(n);
-            if !facts.was_out {
+            let lifts = v == MemberValue::NotMember && facts.removal_of.is_none();
+            if facts.let_in {
+                self.let_in.insert(n);
+            } else if lifts {
+                self.lifts.insert(n);
+            } else {
+                self.values[v.restrictiveness() as usize].insert(n);
+            }
+            if facts.enters {
+                self.enters.insert(n);
+            } else if !lifts && !matches!(v, MemberValue::Member(_)) {
+                self.puts_out.insert(n);
+            }
+            if !facts.was_out && !lifts {
                 self.was_in.insert(n);
             }
         }
@@ -424,33 +455,74 @@ enum Of {
 /// register for the last few entries that asked, to go on from there. The
 /// next entry in a line has seen one or two writes more.
 #[derive(Default)]
-pub(crate) struct Kept(RefCell<HashMap<(Of, IdentityId), Vec<KeptTop>>>);
+pub(crate) struct Kept {
+    tops: Lines<(Of, IdentityId), Rc<BitSet>>,
+    /// The same for [`Seen::only_forgiven`].
+    lifted: Lines<IdentityId, Forgiven>,
+}
 
-/// The entry that asked, and what it was told.
-type KeptTop = (usize, Rc<BitSet>);
+/// By what was asked about: the entries that asked, and what each was told.
+struct Lines<K, T>(RefCell<HashMap<K, Vec<(usize, T)>>>);
 
 /// So many lines side by side are followed.
 const LINES: usize = 8;
 
-impl Kept {
+impl<K, T> Default for Lines<K, T> {
+    fn default() -> Self {
+        Lines(RefCell::default())
+    }
+}
+
+impl<K: Eq + Hash, T> Lines<K, T> {
     /// What is known for the past of `n`, or the most that is known for one
     /// that `n` has seen.
-    fn take(&self, graph: &CausalGraph, key: (Of, IdentityId), n: usize) -> Option<KeptTop> {
+    fn take(&self, graph: &CausalGraph, key: K, n: usize) -> Option<(usize, T)> {
         let mut all = self.0.borrow_mut();
         let all = all.get_mut(&key)?;
-        let fits = |(_, (m, _)): &(usize, &KeptTop)| *m == n || graph.before(*m, n);
+        let fits = |(_, (m, _)): &(usize, &(usize, T))| *m == n || graph.before(*m, n);
         let best = all.iter().enumerate().filter(fits);
         let best = best.max_by_key(|(_, (m, _))| *m).map(|(at, _)| at)?;
         Some(all.remove(best))
     }
 
-    fn keep(&self, key: (Of, IdentityId), top: KeptTop) {
+    fn keep(&self, key: K, told: (usize, T)) {
         let mut all = self.0.borrow_mut();
         let all = all.entry(key).or_default();
         if all.len() == LINES {
             all.remove(0);
         }
-        all.push(top);
+        all.push(told);
+    }
+}
+
+/// What whoever lifted somebody's ban had seen. It only grows with what an
+/// entry has seen, so the next one in a line goes on from there.
+#[derive(Default)]
+struct Forgiven {
+    /// All of that, and those words themselves.
+    seen: BitSet,
+    /// Of what let the person in, and isn't in there, what hasn't seen every
+    /// ban and removal that is. That stays so.
+    no_return: BitSet,
+}
+
+impl Forgiven {
+    fn add(&mut self, graph: &CausalGraph, lifts: &BitSet) {
+        let mut lifts: Vec<usize> = lifts.iter().collect();
+        if self.seen.is_empty()
+            && let Some(last) = lifts.pop()
+        {
+            graph.past(last).add_to(&mut self.seen);
+            self.seen.insert(last);
+        }
+        // Only what isn't there yet is looked at. What is there has its
+        // whole past there.
+        while let Some(n) = lifts.pop() {
+            if !self.seen.contains(n) {
+                self.seen.insert(n);
+                lifts.extend(graph.parents(n));
+            }
+        }
     }
 }
 
@@ -502,7 +574,7 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
             return Top::Many(writes.latest_set(graph, self.past, counts, None).into());
         };
         let key = (of, *who);
-        let top = match kept.take(graph, key, n) {
+        let top = match kept.tops.take(graph, key, n) {
             Some((m, top)) if m == n => top,
             earlier => {
                 let own = |t: Rc<BitSet>| Rc::try_unwrap(t).unwrap_or_else(|t| (*t).clone());
@@ -510,7 +582,7 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
                 Rc::new(writes.latest_set(graph, self.past, counts, earlier))
             }
         };
-        kept.keep(key, (n, top.clone()));
+        kept.tops.keep(key, (n, top.clone()));
         Top::Many(top)
     }
 
@@ -532,10 +604,19 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
 
     /// Somebody's status, by the latest writes about them: the most
     /// restrictive one wins. (Two that say the same are the same.)
-    fn status(&self, top: &Top) -> Option<MemberStatus> {
+    fn status(&self, who: &IdentityId, top: &Top) -> Option<MemberStatus> {
         let written = self.src.written();
         let is = |v: &MemberValue| top.any(&written.values[v.restrictiveness() as usize]);
-        match VALUES.into_iter().find(is)? {
+        let value = VALUES.into_iter().find(is);
+        if value != Some(MemberValue::Banned) && self.only_forgiven(who, top) {
+            return None;
+        }
+        let Some(value) = value else {
+            // A server let them in, and nothing else says anything.
+            let in_ = top.any(&written.let_in);
+            return in_.then_some(MemberStatus::Member(Role::Member));
+        };
+        match value {
             MemberValue::Member(r) => Some(MemberStatus::Member(r)),
             // They stay, if anything says they were in: a held ban of
             // someone who was out already doesn't let them in (spike 10).
@@ -548,13 +629,86 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
         }
     }
 
+    /// Whether somebody's ban was lifted, and they haven't come back since.
+    /// If they have, and nobody who lifted one knew that (two people may
+    /// lift the same ban), it takes nothing from them, nor from who gave them
+    /// a role since: lifting a ban puts nobody out. And it lets nobody in:
+    /// a role from the same time as the ban isn't enough, nor is it that a
+    /// server lets them in as if from before the ban. They came back if that
+    /// has seen every ban and removal that whoever lifted one had seen.
+    fn only_forgiven(&self, who: &IdentityId, top: &Top) -> bool {
+        let written = self.src.written();
+        if !top.any(&written.lifts) {
+            return false;
+        }
+        let Some(writes) = self.registers.members.get(who) else {
+            return false;
+        };
+        if matches!(top, Top::Few(all) if all.len() == 1) {
+            // It has seen all the others.
+            return true;
+        }
+        let (graph, counts) = (self.graph, self.src.counts());
+        let Some(all) = writes.bits() else {
+            let here = |n: &&usize| counts.contains(**n) && self.past.has(**n);
+            let all: Vec<usize> = writes.nodes().iter().filter(here).copied().collect();
+            let of = |set: &BitSet| all.iter().copied().filter(|n| set.contains(*n)).collect();
+            let lifts: Vec<usize> = of(&written.lifts);
+            let known = |n: &usize| lifts.iter().any(|&u| graph.before(*n, u));
+            let (mut out, mut enters): (Vec<usize>, Vec<usize>) =
+                (of(&written.puts_out), of(&written.enters));
+            out.retain(known);
+            enters.retain(|a| !known(a));
+            return !enters
+                .iter()
+                .any(|&a| out.iter().all(|&o| graph.before(o, a)));
+        };
+        let here = |set: &BitSet| {
+            let mut some = all.clone();
+            some.keep_in(set);
+            some
+        };
+        let mut lifts = here(&written.lifts);
+        self.past.narrow(&mut lifts);
+        let line = self.kept.zip(self.past.node());
+        let earlier = line.and_then(|(kept, n)| kept.lifted.take(graph, *who, n));
+        let mut known = match earlier {
+            Some((m, known)) => {
+                graph.past(m).take_from(&mut lifts);
+                known
+            }
+            None => Forgiven::default(),
+        };
+        known.add(graph, &lifts);
+        let mut out = here(&written.puts_out);
+        out.keep_in(&known.seen);
+        let mut enters = here(&written.enters);
+        self.past.narrow(&mut enters);
+        enters.take_out(&known.seen);
+        enters.take_out(&known.no_return);
+        let last = out.last();
+        let back = enters.iter().find(|&a| {
+            let past = graph.past(a);
+            let after = last.is_none_or(|o| past.contains(o))
+                && past.last_of(&[&out], usize::MAX, false).is_none();
+            if !after {
+                known.no_return.insert(a);
+            }
+            after
+        });
+        if let Some((kept, n)) = line {
+            kept.lifted.keep(*who, (n, known));
+        }
+        back.is_none()
+    }
+
     /// Whose register it is, as what they stand there.
     fn member(&self, id: &IdentityId) -> Option<MemberStatus> {
         // The owner role always exists (§5.4 rule 6).
         if *id == self.owner {
             return Some(MemberStatus::Member(Role::Owner));
         }
-        self.status(&self.top(Of::Member, id))
+        self.status(id, &self.top(Of::Member, id))
     }
 
     /// Pause and mute: one that is on wins among the causally latest writes,
@@ -615,7 +769,7 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
         let regs = self.registers;
         for target in regs.members.keys() {
             let top = self.top(Of::Member, target);
-            if let Some(status) = self.status(&top) {
+            if let Some(status) = self.status(target, &top) {
                 state.members.insert(*target, status);
             }
             if self.any_held(&top) {
@@ -727,6 +881,11 @@ impl<S: Effective, P: Nodes> Standing for Seen<'_, S, P> {
 
     fn is_banned(&self, id: &IdentityId) -> bool {
         self.member(id) == Some(MemberStatus::Banned)
+    }
+
+    fn is_server(&self, id: &IdentityId) -> bool {
+        matches!(self.last_writer(Some(&self.registers.servers)),
+            Some(Effect::ServerList { servers }) if servers.contains(id))
     }
 
     fn has_pending(&self, id: &IdentityId) -> bool {

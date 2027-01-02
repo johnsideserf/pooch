@@ -55,6 +55,15 @@ pub(crate) trait LabelPolicy {
         None
     }
     fn cycle_reason(&self) -> Self::Reason;
+    /// Whether `node`, part of `circle`, is void however that comes out.
+    fn void_either_way(
+        &self,
+        _node: usize,
+        _circle: &BTreeSet<usize>,
+        _st: &Labelling<Self::Facts, Self::Reason>,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -255,7 +264,12 @@ fn break_cycles<P: LabelPolicy>(
     let edges: BTreeMap<usize, Vec<usize>> = edges.collect();
     let mut decided: Vec<(usize, Label<P::Reason>)> = Vec::new();
     for circle in bottoms(&edges) {
-        if circle.iter().all(|&y| st.facts[y].is_some()) {
+        let sure = |y: &&usize| policy.void_either_way(**y, &circle, st);
+        let sure: Vec<usize> = circle.iter().filter(sure).copied().collect();
+        if !sure.is_empty() {
+            let out = |e| (e, Label::Out(policy.cycle_reason()));
+            decided.extend(sure.into_iter().map(out));
+        } else if circle.iter().all(|&y| st.facts[y].is_some()) {
             decided.extend(circle.into_iter().map(|e| (e, Label::Contested)));
         } else {
             decided.extend(untie(policy, st, &edges, &circle));
@@ -425,11 +439,15 @@ pub(super) fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtM
                 .max()
                 .unwrap_or(Role::Member)
         };
-        let rank = rank_of(&input.entries[n].author_identity());
+        let author = input.entries[n].author_identity();
+        let rank = rank_of(&author);
         ranks[n] = rank;
         let Parsed::Checked(body) = p else {
             continue;
         };
+        if matches!(body.as_ref(), Body::MemberAdd(_)) && on_a_list(input, void, &author, n) {
+            ranks[n] = rank.max(Role::Admin);
+        }
         puts_out[n] = match body.as_ref() {
             Body::RoleSet(b) if rank_of(&b.target) <= b.role => None,
             body => rules::structural_removal(body).filter(|t| *t != input.owner),
@@ -443,6 +461,24 @@ pub(super) fn at_most(input: &ResolverInput<'_>, void: &[Option<Reason>]) -> AtM
         }
     }
     (ranks, puts_out)
+}
+
+/// Whether the owner had put `who` on the server list, in any entry before
+/// the one at `n`, whether it counts or not.
+fn on_a_list(
+    input: &ResolverInput<'_>,
+    void: &[Option<Reason>],
+    who: &IdentityId,
+    n: usize,
+) -> bool {
+    input.parsed.iter().enumerate().any(|(l, p)| {
+        let lists = matches!(p, Parsed::Checked(b)
+            if matches!(b.as_ref(), Body::ServerList(b) if b.servers.contains(who)));
+        lists
+            && void[l].is_none()
+            && input.entries[l].author_identity() == input.owner
+            && input.graph.before(l, n)
+    })
 }
 
 pub(super) fn check_device(input: &ResolverInput<'_>, n: usize) -> Result<(), Reason> {
@@ -503,18 +539,25 @@ impl<'a> Policy<'a> {
         }
     }
 
-    fn rank_yields(&self, attacker: usize, fa: &Facts, fe: &Facts) -> bool {
-        let puts_out = |f: &Facts| {
-            f.removal_of.is_some()
-                && matches!(
-                    f.effect,
-                    Effect::Member {
-                        value: MemberValue::Banned | MemberValue::NotMember,
-                        ..
-                    }
-                )
-        };
-        puts_out(fe) && (puts_out(fa) || matches!(self.body(attacker), Some(Body::MemberAdd(_))))
+    /// Whether rank decides between the one at `attacker` and an entry with
+    /// the facts `fe` that is about the same person: not if the one lets
+    /// them in, nor between two that put them out, and the word that lifts a
+    /// ban is only against bans and removals.
+    fn rank_decides(&self, attacker: usize, fe: &Facts) -> bool {
+        let puts_out = fe.removal_of.is_some()
+            && matches!(
+                fe.effect,
+                Effect::Member {
+                    value: MemberValue::Banned | MemberValue::NotMember,
+                    ..
+                }
+            );
+        match self.body(attacker) {
+            Some(Body::MemberAdd(_)) => false,
+            Some(Body::Unban(_)) => puts_out,
+            Some(Body::Ban(_) | Body::MemberRemove(_)) => !puts_out,
+            _ => true,
+        }
     }
 }
 
@@ -588,7 +631,7 @@ impl LabelPolicy for Policy<'_> {
             && fa.target == fe.target
             && fa.rank > fe.rank
             && fa.effect != fe.effect
-            && !self.rank_yields(attacker, fa, fe)
+            && self.rank_decides(attacker, fe)
         {
             return Some(Reason::Outranked(id));
         }
@@ -602,7 +645,8 @@ impl LabelPolicy for Policy<'_> {
         let rank = self.max_rank[attacker];
         let removes = self.may_put_out[attacker] == Some(fe.author);
         let same = fe.target.is_some() && rules::structural_target(body) == fe.target;
-        (fe.authority && removes && rank >= fe.rank) || (same && rank > fe.rank)
+        (fe.authority && removes && rank >= fe.rank)
+            || (same && rank > fe.rank && self.rank_decides(attacker, fe))
     }
 
     fn seniority(&self, node: usize, facts: Option<&Facts>) -> u8 {
@@ -614,6 +658,12 @@ impl LabelPolicy for Policy<'_> {
             return false;
         };
         let e = &self.input.entries[node];
+        if matches!(body, Body::MemberAdd(_))
+            && matches!(before, Body::ServerList(_))
+            && on_a_list(self.input, &self.void, &e.author_identity(), node)
+        {
+            return true;
+        }
         depends(
             body,
             &e.author_identity(),
@@ -636,6 +686,47 @@ impl LabelPolicy for Policy<'_> {
 
     fn cycle_reason(&self) -> Reason {
         Reason::AuthorityCycle
+    }
+
+    /// Protocol-outline §5.4, rule 4, word for word.
+    fn void_either_way(
+        &self,
+        e: usize,
+        circle: &BTreeSet<usize>,
+        st: &Labelling<Facts, Reason>,
+    ) -> bool {
+        let graph = self.input.graph;
+        let by = |n: usize| self.input.entries[n].author_identity();
+        if !self.body(e).is_some_and(rules::is_authority_kind) {
+            return false;
+        }
+        // Its author gave up their own rank, and whoever in the circle can
+        // void that puts them out. Each of those voids this too.
+        let rank = |n: usize| st.facts[n].as_ref().map_or(self.max_rank[n], |f| f.rank);
+        let who = by(e);
+        let gives_up = |x: &usize| {
+            by(*x) == who
+                && st.facts[*x]
+                    .as_ref()
+                    .is_some_and(|f| f.removal_of == Some(who))
+        };
+        let Some(had) = circle.iter().copied().filter(gives_up).map(rank).max() else {
+            return false;
+        };
+        circle.iter().all(|&a| {
+            let body = self.body(a).expect("it waits");
+            let puts_out = match &st.facts[a] {
+                Some(f) => f.removal_of == Some(who),
+                None => self.may_put_out[a] == Some(who),
+            } && rank(a) >= had;
+            let above = rank(a) > had
+                && !matches!(body, Body::MemberAdd(_) | Body::Unban(_))
+                && rules::structural_target(body) == Some(TargetKey::Member(who));
+            // (A role from above may turn out to be a higher one.)
+            let open = st.facts[a].is_none() && matches!(body, Body::RoleSet(_));
+            let sure = puts_out && (!open || rank(a) == had);
+            !(puts_out || above) || (sure && graph.concurrent(a, e))
+        })
     }
 }
 
@@ -791,14 +882,43 @@ pub(crate) fn fold(
     };
 
     for (target, writes) in &member_w {
-        let top = latest(graph, writes);
+        let all_top = latest(graph, writes);
+        // Lifting a ban puts nobody out: if they were let in after every ban
+        // and removal that whoever lifted one had seen, and none of those
+        // has seen that, then those words say nothing.
+        let lifts = |n: &usize| {
+            src.effective(*n).is_some_and(|(f, _)| {
+                f.removal_of.is_none()
+                    && matches!(&f.effect, Effect::Member { value, .. }
+                        if *value == MemberValue::NotMember)
+            })
+        };
+        // (Every one that counts, not only the latest.)
+        let lifted: Vec<usize> = writes.iter().copied().filter(lifts).collect();
+        let known = |n: usize| lifted.iter().any(|&u| graph.before(n, u));
+        let puts_out = |n: usize| {
+            src.effective(n).is_some_and(|(f, _)| {
+                f.removal_of.is_some()
+                    && matches!(&f.effect, Effect::Member { value, .. }
+                        if !matches!(value, MemberValue::Member(_)))
+            })
+        };
+        let back = writes.iter().any(|&a| {
+            let enters = src.effective(a).is_some_and(|(f, _)| f.enters);
+            let mut before = writes.iter().filter(|&&o| puts_out(o) && known(o));
+            enters && !known(a) && before.all(|&o| graph.before(o, a))
+        });
+        let top: Vec<usize> = all_top.into_iter().filter(|n| !back || !lifts(n)).collect();
         let winner = top
             .iter()
             .copied()
             .filter_map(|n| value_of(n).map(|v| (n, v)))
             .max_by(|(na, va), (nb, vb)| {
-                va.restrictiveness()
-                    .cmp(&vb.restrictiveness())
+                // What a server signed says the least.
+                let ranked = |n: usize| src.effective(n).is_some_and(|(f, _)| !f.let_in);
+                ranked(*na)
+                    .cmp(&ranked(*nb))
+                    .then(va.restrictiveness().cmp(&vb.restrictiveness()))
                     .then_with(|| graph.id(*nb).cmp(&graph.id(*na)))
             });
         match winner.map(|(_, v)| v) {

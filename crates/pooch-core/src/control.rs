@@ -15,8 +15,8 @@
 //! ```
 //!
 //! - `Join` proves the invite secret with a MAC over the transcript (see
-//!   `pooch-invite`); the host then signs `member_add` with its admin
-//!   device.
+//!   `pooch-invite`); the host then signs `member_add`, which it may for
+//!   being on the server list.
 //! - `DeviceAuth` signs the transcript with a device key that is valid in
 //!   the identity's chain now; agents and new devices use it too.
 //! - `Join` carries the joiner's MLS KeyPackage as a signed `key_package`
@@ -125,9 +125,13 @@ pub const CH_CONTROL: u8 = 1;
 pub const CH_FILE: u8 = 2;
 
 /// What this build understands: 1 is recovery codes (spike 17), 2 the sync
-/// messages of version 3, 4 the server's statements of version 4. An app
-/// from before 1 says no level at all.
-pub const LEVEL: u32 = 4;
+/// messages of version 3, 4 the server's statements of version 4. 5 is the
+/// server without a rank: an app from before would judge the same entries by
+/// other rules than everybody else, so it is turned away until it is updated.
+/// Whenever that happens again, this goes up with
+/// [`crate::profile::VERSION`]. An app from before level 1 says no level at
+/// all.
+pub const LEVEL: u32 = 5;
 
 /// A control message.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1088,11 +1088,12 @@ fn the_server_takes_only_the_owners_word_that_the_code_is_saved() {
 /// An app that says no level, or a lower one, can't read what is in the
 /// community, and would go on trusting devices that are out, or doesn't
 /// even understand the server (level 1: it would hang up and dial again
-/// for ever, and blame the network). It is told to update and gets nothing
-/// else.
+/// for ever, and blame the network; before level 5 a server was an admin, so
+/// it would judge the same entries by other rules). It is told to update and
+/// gets nothing else.
 #[test]
 fn an_app_that_is_too_old_is_asked_to_update() {
-    const { assert!(LEVEL > 1) };
+    assert_eq!(LEVEL, crate::profile::VERSION, "they are raised together");
     let mut t = town(1726);
     let bob = t.id("bob");
     let device = {
@@ -1105,7 +1106,9 @@ fn an_app_that_is_too_old_is_asked_to_update() {
     // Bob's old app, by hand.
     let me = PeerId([78; 32]);
     let c = &mut t.c;
-    for (level, old) in [(None, true), (Some(LEVEL - 1), true), (Some(LEVEL), false)] {
+    let levels = [None, Some(1), Some(2), Some(LEVEL - 1), Some(LEVEL)];
+    for level in levels {
+        let old = level != Some(LEVEL);
         c.host.handle(TransportEvent::PeerGone {
             peer: me,
             reason: pooch_transport::GoneReason::Closed,

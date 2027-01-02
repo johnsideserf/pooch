@@ -162,7 +162,7 @@ fn cannot(what: String, action: &'static str) -> CoreError {
 impl MemberCore {
     /// The community's own server: the identity whose device signs the
     /// server's statements to us. Not simply "whoever is on the server
-    /// list", which any admin can change.
+    /// list", which the owner can change.
     pub fn server_identity(&self) -> Option<IdentityId> {
         let key = crate::setup::statement_key(&self.profile.config.server).ok()?;
         let view = self.store().membership();
@@ -186,6 +186,13 @@ impl MemberCore {
         let Some(server) = self.server_identity() else {
             return Ok(());
         };
+        if matches!(body, Body::RoleSet(r) if r.target == server) {
+            return Err(cannot(
+                "That's the community's own server, not a person. It has no role, and needs none."
+                    .into(),
+                "Leave it as it is.",
+            ));
+        }
         if pooch_auth::puts_out_or_demotes(body, &server) {
             return Err(cannot(
                 "That's the community's own server, not a person. Without it nobody can join and messages stop.".into(),
@@ -548,22 +555,7 @@ impl MemberCore {
             ));
         }
         let store = self.store();
-        let mut events = store.membership().moderation_events();
-        // Making the server an admin is part of founding the community, not
-        // moderation. Only that: anything done to it later is listed.
-        let server = self.server_identity();
-        if events.first().is_some_and(|e| {
-            Some(e.target) == server
-                && matches!(
-                    e.action,
-                    ModAction::Role {
-                        to: Role::Admin,
-                        ..
-                    }
-                )
-        }) {
-            events.remove(0);
-        }
+        let events = store.membership().moderation_events();
         let mut lines: Vec<LogLine> = events
             .into_iter()
             .map(|e| LogLine {

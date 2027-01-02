@@ -428,8 +428,10 @@ fn the_doctor_says_that_a_community_is_from_an_older_version() {
             }
         }
         let file = to.join("profile.json");
-        let now = std::fs::read_to_string(&file).unwrap();
-        std::fs::write(&file, now.replace("\"version\": 4", "\"version\": 3")).unwrap();
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        old["version"] = (old["version"].as_u64().unwrap() - 1).into();
+        std::fs::write(&file, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
     }
     let facts = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -475,7 +477,7 @@ fn a_profile_from_another_version_is_refused_and_left_alone() {
     for dir in [&bob, &host, &owner] {
         let file = dir.join("profile.json");
         let now = std::fs::read_to_string(&file).unwrap();
-        assert!(now.contains("\"version\": 4"), "{now}");
+        assert!(now.contains("\"version\": 5"), "{now}");
         for (version, code, words) in [
             // What builds from before spike 17 wrote.
             ("1", "profile.old_format", "older test version"),
@@ -483,9 +485,12 @@ fn a_profile_from_another_version_is_refused_and_left_alone() {
             // couldn't read its own, and would never have signed again.
             ("2", "profile.old_format", "older test version"),
             ("3", "profile.old_format", "older test version"),
-            ("5", "input.cannot", "newer version"),
+            // And those in which the community's server was an admin. Its
+            // server list wouldn't count any more.
+            ("4", "profile.old_format", "older test version"),
+            ("6", "input.cannot", "newer version"),
         ] {
-            let other = now.replace("\"version\": 4", &format!("\"version\": {version}"));
+            let other = now.replace("\"version\": 5", &format!("\"version\": {version}"));
             std::fs::write(&file, other).unwrap();
             let before = all_files(d.path());
             let e = pooch_core::profile::Profile::open(dir).unwrap_err();
@@ -500,7 +505,7 @@ fn a_profile_from_another_version_is_refused_and_left_alone() {
         std::fs::write(&file, "{\"version\": 1}").unwrap();
         let e = pooch_core::profile::Profile::open(dir).unwrap_err();
         assert_eq!(e.code(), "profile.old_format", "{e}");
-        std::fs::write(&file, now.replace("\"version\": 4", "\"version\": 1")).unwrap();
+        std::fs::write(&file, now.replace("\"version\": 5", "\"version\": 4")).unwrap();
     }
     // The ways that write to a folder without opening it first.
     let before = all_files(d.path());

@@ -96,6 +96,21 @@ fn who_may_delete_other_peoples_messages_in_a_channel() {
     }
 }
 
+/// A server lets people in, but it has no rank. Whoever takes it over can't
+/// delete what people wrote.
+#[test]
+fn a_server_cant_delete_other_peoples_messages() {
+    let (mut w, owner, _alice, _bob, carol, ch) = community();
+    let server = w.identity(90, &[ch]);
+    let on = w.add(&owner, &server, &[server.id]);
+    let servers = vec![server.id];
+    let on = w.mem(&owner, Body::ServerList(ServerList { servers }), &[on]);
+    let m = w.say(&carol, ch, "hi", &[], &[on]);
+    let d = w.delete(&server, ch, m, &[m], &[on]);
+    assert!(matches!(w.status(&d), EntryStatus::Invalid(_)));
+    assert!(!w.store.channel_view(&ch).unwrap().messages[0].deleted);
+}
+
 #[test]
 fn nobody_may_delete_other_peoples_messages_in_a_dm() {
     for i in 0..5 {

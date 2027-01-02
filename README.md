@@ -81,7 +81,7 @@ Messages and files are encrypted on your device. Pooch uses MLS (RFC 9420) throu
 
 What you should know before you trust it with anything:
 
-- **Whoever runs the host can read every channel.** Their server holds the channel keys, so that newcomers can read earlier messages. It is also an admin, so a host who means harm can ban, promote and add people, or hold messages back. It can't read direct messages between other people, or write as somebody else.
+- **Whoever runs the host can read every channel.** Their server holds the channel keys, so that newcomers can read earlier messages. A host who means harm can also hold messages back, show people different things, and let in made-up people, or people who were removed, who then read along. Everybody can see in the list of people that they are in. It can't ban anybody, give or take roles, let in somebody who is banned under the same identity, read direct messages between other people, or write as somebody else.
 - **Direct messages hide what you write, and nothing else.** Every member's device, and not only the host's, gets the list of who has a direct message with whom, and the encrypted messages with their author, time and size. The app doesn't show that to others, but somebody who looks into its files or changes it can see who writes to whom and when. The same goes for channels for some people. We plan to change this for direct messages.
 - **The host sees members' IP addresses,** and members see the host's.
 - **Files on your disk aren't encrypted by Pooch.** Keys, drafts and waiting messages are ordinary files that only your user account may open. Use your system's disk encryption.

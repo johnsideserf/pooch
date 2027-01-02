@@ -8,6 +8,15 @@
 //! (protocol-outline §5.4, rule 10). Before, others waited for it, so it
 //! could still tie them into a knot. Here such entries are taken out before
 //! the old rules are asked, which are the same word for word.
+//!
+//! **And servers have rules of their own since** (§5.4, rules 11 and 12):
+//! what others say about one is void from the start, and what one signs to
+//! let somebody in weighs as much as an admin's word, but takes no role from
+//! anybody.
+//!
+//! **And letting somebody in, or back in, voids nothing since** (rule 13):
+//! a `member_add` attacks nobody, an `unban` only bans and removals, and an
+//! `unban` puts nobody out who came back without its signer's knowing.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
@@ -101,6 +110,43 @@ fn void_from_the_start(input: &ResolverInput<'_>) -> HashMap<usize, Reason> {
     let mut void: Vec<Option<Reason>> = (0..g.len())
         .map(|n| body(n).and_then(|_| check_device(input, n).err()))
         .collect();
+    // What only the owner decides: whether somebody is in, and as what, whom
+    // the owner puts on the server list, unless it was there before the list.
+    // And a server has no rank.
+    for (n, out) in void.iter_mut().enumerate() {
+        let (to, rank) = match body(n) {
+            Some(Body::MemberAdd(b)) => (b.identity, None),
+            Some(Body::MemberRemove(b)) => (b.target, None),
+            Some(Body::Ban(b)) => (b.target, None),
+            Some(Body::Unban(b)) => (b.target, None),
+            Some(Body::RoleSet(b)) => (b.target, Some(b.role)),
+            _ => continue,
+        };
+        let by_owner = |n: usize| input.entries[n].author_identity() == input.owner;
+        // ("The protection ends with a list without them": one that came
+        // after the other, and that this entry has seen.)
+        let lists = |l: usize| {
+            let theirs = by_owner(l) && check_device(input, l).is_ok();
+            match body(l) {
+                Some(Body::ServerList(b)) if theirs => Some(b.servers.contains(&to)),
+                _ => None,
+            }
+        };
+        let listed = (0..g.len()).any(|l| {
+            lists(l) == Some(true)
+                && !g.before(n, l)
+                && !(0..g.len())
+                    .any(|m| lists(m) == Some(false) && g.before(l, m) && g.before(m, n))
+        });
+        if out.is_some() || !listed {
+            continue;
+        }
+        if !by_owner(n) {
+            *out = Some(Reason::OnlyTheOwner);
+        } else if rank.is_some_and(|r| r > Role::Member) {
+            *out = Some(Reason::ServerRank);
+        }
+    }
     // By each entry, the voids that list it.
     let mut listed: BTreeMap<usize, Vec<EntryId>> = BTreeMap::new();
     for n in 0..g.len() {

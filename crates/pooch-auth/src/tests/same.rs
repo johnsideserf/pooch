@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use super::before::{Before, Tally};
 use super::props::shuffled;
+use super::servers::listing;
 use super::*;
 
 /// Numbers that look random and are the same in every run (xorshift).
@@ -118,14 +119,56 @@ fn long_history(seed: u64) -> Log {
         names,
         voids: true,
         all_kinds: true,
+        ..Mix::default()
     };
     write_history(seed, mix)
+}
+
+/// A community with a server on the list, whose key signs as much as anybody
+/// else's. It comes second among the people. With voids or without.
+pub(super) fn history_with_server(seed: u64, voids: bool) -> (Log, IdentityId) {
+    let mix = Mix {
+        voids,
+        server: true,
+        ..Mix::default()
+    };
+    let log = write_history(seed, mix);
+    let first = |e: &&SignedEntry| {
+        e.entry().kind == Kind::IDENTITY_GENESIS && e.entry().device == key(SERVER).public()
+    };
+    let id = log.entries.iter().find(first).expect("there").id();
+    (log, id)
+}
+
+/// The seed of the server's key.
+const SERVER: u8 = 42;
+
+/// [`community`] with a server instead of Bob, on the list from the start, or
+/// only after Alice was made an admin.
+fn with_server(from_the_start: bool) -> (Log, Who, Who, Who, Who, EntryId) {
+    let (mut log, owner) = Log::new();
+    let server = log.identity(SERVER, &[log.genesis()]);
+    let mut on = log.add(&owner, &server, &[server.id]);
+    if from_the_start {
+        on = log.write(&owner, listing(&[&server]), &[on]);
+    }
+    let alice = log.identity(10, &[on]);
+    let carol = log.identity(30, &[alice.id]);
+    on = log.add(&owner, &alice, &[carol.id]);
+    on = log.add(&owner, &carol, &[on]);
+    on = log.role(&owner, &alice, Role::Admin, &[on]);
+    if !from_the_start {
+        on = log.write(&owner, listing(&[&server]), &[on]);
+    }
+    (log, owner, alice, server, carol, on)
 }
 
 /// What is in a history besides.
 #[derive(Clone, Copy, Default)]
 struct Mix {
     voids: bool,
+    /// The second person is a server.
+    server: bool,
     all_kinds: bool,
     names: usize,
 }
@@ -143,7 +186,10 @@ pub(super) fn history_with_voids(seed: u64) -> Log {
 fn write_history(seed: u64, mix: Mix) -> Log {
     let mut d = Dice::new(seed);
     let taste = TASTES[d.roll(TASTES.len())];
-    let (mut log, owner, alice, bob, carol, head) = community();
+    let (mut log, owner, alice, bob, carol, head) = match mix.server {
+        true => with_server(d.roll(3) > 0),
+        false => community(),
+    };
     let dave = log.identity(40, &[head]);
     let on = log.add(&owner, &dave, &[dave.id]);
     let bot = log.identity_with(50, Some(dave.id), &[on]);
@@ -163,7 +209,8 @@ fn write_history(seed: u64, mix: Mix) -> Log {
     let mut channels = vec![log.channel(&owner, "general", &[on])];
     let start = log.entries.len() - 1;
     let people = [alice, bob, carol, dave, eve, bot, owner];
-    let seeds = [10u8, 20, 30, 40, 41, 50, 1];
+    let second = if mix.server { SERVER } else { 20 };
+    let seeds = [10u8, second, 30, 40, 41, 50, 1];
     // The key of everybody's next recovery code, and those used.
     let mut codes: Vec<Vec<u8>> = vec![Vec::new(); people.len()];
     let mut line: Vec<EntryId> = vec![channels[0]; people.len()];
@@ -205,6 +252,27 @@ fn write_history(seed: u64, mix: Mix) -> Log {
         };
         let (who, target) = (&people[a], &people[d.roll(taste.people)]);
         let len = log.entries.len();
+        if mix.server && d.roll(4) == 0 {
+            // The server lets somebody in, mostly who is out where it signs
+            // that: on top of what it has, of all there is, or as if long ago.
+            let on = match d.roll(4) {
+                0 => vec![line[1]],
+                1 | 2 => log.view().heads(),
+                _ => vec![log.entries[(len - 1 - d.roll(taste.back.min(len))).max(start)].id()],
+            };
+            let st = log.view().state_at(&on);
+            let out: Vec<&Who> = people.iter().filter(|p| !st.is_member(&p.id)).collect();
+            let who = match out.len() {
+                0 => target,
+                _ => *d.of(&out),
+            };
+            line[1] = log.add(&people[1], who, &on);
+            if d.roll(2) == 0 {
+                let to = line[1];
+                line.fill(to);
+            }
+            continue;
+        }
         if mix.all_kinds && d.roll(8) == 0 {
             // (Dave has an agent.)
             let a = if d.roll(3) > 0 { 3 } else { a };
@@ -418,6 +486,10 @@ fn write_history(seed: u64, mix: Mix) -> Log {
                 4 => Body::DmOpen(DmOpen {
                     members: vec![who.id, target.id],
                 }),
+                5 if mix.server => {
+                    let servers: Vec<&Who> = (0..1 + d.roll(2)).map(|_| d.of(&people)).collect();
+                    listing(&servers)
+                }
                 5 => Body::ServerList(ServerList { servers: some }),
                 6 | 7 => Body::ProfileSet(ProfileSet {
                     name: (*d.of(&["", "Ann", "Bo", " bad"])).to_owned(),
@@ -623,6 +695,22 @@ fn every_kind_comes_up() {
         .collect();
     assert_eq!(never, [Kind::VOID], "{kinds:?}");
     assert!(kinds[&Kind(1001)] >= 20);
+}
+
+/// The same with a server that signs whatever it likes, and lists of servers
+/// that change, with voids and without.
+#[test]
+fn every_answer_about_a_dishonest_server_is_the_same_the_slow_way() {
+    let (mut seen, mut said) = (Tally::default(), [0, 0]);
+    for seed in first_case()..first_case() + cases() {
+        let (log, _) = history_with_server(seed, seed % 2 == 0);
+        compare(&log, seed, &mut Dice::new(seed + 7), &mut seen);
+        compare_known(&log, seed, &mut said);
+    }
+    for what in ["Contested", "Outranked", "AuthorityCycle", "DeclaredVoid"] {
+        assert!(seen.often(what) >= 5, "{what}: {:?}", seen.0);
+    }
+    assert!(said.iter().all(|n| *n > 100), "{said:?}");
 }
 
 /// The same in logs that are long enough for a second piece of the past, and

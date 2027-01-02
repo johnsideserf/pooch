@@ -237,13 +237,11 @@ fn keeping_order_from_the_command_line() {
     // The community's own server stays, also by way of "undo".
     let list = t.ok("ana", &["recovery", "review", "--all"]);
     let lines: Vec<&str> = list.lines().collect();
-    for what in ["added the server", "made the server an admin"] {
-        let at = lines.iter().position(|l| l.contains(what));
-        let at = at.unwrap_or_else(|| panic!("no \"{what}\" in:\n{list}"));
-        assert!(lines[at + 1].contains("you can't undo this"), "{list}");
-        let id = lines[at].split_whitespace().next().unwrap();
-        t.refused("ana", &["recovery", "review", "--undo", id], "own server");
-    }
+    let at = lines.iter().position(|l| l.contains("added the server"));
+    let at = at.unwrap_or_else(|| panic!("nothing about the server in:\n{list}"));
+    assert!(lines[at + 1].contains("you can't undo this"), "{list}");
+    let id = lines[at].split_whitespace().next().unwrap();
+    t.refused("ana", &["recovery", "review", "--undo", id], "own server");
 
     let said = t.ok("ana", &["member", "role", "Ben", "moderator"]);
     assert!(said.contains("Ben is now a moderator."), "{said}");

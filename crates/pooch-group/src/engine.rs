@@ -1211,7 +1211,10 @@ impl Engine {
                 l.applied.truncate(from);
                 l.joined_at = l.joined_at.min(from);
                 l.pending = pending;
-                l.snapshots.retain(|i, _| *i < from);
+                // The copy itself stays until what comes next is applied,
+                // which takes another in its place, with this one's date
+                // (see [`Engine::apply`]).
+                l.snapshots.retain(|i, _| *i <= from);
             }
             None => {
                 self.groups.remove(g);
@@ -1534,12 +1537,16 @@ impl Engine {
                 .range(l.joined_at.min(e)..e)
                 .next_back()
                 .is_some_and(|(_, s)| now < s.taken_at.saturating_add(COPY_EVERY_MS));
-        if e >= l.joined_at && !covered {
+        // A copy for this very slot is from before this device went back. What
+        // takes its place (the same, but maybe with another Commit of this
+        // device's prepared) gets no more time than it had.
+        let same = l.snapshots.get(&e).map(|s| s.taken_at);
+        if e >= l.joined_at && (!covered || same.is_some()) {
             l.snapshots.insert(
                 e,
                 Snap {
                     map,
-                    taken_at: now,
+                    taken_at: same.unwrap_or(now),
                     pending,
                     saved: false,
                 },
