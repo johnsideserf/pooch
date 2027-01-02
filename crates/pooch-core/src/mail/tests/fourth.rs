@@ -313,7 +313,7 @@ fn a_disk_that_is_full_during_a_removal_loses_no_proof() {
     let dir = tempfile::tempdir().unwrap();
     let [bob, phone, alice] = [2, 18, 1].map(|n| PublicKey([n; 32]));
     let mut d = a_desk(dir.path(), &[bob, phone, alice]);
-    let id = give_piece(&mut d, phone, alice, 1, SIZES[0]);
+    let all = [1, 2, 3].map(|n| give_piece(&mut d, phone, alice, n, SIZES[0]));
     d.shelf().disk_full = true;
     were(
         &mut d,
@@ -332,8 +332,10 @@ fn a_disk_that_is_full_during_a_removal_loses_no_proof() {
     drop(d);
     let mut d = Desk::open(dir.path()).unwrap();
     assert_eq!(d.root(), Some(root), "it is on the disk");
-    let (_, way) = d.shelf().get(&alice, &id).unwrap().unwrap();
-    assert_eq!(way.unwrap().root(&id), root);
+    for id in all {
+        let (_, way) = d.shelf().get(&alice, &id).unwrap().unwrap();
+        assert_eq!(way.map(|w| w.root(&id)), Some(root));
+    }
     // If it stays full, it goes on all the same after a few seconds.
     d.root_is_stated().unwrap();
     d.all_is_stated();

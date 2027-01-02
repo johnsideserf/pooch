@@ -889,7 +889,8 @@ impl Shelf {
         };
         let n = self.record.trees + 1;
         let rest = b.left.split_off(b.left.len().min(PIECE));
-        for (to, id) in std::mem::replace(&mut b.left, rest) {
+        let mut piece = std::mem::replace(&mut b.left, rest).into_iter();
+        while let Some((to, id)) = piece.next() {
             // It may have been fetched meanwhile.
             let here = self.waiting.get(&to).is_some_and(|w| w.contains_key(&id));
             let Some(way) = b.tree.way(&id).filter(|_| here) else {
@@ -911,6 +912,7 @@ impl Shelf {
                 // The disk is full, perhaps only for a moment. As long as it
                 // is being made, it has its way from memory.
                 b.left.push((to, id));
+                b.left.extend(piece);
                 b.tries += 1;
                 self.building = Some(b);
                 return Ok(None);
