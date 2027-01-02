@@ -308,6 +308,20 @@ fn files_over_ipc_and_the_picture_scheme() {
             .filter(|e| e["code"] == "file.too_big")
     });
 
+    // The public address, after opening the ports by hand.
+    let enter = |a: serde_json::Value| json!({"community": id, "address": a});
+    for no in ["192.168.1.20", "home.example.org"] {
+        refused(&w, "set_public_address", enter(json!(no)), "input.cannot");
+    }
+    let kept = || {
+        let st = ok(&w, "hosting_status", json!({"community": id}));
+        st["hosting"]["reach"]["public_address"].clone()
+    };
+    ok(&w, "set_public_address", enter(json!("81.2.3.4")));
+    assert_eq!(kept(), "81.2.3.4");
+    ok(&w, "set_public_address", enter(json!(null)));
+    assert_eq!(kept(), json!(null));
+
     // A picture and a document.
     let png = picture();
     let (a, check) = attach(&w, id, "../my cat.png", &png);
@@ -558,23 +572,46 @@ fn search_and_kept_files_over_ipc() {
     );
     ok(&w, "clear_files", json!({"community": id}));
 
-    // Closing asks while files wait to be sent, unless the window hangs.
+    // Closing asks while files wait to be sent, unless the window hangs. Two
+    // presses at once (a double click) don't show that it does.
+    let hangs = || std::thread::sleep(std::time::Duration::from_millis(2100));
     let backend = app.state::<Backend>();
     assert!(!backend.ask_before_closing());
     ok(&w, "set_unsent", json!({"unsent": true}));
     assert!(backend.ask_before_closing());
     ok(&w, "set_unsent", json!({"unsent": true}));
     assert!(backend.ask_before_closing(), "asks each time");
+    assert!(backend.ask_before_closing(), "a double click");
+    hangs();
     assert!(!backend.ask_before_closing(), "the window didn't react");
     ok(&w, "set_unsent", json!({"unsent": false}));
     assert!(!backend.ask_before_closing());
 
-    // X, with an icon in the tray: asked until it is chosen.
+    // No icon in the tray (Linux). This used to close at once; but where the
+    // window manager closes windows with a shortcut, that took a community
+    // offline without a word. So a host is asked, each time.
     use pooch_desktop::tray::Press;
-    assert_eq!(backend.press_x(false), Press::Close, "no icon: X closes");
+    assert_eq!(backend.press_x(false), Press::Asked, "it hosts");
+    ok(&w, "set_unsent", json!({"unsent": false}));
+    assert_eq!(backend.press_x(false), Press::Asked, "asks each time");
+    assert_eq!(backend.press_x(false), Press::Asked, "a double click");
+    hangs();
+    assert_eq!(
+        backend.press_x(false),
+        Press::Close,
+        "a window that hangs can still be closed"
+    );
+    ok(&w, "set_unsent", json!({"unsent": false}));
+    ok(&w, "stop_hosting", json!({"community": id}));
+    assert_eq!(backend.press_x(false), Press::Close, "hosts nothing");
+    ok(&w, "start_hosting", json!({"community": id}));
+    ok(&w, "set_unsent", json!({"unsent": false}));
+
+    // X, with an icon in the tray: asked until it is chosen.
     assert_eq!(backend.press_x(true), Press::Asked);
     ok(&w, "set_unsent", json!({"unsent": false}));
     assert_eq!(backend.press_x(true), Press::Asked, "asks each time");
+    hangs();
     assert_eq!(
         backend.press_x(true),
         Press::Close,

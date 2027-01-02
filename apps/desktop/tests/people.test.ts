@@ -130,6 +130,8 @@ describe('doctor actions by kind (spike 7)', () => {
       'leave_test_mode',
       'ask_joiner_to_check',
       'use_backup_server',
+      'open_ports',
+      'ask_provider',
       'enable_router_mapping',
       'self_repairs',
       'ask_owner',

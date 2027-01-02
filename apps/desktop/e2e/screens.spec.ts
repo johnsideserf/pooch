@@ -579,6 +579,11 @@ for (const theme of ['dark', 'light'] as const) {
         .locator('input[type=file]')
         .setInputFiles({ name: 'Picnic plan.pdf', mimeType: '', buffer: Buffer.from('%PDF-1.7 x') });
       await expect.poll(() => page.evaluate(() => window.__poochMock!.unsent)).toBe(true);
+      // (A host is asked about that first.)
+      await page.evaluate(async () => {
+        const m = window.__poochMock!;
+        for (const community of m.order) await m.handle('stop_hosting', { community });
+      });
       await page.evaluate(() => window.__poochMock!.closing());
       await expect(page.getByRole('button', { name: 'Stay' })).toBeFocused();
       await page.mouse.move(0, 0);

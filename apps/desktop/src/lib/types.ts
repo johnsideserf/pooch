@@ -478,6 +478,8 @@ export type ActionKind =
   | 'leave_test_mode'
   | 'ask_joiner_to_check'
   | 'use_backup_server'
+  | 'open_ports'
+  | 'ask_provider'
   | 'enable_router_mapping'
   | 'self_repairs'
   | 'ask_owner'
@@ -658,6 +660,7 @@ export interface DeviceNews {
 export type ReachCase =
   | 'this_computer'
   | 'internet'
+  | 'address_entered'
   | 'router_opened'
   | 'router_partly'
   | 'double_nat'
@@ -668,6 +671,21 @@ export interface HostReach {
   case: ReachCase;
   summary: string;
   outside_can_join: boolean;
+  /** What this computer has to let in (not in test mode). */
+  ports?: HostPorts | null;
+  /** The router was asked, and nothing answered. */
+  router_silent?: boolean;
+  /** The public address the host entered, whether or not it counts now. */
+  public_address?: string | null;
+}
+
+export interface HostPorts {
+  tcp: number;
+  udp: number;
+  /** The firewall ufw is on. Whether it lets these in can't be seen. */
+  ufw: boolean;
+  /** What to type to let them through it; empty if it is off or not there. */
+  lines: string[];
 }
 
 export interface UiError {
@@ -722,8 +740,9 @@ export type UiEvent =
   | { kind: 'hosting'; community: string; hosting: Hosting }
   /** Someone closes the window while files wait to be sent (spike 11). */
   | { kind: 'closing' }
-  /** Someone presses X and hasn't chosen yet what that does. */
-  | { kind: 'ask_close' }
+  /** Someone presses X and hasn't chosen yet what that does. `hosting`: the
+   * communities this computer hosts, by name, also those that aren't shown. */
+  | { kind: 'ask_close'; hosting: string[] }
   /** Someone clicked a notification (spike 13). */
   | { kind: 'open'; place: Place };
 

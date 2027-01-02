@@ -34,7 +34,7 @@ use pooch_wire::SignedEntry;
 use crate::entries::now_ms;
 use crate::net::Session;
 use crate::profile::{ProfileConfig, ProfileKind};
-use crate::reach::{Case, LadderInput, decide, lan_ipv4, probe_mapping};
+use crate::reach::{Ask, Case, LadderInput, Router, decide, lan_ipv4};
 
 /// What to check.
 #[derive(Clone, Debug)]
@@ -175,8 +175,12 @@ fn profile_facts(
     if let Some(n) = newest_from_others(&log_path, own) {
         *newest = Some(newest.map_or(n, |m: u64| m.max(n)));
     }
+    let old = matches!(
+        crate::profile::read_config(dir),
+        Err(crate::CoreError::OldFormat(_))
+    );
     let server = match &cfg {
-        Some(c) if opts.check_server && c.kind != ProfileKind::Host => probe_server(c),
+        Some(c) if opts.check_server && !old && c.kind != ProfileKind::Host => probe_server(c),
         _ => ServerCheck::NotTried,
     };
     let host = cfg.as_ref().and_then(|c| c.host.as_ref());
@@ -191,6 +195,7 @@ fn profile_facts(
         ProfileFacts {
             label,
             dir: dir.display().to_string(),
+            old,
             config_ok: cfg.is_some(),
             keys,
             log,
@@ -245,6 +250,7 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
         newest_seen_ms: None,
         reach: None,
         mapping: None,
+        ports: None,
         tunnel_requested: opts.tunnel,
         invite_link: None,
     };
@@ -259,7 +265,9 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
             let (p, cfg) = profile_facts("the host".into(), &host_dir, opts, &mut newest);
             if let Some(c) = cfg {
                 name = c.community_name.clone();
-                host_cfg = Some(c);
+                if !p.old {
+                    host_cfg = Some(c);
+                }
             }
             profiles.push(p);
         }
@@ -290,19 +298,28 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
     if let Some(cfg) = host_cfg
         && let Some(h) = cfg.host
     {
+        let server = crate::profile::parse_hex32(&cfg.server.endpoint).unwrap_or_default();
         let loopback = h
             .bind_ip
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
         let tried = opts.port_mapping && h.port_mapping && !loopback;
-        let mapping = if tried {
-            Some(
-                probe_mapping(h.relay_port, h.quic_port, Duration::from_secs(4))
-                    .await
-                    .0,
-            )
-        } else {
-            None
+        let mapping = match lan_ipv4().filter(|_| tried) {
+            // (The same as the server asks for. If that runs, nothing
+            // changes for it, and the ports stay open.)
+            Some(here) => Some(
+                Router::ask(Ask {
+                    here,
+                    relay_port: h.relay_port,
+                    quic_port: h.quic_port,
+                    public_ports: h.public_ports,
+                    name: crate::net::router_name(&server),
+                    stand_in: None,
+                })
+                .answers(Duration::from_secs(6))
+                .await,
+            ),
+            None => tried.then(Default::default),
         };
         let report = decide(
             &LadderInput {
@@ -311,13 +328,25 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
                 mapping: mapping.clone(),
                 backup_relay: h.backup_relay.clone(),
                 tunnel_requested: opts.tunnel,
+                public_address: h.public_address,
             },
             h.relay_port,
             h.quic_port,
         );
+        if !loopback {
+            let (ufw, lines) =
+                crate::firewall::here(h.relay_port, h.quic_port, report.router_silent());
+            facts.ports = Some(pooch_doctor::Ports {
+                tcp: h.relay_port,
+                udp: h.quic_port,
+                ufw,
+                lines,
+            });
+        }
         facts.reach = Some(match report.case {
             Case::Loopback => ReachFacts::Loopback,
             Case::PublicIp(ip) => ReachFacts::PublicIp(ip.to_string()),
+            Case::Entered(ip) => ReachFacts::Entered(ip.to_string()),
             Case::Mapped {
                 external,
                 relay_mapped,

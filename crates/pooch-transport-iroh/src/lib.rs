@@ -182,6 +182,22 @@ impl DialAddr {
     }
 }
 
+/// Whether `text` is the address of a relay that may be called, when
+/// somebody else named it: a plain `http://host:port` or `https://host`. A
+/// relay's address has nothing after the host, and iroh adds its own path to
+/// whatever is there.
+pub fn is_relay_url(text: &str) -> bool {
+    text.parse::<RelayUrl>().is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.path() == "/"
+            && u.query().is_none()
+            && u.fragment().is_none()
+    })
+}
+
 /// The endpoint ID (public key) for an endpoint secret key, without
 /// binding anything.
 pub fn endpoint_id(secret_key: &[u8; 32]) -> [u8; 32] {
@@ -263,6 +279,8 @@ pub struct IrohTransport {
     events: mpsc::Receiver<TransportEvent>,
     relay_url: Option<String>,
     relay_only: bool,
+    /// The last change of our own relay ([`IrohTransport::use_relay`]).
+    relay_change: Option<JoinHandle<()>>,
     rt: tokio::runtime::Handle,
     accept_task: JoinHandle<()>,
 }
@@ -338,6 +356,7 @@ impl IrohTransport {
             events: rx,
             relay_url: cfg.relay_url,
             relay_only: cfg.relay_only,
+            relay_change: None,
             rt: tokio::runtime::Handle::current(),
             accept_task,
         })
@@ -354,6 +373,34 @@ impl IrohTransport {
         if self.relay_url.is_some() {
             self.endpoint.online().await;
         }
+    }
+
+    /// Makes `url` the endpoint's own relay, and lets go of the one it had:
+    /// otherwise it would go on knocking at an address that may be somebody
+    /// else's now.
+    pub fn use_relay(&mut self, url: &str) {
+        if self.relay_url.as_deref() == Some(url) {
+            return;
+        }
+        let Ok(new) = url.parse::<RelayUrl>() else {
+            return;
+        };
+        let old = self.relay_url.replace(url.to_string());
+        let old = old.and_then(|o| o.parse::<RelayUrl>().ok());
+        let endpoint = self.endpoint.clone();
+        let before = self.relay_change.take();
+        self.relay_change = Some(self.rt.spawn(async move {
+            // One after the other, or the first could take out what a later
+            // one put in.
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            let config = Arc::new(iroh::RelayConfig::new(new.clone(), None));
+            endpoint.insert_relay(new, config).await;
+            if let Some(old) = old {
+                endpoint.remove_relay(&old).await;
+            }
+        }));
     }
 
     /// Peers with an open connection.
@@ -675,7 +722,8 @@ impl Transport for IrohTransport {
 pub struct CommunityRelay {
     /// `None` once it is shut down.
     server: Option<iroh_relay::server::Server>,
-    url: String,
+    /// Every URL it answers to.
+    urls: Vec<String>,
     addr: SocketAddr,
     gate: Arc<Gate>,
     serving: JoinHandle<()>,
@@ -684,7 +732,7 @@ pub struct CommunityRelay {
 impl fmt::Debug for CommunityRelay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommunityRelay")
-            .field("url", &self.url)
+            .field("url", &self.url())
             .finish_non_exhaustive()
     }
 }
@@ -693,6 +741,18 @@ impl Drop for CommunityRelay {
     fn drop(&mut self) {
         self.serving.abort();
     }
+}
+
+/// The URLs a relay answers to, as it needs them.
+fn signed(urls: &[String]) -> Result<iroh_relay::server::RelayUrls, IrohError> {
+    let parsed = urls
+        .iter()
+        .map(|u| {
+            u.parse::<RelayUrl>()
+                .map_err(|e| IrohError::BadRelayUrl(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    iroh_relay::server::RelayUrls::new(parsed).map_err(|e| IrohError::BadRelayUrl(e.to_string()))
 }
 
 impl CommunityRelay {
@@ -721,43 +781,58 @@ impl CommunityRelay {
             })?;
         let addr = listener.local_addr().map_err(|e| relay_err(&e))?;
         let urls = urls(addr);
-        let url = urls
-            .first()
-            .cloned()
-            .ok_or_else(|| IrohError::BadRelayUrl("no relay URL given".into()))?;
-        let parsed = urls
-            .iter()
-            .map(|u| {
-                u.parse::<RelayUrl>()
-                    .map_err(|e| IrohError::BadRelayUrl(e.to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let inner = gate::inner_listener().map_err(|e| relay_err(&e))?;
-        let port = inner.local_addr().map_err(|e| relay_err(&e))?.port();
-        let mut relay = iroh_relay::server::RelayConfig::from_http_listener(inner)
-            .map_err(|e| relay_err(&e))?;
-        relay.relay_urls =
-            Some(iroh_relay::server::RelayUrls::new(parsed).map_err(|e| relay_err(&e))?);
+        if urls.is_empty() {
+            return Err(IrohError::BadRelayUrl("no relay URL given".into()));
+        }
         let gate = Arc::new(Gate::new(rules));
-        relay.access = Arc::new(gate::Hook(gate.clone()));
-        let mut config = iroh_relay::server::ServerConfig::default();
-        config.relay = Some(relay);
-        let server = iroh_relay::server::Server::spawn(config)
-            .await
-            .map_err(|e| relay_err(&e))?;
+        let (server, port) = Self::behind(&gate, &urls).await?;
         let serving = tokio::spawn(gate::serve(gate.clone(), listener, port));
         Ok(CommunityRelay {
             server: Some(server),
-            url,
+            urls,
             addr,
             gate,
             serving,
         })
     }
 
+    /// The relay itself, behind the gate, and its port.
+    async fn behind(
+        gate: &Arc<Gate>,
+        urls: &[String],
+    ) -> Result<(iroh_relay::server::Server, u16), IrohError> {
+        let relay_err = |e: &dyn fmt::Display| IrohError::Relay(e.to_string());
+        let inner = gate::inner_listener().map_err(|e| relay_err(&e))?;
+        let port = inner.local_addr().map_err(|e| relay_err(&e))?.port();
+        let mut relay = iroh_relay::server::RelayConfig::from_http_listener(inner)
+            .map_err(|e| relay_err(&e))?;
+        relay.relay_urls = Some(signed(urls)?);
+        relay.access = Arc::new(gate::Hook(gate.clone()));
+        let mut config = iroh_relay::server::ServerConfig::default();
+        config.relay = Some(relay);
+        let server = iroh_relay::server::Server::spawn(config)
+            .await
+            .map_err(|e| relay_err(&e))?;
+        Ok((server, port))
+    }
+
+    /// Answers to `urls` as well from now on: this computer has a new
+    /// address. (A client signs the URL it dialled, and the relay takes only
+    /// those it knows.) Nobody who is on it notices.
+    pub fn answer_to(&mut self, urls: &[String]) -> Result<(), IrohError> {
+        let new = urls.iter().filter(|u| !self.urls.contains(u));
+        let all: Vec<String> = self.urls.iter().chain(new).cloned().collect();
+        let service = self.server.as_ref().and_then(|s| s.relay_service());
+        if let Some(service) = service.filter(|_| all.len() > self.urls.len()) {
+            service.set_relay_urls(signed(&all)?);
+            self.urls = all;
+        }
+        Ok(())
+    }
+
     /// The URL members put in their relay map (it goes in invites).
     pub fn url(&self) -> &str {
-        &self.url
+        self.urls.first().map_or("", String::as_str)
     }
 
     /// The address it listens on.
@@ -806,6 +881,33 @@ mod tests {
         // An address that no computer has (it is for examples in books).
         let e = bind(2, "192.0.2.1:0".parse().unwrap()).await.err();
         assert!(matches!(e, Some(IrohError::Bind(_))), "{e:?}");
+    }
+
+    #[test]
+    fn only_a_plain_web_address_is_a_relay() {
+        for yes in [
+            "http://127.0.0.1:3340",
+            "http://192.168.1.4:3340/",
+            "https://relay.example",
+            "http://[2001:db8::1]:3340",
+        ] {
+            assert!(is_relay_url(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "x",
+            "ws://192.168.1.1",
+            "file:///etc/passwd",
+            "http://",
+            "http://u@192.168.1.1",
+            "http://u:p@192.168.1.1",
+            "http://192.168.1.1/reboot",
+            "http://192.168.1.1/?a",
+            "http://192.168.1.1/#a",
+            "192.168.1.1:3340",
+        ] {
+            assert!(!is_relay_url(no), "{no}");
+        }
     }
 
     #[test]

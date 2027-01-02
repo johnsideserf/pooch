@@ -304,9 +304,14 @@ struct HostArgs {
     /// Don't ask the router to open the way in.
     #[arg(long)]
     no_port_mapping: bool,
-    /// A member-run backup relay (from `pooch relay`).
+    /// A member-run backup relay (from `pooch relay`). Only for a new
+    /// community.
     #[arg(long)]
     backup_relay: Option<String>,
+    /// Your public IPv4 address, after you opened both ports in the router
+    /// by hand ("none" to forget it; kept for next time).
+    #[arg(long, value_name = "ADDRESS")]
+    public_address: Option<String>,
     /// Ask for a tunnel (not built yet; explains the options).
     #[arg(long)]
     tunnel: bool,
@@ -840,7 +845,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Failure> {
         community: cli.community,
         verbose: cli.verbose,
     };
-    let client = pooch_client::Client::open(Some(&ctx.data))?;
+    let client = pooch_client::Client::open(Some(&ctx.data))?.for_a_command();
     let r = run_command(ctx, client.clone(), cli.cmd).await;
     // A command that failed halfway still hangs up properly, or the next
     // one can't connect for a moment.
@@ -1187,9 +1192,40 @@ fn first_link(link: &str) {
     ui::print_qr(link);
 }
 
+/// What was asked for that an existing community can't take any more.
+fn only_for_a_new_one(a: &HostArgs) -> Vec<&'static str> {
+    [
+        (a.name.is_some(), "--name"),
+        (a.history.is_some(), "--history"),
+        (a.mode.is_some(), "--mode"),
+        (a.local, "--local"),
+        (a.backup_relay.is_some(), "--backup-relay"),
+        (a.your_name.is_some(), "--your-name"),
+        (a.relay_port != 0, "--relay-port"),
+        (a.quic_port != 0, "--quic-port"),
+    ]
+    .into_iter()
+    .filter_map(|(given, name)| given.then_some(name))
+    .collect()
+}
+
 async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
+    let public_address = match a.public_address.as_deref() {
+        None => None,
+        Some(t) if t.trim().eq_ignore_ascii_case("none") => Some(None),
+        Some(t) => Some(Some(pooch_core::reach::public_address(t)?)),
+    };
     let host_dir = match existing_host(ctx)? {
-        Some(d) => d,
+        Some(d) => {
+            let ignored = only_for_a_new_one(&a);
+            if !ignored.is_empty() {
+                println!(
+                    "Ignored: {}. This community exists already, and that can only be chosen when a community is started.",
+                    ignored.join(", ")
+                );
+            }
+            d
+        }
         None => {
             let (name, settings, owner_name) = setup_answers(&a)?;
             let bind_ip: IpAddr = if a.local {
@@ -1222,6 +1258,9 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
             port_mapping: a.no_port_mapping.then_some(false),
             tunnel_requested: a.tunnel,
             mapping_wait: None,
+            lan: None,
+            router: None,
+            public_address,
         },
     )
     .await?;
@@ -1238,9 +1277,26 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
             return Err(e);
         }
     }
-    println!("\n{}", running.reach.summary());
-    if let Some(action) = running.reach.action() {
+    println!("\n{}", running.reach.borrow().summary());
+    if let Some(action) = running.reach.borrow().action() {
         println!("  → {action}");
+    }
+    {
+        let r = running.reach.borrow();
+        if r.case != pooch_core::reach::Case::Loopback {
+            println!(
+                "People come in by two ports: {} (TCP) and {} (UDP). A firewall on this computer may keep them out.",
+                r.relay_port, r.quic_port
+            );
+            let (_, lines) =
+                pooch_core::firewall::here(r.relay_port, r.quic_port, r.router_silent());
+            if !lines.is_empty() {
+                println!("  → ufw is installed here. If people can't connect, type:");
+                for l in lines {
+                    println!("      {l}");
+                }
+            }
+        }
     }
     println!(
         "Files: up to {} each; {} of {} used.",
@@ -1330,6 +1386,9 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
                 Some(HostEvent::PutBack) => println!(
                     "This server's data was put back to an earlier state, and entries are missing. Until they are back, removals of devices and recoveries aren't fully checked, and messages aren't confirmed. The entries come from members' devices as they connect."
                 ),
+                Some(HostEvent::Moved { to }) => println!(
+                    "People now reach this community another way. {to} Whoever is connected was told. Somebody who can't connect any more needs a new link: `pooch invite`."
+                ),
                 Some(HostEvent::HistoryBack) => println!(
                     "The missing entries are back. Everything is checked again."
                 ),
@@ -1371,9 +1430,18 @@ async fn cmd_join(
     device_name: &str,
     name: Option<String>,
 ) -> Result<ExitCode, CoreError> {
-    let my_name = your_name(name.as_deref(), std::io::stdin().is_terminal())?;
+    let hex = pooch_core::net::community_of_link(link)?.to_hex();
+    let is_in = paths::me_dir(&ctx.data, &hex).join("profile.json").exists();
+    let my_name = your_name(name.as_deref(), !is_in && std::io::stdin().is_terminal())?;
     let start = Instant::now();
-    println!("Joining…");
+    println!(
+        "{}",
+        if is_in {
+            "You were in this community already. Looking for it at the link's address…"
+        } else {
+            "Joining…"
+        }
+    );
     let mut s = join(
         &ctx.data,
         link,
@@ -1383,7 +1451,9 @@ async fn cmd_join(
         CONNECT_WAIT,
     )
     .await?;
-    if let Some(n) = &my_name {
+    if let Some(n) = &my_name
+        && !s.was_in
+    {
         s.core.set_name_soon(n)?;
     }
     s.wait_synced(CONNECT_WAIT).await?;
@@ -1391,6 +1461,13 @@ async fn cmd_join(
     devices::tell_core(&s.core);
     let took = start.elapsed();
     let name = s.core.profile().config.community_name.clone();
+    if s.was_in {
+        println!(
+            "You're connected to {name}. Only the host's address was taken from the link: you're still the same member, and the invite wasn't used."
+        );
+        s.close().await;
+        return Ok(ExitCode::SUCCESS);
+    }
     println!("You're in {name}! (took {:.1} s)", took.as_secs_f64());
     let me = s.core.identity();
     println!(
@@ -1502,6 +1579,13 @@ async fn agent_add(ctx: &Ctx, name: &str, link: &str) -> Result<ExitCode, CoreEr
         CONNECT_WAIT,
     )
     .await?;
+    if agent.was_in {
+        agent.close().await;
+        println!(
+            "Agent \"{name}\" is in already, and can connect. Only the host's address was taken from the link."
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     agent.wait_synced(CONNECT_WAIT).await?;
     let agent_id = agent.core.identity();
     let mut s = ctx.session().await?;

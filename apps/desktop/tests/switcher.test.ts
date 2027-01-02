@@ -74,4 +74,16 @@ describe('plain words', () => {
     expect(connectionWords({ status: { state: 'refused', message: 'Removed.' }, name: 'Pack' }).tone).toBe('bad');
     expect(reachAction({ case: 'this_computer', summary: '', outside_can_join: false })).toMatch(/only this computer/);
   });
+
+  it("doesn't blame the router for what a firewall here may have done", () => {
+    const r = { case: 'same_network_only', summary: '', outside_can_join: false } as const;
+    expect(reachAction({ ...r, router_silent: true })).toMatch(/UPnP may be off.*firewall on this computer/);
+    expect(reachAction({ ...r, router_silent: false })).not.toMatch(/firewall/);
+  });
+
+  it('advises no backup server: the app has no place to enter one', () => {
+    for (const c of ['router_partly', 'double_nat', 'same_network_only', 'internet', 'router_opened'] as const) {
+      expect(reachAction({ case: c, summary: '', outside_can_join: false }), c).not.toMatch(/backup server/);
+    }
+  });
 });

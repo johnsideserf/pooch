@@ -481,6 +481,35 @@ impl Community {
         .await
     }
 
+    /// Looks for the community at the address in a new invite link, for
+    /// somebody who is in it: the host's address may have changed. Only the
+    /// address counts, and the known ones are kept
+    /// ([`pooch_core::member::MemberCore::look_at`]). Done once it answers.
+    pub async fn look_at(&self, link: &str) -> Result<(), ClientError> {
+        let text = link.to_string();
+        self.try_call(move |a| {
+            a.s.core.look_at(&text)?;
+            a.s.set_offline(false);
+            a.s.redial();
+            Ok(())
+        })
+        .await?;
+        let until = Instant::now() + JOIN_WAIT;
+        loop {
+            match self.connection().await? {
+                ConnectionStatus::Online | ConnectionStatus::Ended { .. } => return Ok(()),
+                _ if Instant::now() < until => {}
+                _ => {
+                    let text = link.to_string();
+                    return self
+                        .try_call(move |a| Err(a.s.not_there(&text).into()))
+                        .await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Comes back with a new invite after a removal, as the same person.
     pub async fn rejoin(&self, link: &str) -> Result<(), ClientError> {
         let link = link.to_string();

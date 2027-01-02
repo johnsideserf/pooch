@@ -6,7 +6,7 @@
 //! - [`join`] goes from an invite link to a connected [`Session`].
 //! - [`start_host`] runs the community server and its relay in a task.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use pooch_transport_iroh::{
     CommunityRelay, IrohConfig, IrohError, IrohTransport, RelayRules, endpoint_id,
 };
 use pooch_wire::{EntryId, IdentityId};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::CoreError;
 use crate::files::FileLimits;
@@ -26,11 +26,11 @@ use crate::host::{HostCore, HostEvent};
 use crate::joining::{Keep, link_scope};
 use crate::member::{AuthState, Enroll, EnrollMode, MemberCore, Welcomed};
 use crate::profile::{AgentConfig, NewKeys, Profile, parse_hash};
-use crate::reach::{LadderInput, ReachReport, decide, lan_ipv4, probe_mapping};
+use crate::reach::{Ask, Case, LadderInput, ReachReport, Router, StandIn, decide, lan_ipv4};
 use crate::recovery::{Contact, Recovery};
 use crate::relaying::RelayMembers;
 use crate::setup::{
-    create_member_profile, dial_info, local_reach, server_info_from, statement_key,
+    create_member_profile, dial_info, local_reach, relay_of, server_info_from, statement_key,
 };
 use crate::{Core, apply};
 
@@ -42,6 +42,10 @@ const ONLINE_WAIT: Duration = Duration::from_secs(5);
 /// of them in the background; under load that was seen to take more than
 /// three seconds.
 const PORT_WAIT: Duration = Duration::from_secs(12);
+/// How often a server looks whether its own address is still the same. It
+/// asks the routing table and its router's last answer; nothing is sent.
+/// (The router is asked once a minute: [`crate::reach`].)
+const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// [`apply`], and a line on standard error about what couldn't be sent. The
 /// connection goes on: the rest still works.
@@ -121,6 +125,9 @@ pub struct Session {
     net: IrohTransport,
     next_tick: tokio::time::Instant,
     offline: bool,
+    /// An invite link was used by somebody who is in already: only the
+    /// address in it counted ([`MemberCore::look_at`]).
+    pub was_in: bool,
 }
 
 impl std::fmt::Debug for Session {
@@ -135,6 +142,7 @@ impl Session {
     /// Opens a profile, connects to the server and signs in.
     pub async fn open(dir: &Path, limit: Duration) -> Result<Session, CoreError> {
         let mut s = Session::start(dir).await?;
+        s.hurry();
         let _ = tokio::time::timeout(ONLINE_WAIT, s.net.online()).await;
         s.wait(limit, "the community to let you in", |c| {
             matches!(c.auth(), AuthState::Ready | AuthState::Refused { .. })
@@ -159,13 +167,19 @@ impl Session {
         // soon as it's up.
         let net = IrohTransport::bind(IrohConfig::new(
             profile.transport_secret,
-            profile.config.server.relays.first().cloned(),
+            relay_of(&profile.config.server),
         ))
         .await
         .map_err(|e| CoreError::Network(e.to_string()))?;
         let local = net.local_peer();
         let core = MemberCore::new(profile, store, local, server, key, false)?;
         Ok(Session::from_parts(core, net))
+    }
+
+    /// For a command that is over soon: the first call goes to the server's
+    /// earlier addresses too ([`crate::places`]).
+    pub fn hurry(&mut self) {
+        self.core.call_everywhere();
     }
 
     /// Opens a profile without connecting, for as long as it is open:
@@ -190,6 +204,7 @@ impl Session {
             net,
             next_tick: tokio::time::Instant::now(),
             offline: false,
+            was_in: false,
         }
     }
 
@@ -201,6 +216,18 @@ impl Session {
         CoreError::Unreachable {
             scope: link_scope(&self.core.profile().config.server),
             detail: "the server didn't answer".into(),
+        }
+    }
+
+    /// Nobody answered at the address in `link`, nor at the known ones
+    /// ([`MemberCore::look_at`]).
+    pub fn not_there(&self, link: &str) -> CoreError {
+        let of_link = Invite::from_link(link).ok();
+        let of_link = of_link.as_ref().and_then(Invite::iroh);
+        let at = of_link.map(|d| server_info_from(d, &pooch_crypto::PublicKey([0; 32])));
+        CoreError::Unreachable {
+            scope: link_scope(at.as_ref().unwrap_or(&self.core.profile().config.server)),
+            detail: "no answer at the link's address or the known ones".into(),
         }
     }
 
@@ -244,9 +271,7 @@ impl Session {
     /// Whether the system knows a way to the server or out of this
     /// computer at all (see [`crate::reach::has_route`]).
     pub fn has_route(&self) -> bool {
-        crate::reach::has_route(&crate::setup::server_addrs(
-            &self.core.profile().config.server,
-        ))
+        crate::reach::has_route(&self.core.profile().config.all_addrs())
     }
 
     /// Waits for the next network event or tick, handles it and sends
@@ -284,6 +309,10 @@ impl Session {
         let outs = self.core.drain()?;
         if !self.offline {
             send(outs, &mut self.net);
+            // The server has moved, and said so.
+            if let Some(r) = relay_of(&self.core.profile().config.server) {
+                self.net.use_relay(&r);
+            }
         }
         Ok(())
     }
@@ -461,13 +490,13 @@ pub async fn join(
     let (keep, before) = Keep::open(data, &invite, &dial.endpoint, agent, keys.device)?;
     if dir.join("profile.json").exists() {
         keep.forget();
-        return come_back(dir, link, limit).await;
+        return come_back(dir, link, matches!(who, JoinAs::Agent { .. }), limit).await;
     }
     keys.device = keep.device();
     let start = Instant::now();
-    let mut net = bind_member(keys.transport, dial.relays.first().cloned()).await?;
-    let local = net.local_peer();
     let mut provisional = server_info_from(&dial, &pooch_crypto::PublicKey([0; 32]));
+    let mut net = bind_member(keys.transport, relay_of(&provisional)).await?;
+    let local = net.local_peer();
     let server = dial_info(&provisional)?;
     let enroll = Enroll::new(
         EnrollMode::Join { invite, agent_of },
@@ -499,29 +528,52 @@ pub fn community_of_link(link: &str) -> Result<pooch_wire::CommunityId, CoreErro
     Ok(Invite::from_link(link)?.community)
 }
 
-/// How long [`come_back`] waits to hear whether we're still in.
-const STILL_IN_WAIT: Duration = Duration::from_secs(10);
-
-/// An invite for a community this machine is in already: only of use to
-/// someone who was removed from it, who comes back as the same person
-/// (spike 10).
-async fn come_back(dir: PathBuf, link: &str, limit: Duration) -> Result<Session, CoreError> {
+/// An invite for a community this machine is in already. Somebody who was
+/// removed from it comes back as the same person (spike 10). For anybody
+/// else only the address in it counts: the host may have a new one
+/// ([`MemberCore::look_at`]).
+async fn come_back(
+    dir: PathBuf,
+    link: &str,
+    agent: bool,
+    limit: Duration,
+) -> Result<Session, CoreError> {
     let mut s = match Session::start(&dir).await {
         // Open in another program: that one is in, or says it isn't.
+        Err(CoreError::Store(pooch_store::StoreError::Locked(_))) if agent => {
+            return Err(CoreError::Cannot(
+                "You have an agent with this name here already, and it is running.".into(),
+                "For another agent, choose another name. If the host has a new address, stop the program that runs this agent, and then do this again.",
+            ));
+        }
         Err(CoreError::Store(pooch_store::StoreError::Locked(_))) => {
-            return Err(CoreError::AlreadyExists(dir));
+            return Err(CoreError::Cannot(
+                "You're already in this community, and Pooch is open on this computer.".into(),
+                "If the host has a new address, paste the link in the open Pooch: + and then \"Join with a link\".",
+            ));
         }
         other => other?,
     };
     if s.core.ended().is_none() {
-        // Perhaps it happened while we were away.
-        let _ = s
-            .wait(STILL_IN_WAIT.min(limit), "the community to answer", |c| {
+        s.core.look_at(link)?;
+        let answered = s
+            .wait(limit, "the community to answer", |c| {
                 matches!(c.auth(), AuthState::Ready | AuthState::Refused { .. })
             })
             .await;
-        if s.core.ended().is_none() {
-            return Err(CoreError::AlreadyExists(dir));
+        match (answered, s.core.auth().clone()) {
+            (_, AuthState::Ready) => {
+                s.was_in = true;
+                return Ok(s);
+            }
+            // Put out while we were away: then the invite counts.
+            _ if s.core.ended().is_some() => {}
+            (_, AuthState::Refused { code, message }) => {
+                return Err(CoreError::Refused { code, message });
+            }
+            (Err(CoreError::Timeout(_)), _) => return Err(s.not_there(link)),
+            (Err(e), _) => return Err(e),
+            (Ok(()), _) => return Err(s.not_let_in()),
         }
     }
     s.core.rejoin(link)?;
@@ -554,7 +606,7 @@ pub async fn enroll_device(
     device_name: &str,
     limit: Duration,
 ) -> Result<Session, CoreError> {
-    let mut net = bind_member(keys.transport, server.relays.first().cloned()).await?;
+    let mut net = bind_member(keys.transport, relay_of(&server)).await?;
     let local = net.local_peer();
     let dial = dial_info(&server)?;
     let enroll = Enroll::new(
@@ -644,7 +696,7 @@ async fn open_recovered(dir: &Path, limit: Duration) -> Result<Session, CoreErro
 /// again when it has to, and the clock starts again whenever the answer got
 /// further than before.
 async fn call(r: &Recovery, mut c: Contact, limit: Duration) -> Result<Contact, CoreError> {
-    let mut net = bind_member(r.transport(), r.server().relays.first().cloned()).await?;
+    let mut net = bind_member(r.transport(), relay_of(r.server())).await?;
     let what = "the community to answer";
     let ended = loop {
         let so_far = c.progress();
@@ -671,6 +723,107 @@ pub struct HostStart {
     pub tunnel_requested: bool,
     /// How long to wait for the router.
     pub mapping_wait: Option<Duration>,
+    /// This computer's address on its network, for tests that change it;
+    /// otherwise the system is asked.
+    pub lan: Option<watch::Receiver<Ipv4Addr>>,
+    /// The router to ask, for tests; otherwise the one that is there.
+    pub router: Option<StandIn>,
+    /// Keeps this public address for the community from now on
+    /// (`Some(None)`: none).
+    pub public_address: Option<Option<Ipv4Addr>>,
+}
+
+/// Where this server is, looked at again and again: a home's address
+/// changes, and so does a laptop's.
+struct Whereabouts {
+    relay_port: u16,
+    quic_port: u16,
+    loopback_only: bool,
+    ask_router: bool,
+    router: Option<Router>,
+    stand_in: Option<StandIn>,
+    public_ports: Option<(u16, u16)>,
+    /// How the router lists our ports ([`router_name`]).
+    name: String,
+    backup_relay: Option<String>,
+    tunnel_requested: bool,
+    public_address: Option<Ipv4Addr>,
+    lan: Option<watch::Receiver<Ipv4Addr>>,
+    lan_ip: Option<Ipv4Addr>,
+}
+
+impl Whereabouts {
+    fn look(&mut self) -> ReachReport {
+        let lan = match &self.lan {
+            _ if self.loopback_only => None,
+            Some(w) => Some(*w.borrow()),
+            None => lan_ipv4(),
+        };
+        // Without a network it is as good as where it was: telling nobody is
+        // better than telling them nothing.
+        if lan.is_some() && lan != self.lan_ip {
+            self.lan_ip = lan;
+            // Another network, perhaps: what the last router agreed to is
+            // about the old address.
+            self.router = lan.filter(|_| self.ask_router).map(|here| {
+                Router::ask(Ask {
+                    here,
+                    relay_port: self.relay_port,
+                    quic_port: self.quic_port,
+                    public_ports: self.public_ports,
+                    name: self.name.clone(),
+                    stand_in: self.stand_in.clone(),
+                })
+            });
+        }
+        let mapping = self.router.as_mut().map(Router::now);
+        // (Without a network there is no router to ask, and it was tried.)
+        let mapping = mapping.or_else(|| self.ask_router.then(Default::default));
+        decide(
+            &LadderInput {
+                lan_ip: self.lan_ip,
+                loopback_only: self.loopback_only,
+                mapping,
+                backup_relay: self.backup_relay.clone(),
+                tunnel_requested: self.tunnel_requested,
+                public_address: self.public_address,
+            },
+            self.relay_port,
+            self.quic_port,
+        )
+    }
+}
+
+/// How the router lists the ports of this server, for the person who looks
+/// there, and to tell our entries from those of another Pooch at home.
+pub(crate) fn router_name(server: &[u8; 32]) -> String {
+    let [a, b, c, ..] = server;
+    format!("Pooch {a:02x}{b:02x}{c:02x}")
+}
+
+/// The public ports in `reach` that the router opened for us.
+fn public_ports(reach: &ReachReport) -> Option<(u16, u16)> {
+    let m = reach.mapping.as_ref()?;
+    Some((m.tcp?.port(), m.udp?.port()))
+}
+
+/// The addresses in `reach`, as invite links hold them.
+fn dial_of(endpoint: PeerId, reach: &ReachReport, local_ip: IpAddr, ports: (u16, u16)) -> IrohDial {
+    let mut relays = reach.invite_relays.clone();
+    let mut direct = reach.invite_direct.clone();
+    if relays.is_empty() {
+        relays.push(format!("http://{}", SocketAddr::new(local_ip, ports.0)));
+    }
+    if direct.is_empty() {
+        direct.push(SocketAddr::new(local_ip, ports.1));
+    }
+    relays.truncate(crate::places::MOST_RELAYS);
+    direct.truncate(crate::places::MOST_DIRECT);
+    IrohDial {
+        endpoint: endpoint.0,
+        relays,
+        direct,
+    }
 }
 
 /// A request to a running host.
@@ -702,6 +855,13 @@ pub enum HostCmd {
         /// Where to answer.
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    /// Change the public address the host entered.
+    SetPublicAddress {
+        /// The new one, or none.
+        ip: Option<Ipv4Addr>,
+        /// Where to answer, once it counts.
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
 }
 
 /// A running host's state.
@@ -729,8 +889,8 @@ pub struct RunningHost {
     /// There are no invite links before the owner has saved their recovery
     /// code (spike 17). [`HostEvent::OwnerCodeSaved`] says when.
     pub needs_code: bool,
-    /// What the ladder found.
-    pub reach: ReachReport,
+    /// What the ladder found, and finds from now on.
+    pub reach: watch::Receiver<ReachReport>,
     /// The relay URL the host itself uses.
     pub relay_url: String,
     /// The host profile directory.
@@ -785,6 +945,19 @@ impl RunningHost {
             .map_err(|_| CoreError::Network("the host stopped".into()))?
     }
 
+    /// Changes the public address that links name and members are told, for
+    /// a host who opened both ports in the router by hand. Kept for the next
+    /// start. Check it with [`crate::reach::public_address`] first.
+    pub async fn set_public_address(&self, ip: Option<Ipv4Addr>) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(HostCmd::SetPublicAddress { ip, reply: tx })
+            .await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Network("the host stopped".into()))?
+    }
+
     /// Stops the host and waits for it to finish.
     pub async fn stop(mut self) -> Result<(), CoreError> {
         if let Some(s) = self.stop.take() {
@@ -808,6 +981,10 @@ impl RunningHost {
 /// background task.
 pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, CoreError> {
     let (mut profile, store) = Profile::open(dir)?;
+    if let (Some(ip), Some(h)) = (opts.public_address, profile.config.host.as_mut()) {
+        h.public_address = ip;
+        profile.save_config()?;
+    }
     let host = profile
         .config
         .host
@@ -826,29 +1003,30 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
     let loopback_only = bind_ip.is_loopback();
 
     // Ladder step 1: the router.
-    let want_mapping = opts.port_mapping.unwrap_or(host.port_mapping) && !loopback_only;
-    let (mapping, portmap_clients) = if want_mapping {
-        let (m, c) = probe_mapping(
-            host.relay_port,
-            host.quic_port,
-            opts.mapping_wait.unwrap_or(Duration::from_secs(5)),
-        )
-        .await;
-        (Some(m), c)
-    } else {
-        (None, Vec::new())
+    let ask_router = opts.port_mapping.unwrap_or(host.port_mapping) && !loopback_only;
+    let mut at = Whereabouts {
+        relay_port: host.relay_port,
+        quic_port: host.quic_port,
+        loopback_only,
+        ask_router,
+        router: None,
+        stand_in: opts.router,
+        public_ports: host.public_ports,
+        name: router_name(&endpoint_id(&profile.transport_secret)),
+        backup_relay: host.backup_relay.clone(),
+        tunnel_requested: opts.tunnel_requested,
+        public_address: host.public_address,
+        lan: opts.lan,
+        lan_ip: None,
     };
-    let reach = decide(
-        &LadderInput {
-            lan_ip: if loopback_only { None } else { lan_ipv4() },
-            loopback_only,
-            mapping,
-            backup_relay: host.backup_relay.clone(),
-            tunnel_requested: opts.tunnel_requested,
-        },
-        host.relay_port,
-        host.quic_port,
-    );
+    at.look();
+    // (A computer without a network may get one: then it is asked.)
+    if let Some(router) = at.router.as_mut() {
+        router
+            .answers(opts.mapping_wait.unwrap_or(Duration::from_secs(5)))
+            .await;
+    }
+    let reach = at.look();
 
     // The relay, reachable at every URL that goes in an invite plus the
     // local one the server itself uses.
@@ -867,7 +1045,7 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
     // have one for a moment, or the server that has just stopped: closing
     // takes a moment longer than `stop` waits. So each is tried for a while.
     let start = Instant::now();
-    let relay = loop {
+    let mut relay = loop {
         let urls = relay_urls.clone();
         match CommunityRelay::spawn_with_urls(relay_at, rules, |_| urls).await {
             Ok(relay) => break relay,
@@ -884,7 +1062,7 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
     // With a backup relay the server makes that its home relay, so
     // members who can only reach the backup still reach the server.
     let home_relay = match &reach.case {
-        crate::reach::Case::BackupRelay(url) => url.clone(),
+        Case::BackupRelay(url) => url.clone(),
         _ => own_url.clone(),
     };
     let start = Instant::now();
@@ -906,23 +1084,12 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
     let _ = tokio::time::timeout(ONLINE_WAIT, net.online()).await;
     let local: PeerId = net.local_peer();
 
-    let mut invite_relays = reach.invite_relays.clone();
-    let mut invite_direct = reach.invite_direct.clone();
-    if invite_relays.is_empty() {
-        invite_relays.push(own_url.clone());
-    }
-    if invite_direct.is_empty() {
-        invite_direct.push(SocketAddr::new(local_ip, host.quic_port));
-    }
-    invite_relays.truncate(4);
-    invite_direct.truncate(8);
-    let dial = IrohDial {
-        endpoint: local.0,
-        relays: invite_relays,
-        direct: invite_direct,
-    };
+    let ports = (host.relay_port, host.quic_port);
+    let dial = dial_of(local, &reach, local_ip, ports);
     if let Some(h) = profile.config.host.as_mut() {
         h.reachable_at = Some(server_info_from(&dial, &pooch_crypto::PublicKey([0; 32])));
+        at.public_ports = public_ports(&reach).or(at.public_ports);
+        h.public_ports = at.public_ports;
         profile.save_config()?;
     }
     let mut core = HostCore::new(profile, store, local, vec![TransportDial::Iroh(dial)])?;
@@ -937,8 +1104,10 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<HostCmd>(16);
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let (reach_tx, reach_rx) = watch::channel(reach);
     let task = tokio::spawn(async move {
-        let _keep_mappings = portmap_clients;
+        let mut next_look = tokio::time::Instant::now() + LOOK_EVERY;
+        let mut entered: Vec<oneshot::Sender<Result<(), CoreError>>> = Vec::new();
         let mut relay_members = RelayMembers::default();
         let mut next_tick = tokio::time::Instant::now();
         let start = Instant::now();
@@ -978,8 +1147,74 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                     Some(HostCmd::SetFileLimits { limits, reply }) => {
                         let _ = reply.send(core.set_file_limits(limits));
                     }
+                    Some(HostCmd::SetPublicAddress { ip, reply }) => {
+                        let before = std::mem::replace(&mut at.public_address, ip);
+                        match core.settings(|h| h.public_address = ip) {
+                            Ok(()) => {
+                                next_look = tokio::time::Instant::now();
+                                entered.push(reply);
+                            }
+                            Err(e) => {
+                                // A later save mustn't keep it after all.
+                                at.public_address = before;
+                                let _ = core.settings(|h| h.public_address = before);
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                    }
                     None => {}
                 },
+                _ = tokio::time::sleep_until(next_look) => {
+                    next_look = tokio::time::Instant::now() + LOOK_EVERY;
+                    let now = at.look();
+                    let moved = {
+                        let was = reach_tx.borrow();
+                        was.case != now.case
+                            || was.entered != now.entered
+                            || was.invite_relays != now.invite_relays
+                            || was.invite_direct != now.invite_direct
+                    };
+                    // A router that is still at it: better told once, and
+                    // whole, than twice.
+                    let wait = entered.is_empty()
+                        && at.router.as_mut().is_some_and(Router::may_take_longer);
+                    let silent = |r: &ReachReport| r.router_silent();
+                    let answered = silent(&reach_tx.borrow()) != silent(&now);
+                    if moved && wait {
+                        next_look = tokio::time::Instant::now() + Duration::from_secs(1);
+                    } else if moved {
+                        let ours: Vec<String> = now
+                            .invite_relays
+                            .iter()
+                            .filter(|u| !now.case_is_backup(u))
+                            .cloned()
+                            .collect();
+                        if let Err(e) = relay.answer_to(&ours) {
+                            eprintln!("pooch: {e}");
+                        }
+                        let dial = dial_of(local, &now, local_ip, ports);
+                        let info = server_info_from(&dial, &pooch_crypto::PublicKey([0; 32]));
+                        at.public_ports = public_ports(&now).or(at.public_ports);
+                        let ports = at.public_ports;
+                        // (Only for the next start and for the owner's
+                        // notes: a full disk is no reason to stop.)
+                        if let Err(e) = core.settings(|h| {
+                            h.reachable_at = Some(info);
+                            h.public_ports = ports;
+                        }) {
+                            eprintln!("pooch: {e}");
+                        }
+                        core.set_dials(vec![TransportDial::Iroh(dial)]);
+                        let _ = ev_tx.send(HostEvent::Moved { to: now.summary() });
+                        reach_tx.send_replace(now);
+                    } else if answered {
+                        // (Only what is said here about the router.)
+                        reach_tx.send_replace(now);
+                    }
+                    for reply in entered.drain(..) {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
                 _ = tokio::time::sleep_until(next_tick) => {
                     core.on_tick();
                     next_tick += TICK;
@@ -995,14 +1230,22 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
         };
         // Persist anything left before shutting down.
         let flushed = core.drain().map(|_| ());
-        net.shutdown().await;
-        relay.shutdown().await;
+        let ports_back = async {
+            if let Some(router) = at.router.take() {
+                router.close().await;
+            }
+        };
+        let quiet = async {
+            net.shutdown().await;
+            relay.shutdown().await;
+        };
+        tokio::join!(ports_back, quiet);
         result.and(flushed)
     });
     Ok(RunningHost {
         link,
         needs_code,
-        reach,
+        reach: reach_rx,
         relay_url: own_url,
         dir: dir.to_path_buf(),
         cmd: cmd_tx,

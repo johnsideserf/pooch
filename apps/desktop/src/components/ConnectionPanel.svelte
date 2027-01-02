@@ -7,12 +7,18 @@
   import { connectionWords, lastConnected } from '../lib/connection';
   import { endedWords } from '../lib/moderation';
   import { app } from '../lib/state.svelte';
-  import type { DoctorFinding, UiError } from '../lib/types';
+  import type { DoctorFinding, ReachCase, UiError } from '../lib/types';
   import FileLimitsForm from './FileLimitsForm.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
+  import PortsNote from './PortsNote.svelte';
+  import PublicAddressForm from './PublicAddressForm.svelte';
 
   let { cid }: { cid: string } = $props();
+
+  /** Where opening the ports by hand can help. (Not behind a second router
+   * at the provider.) */
+  const BY_HAND: ReachCase[] = ['same_network_only', 'router_partly'];
 
   const c = $derived(app.communities[cid]);
   /** Removed or banned (spike 10): not a fault, so nothing to check or fix. */
@@ -114,10 +120,12 @@
       <h3 id="conn-host">Hosting on this computer</h3>
       {#if c.hosting?.running}
         {#if c.hosting.reach}
-          <p class={['status', c.hosting.reach.outside_can_join ? 'ok' : 'wait']}>
+          <!-- (No colour for an address entered by hand: nobody has checked it.) -->
+          <p class={['status', c.hosting.reach.case !== 'address_entered' && (c.hosting.reach.outside_can_join ? 'ok' : 'wait')]}>
             {c.hosting.reach.summary}
           </p>
           <p class="todo">{reachAction(c.hosting.reach)}</p>
+          {#if c.hosting.reach.ports}<PortsNote ports={c.hosting.reach.ports} />{/if}
         {/if}
         <p class="hint">
           {c.online.length === 1 ? '1 device is' : `${c.online.length} devices are`} connected right now.
@@ -125,6 +133,9 @@
         <button type="button" class="btn" disabled={stopping} onclick={() => void stop()}>
           {stopping ? 'Stopping…' : 'Stop hosting'}
         </button>
+        {#if c.hosting.reach && (c.hosting.reach.public_address || BY_HAND.includes(c.hosting.reach.case))}
+          <PublicAddressForm {cid} reach={c.hosting.reach} />
+        {/if}
         {#if c.storage}<FileLimitsForm {cid} limits={c.storage.limits} used={c.storage.used} />{/if}
       {:else}
         {#if c.hosting?.starting}

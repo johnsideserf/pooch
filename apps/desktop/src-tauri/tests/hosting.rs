@@ -69,6 +69,55 @@ async fn your_own_app_connects_as_soon_as_its_server_is_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pooch_that_is_just_closing_is_waited_for_and_another_host_is_named() {
+    let data = tempfile::tempdir().unwrap();
+    let (old, _) = app(data.path());
+    let made = old.create_community("Pack", true, None).await.unwrap();
+    let id = made.community.info.id;
+
+    // Somebody hosts with the command meanwhile, for good.
+    let (new, heard) = app(data.path());
+    let e = new.start_hosting(&id).await.unwrap_err();
+    assert_eq!(
+        e.message,
+        "Another Pooch program on this computer hosts this community."
+    );
+    assert_eq!(hosting(&heard).last().unwrap().problem, Some(e));
+
+    // Closed and opened again at once: the old one needs a moment.
+    let closing = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        old.shutdown().await;
+    };
+    let both = async { (new.open_community(&id).await, new.start_hosting(&id).await) };
+    let ((), (open, hosts)) = tokio::join!(closing, both);
+    open.unwrap();
+    assert!(hosts.unwrap().running);
+    new.shutdown().await;
+}
+
+/// The window may not show a community that it hosts: our own profile there
+/// is open in another program. Whoever closes it is asked all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_closes_hears_all_that_is_hosted() {
+    let data = tempfile::tempdir().unwrap();
+    let (b, heard) = app(data.path());
+    b.create_community("Pack", true, None).await.unwrap();
+    assert_eq!(b.press_x(false), pooch_desktop::tray::Press::Asked);
+    let asked = UiEvent::AskClose {
+        hosting: vec!["Pack".into()],
+    };
+    assert!(heard.lock().unwrap().contains(&asked));
+    // A page that hangs never says that it shows the question, and its clock
+    // stands still. A logout that waits for it has to go on all the same.
+    b.set_unsent(false);
+    assert!(!pooch_desktop::tray::is_ignored(&b).await);
+    assert_eq!(b.press_x(false), pooch_desktop::tray::Press::Asked);
+    assert!(pooch_desktop::tray::is_ignored(&b).await);
+    b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn while_hosting_starts_everyone_who_asks_hears_that() {
     let data = tempfile::tempdir().unwrap();
     let (b, heard) = app(data.path());

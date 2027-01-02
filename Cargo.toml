@@ -77,6 +77,11 @@ getrandom = "=0.4.4"
 spake2 = "=0.4.0"
 # UPnP / NAT-PMP / PCP to the local router only (n0, the iroh team).
 portmapper = { version = "=0.20.3", default-features = false }
+# Only for the address of the gateway. iroh and portmapper use it already.
+netwatch = { version = "=0.20.3", default-features = false }
+# What portmapper itself uses for UPnP. Asked directly, because only so can
+# Pooch keep its public ports and hear soon of a new address.
+igd-next = { version = "=0.18.0", default-features = false, features = ["aio_tokio"] }
 # The official Rust MCP SDK; stdio server only.
 rmcp = { version = "=3.16.0", default-features = false, features = ["macros", "server", "transport-io"] }
 schemars = "1.0"
