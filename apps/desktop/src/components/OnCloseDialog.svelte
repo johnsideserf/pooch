@@ -17,7 +17,7 @@
   const stay = () => clearTimeout(timer);
 
   onMount(() => {
-    if (!app.tray) timer = setTimeout(() => void app.closeNow(), WAIT);
+    if (!app.tray) timer = setTimeout(() => void app.closeNow(true), WAIT);
     return stay;
   });
 </script>
@@ -47,7 +47,10 @@
 {:else}
   <Modal title="Close Pooch?" onclose={() => app.show(null)} describedby="on-close-host">
     <p id="on-close-host" class="warn">{@render warning()}</p>
-    <p class="hint">Without an answer, Pooch closes by itself after {WAIT / 1000} seconds, so that it doesn't hold up logging out.</p>
+    <p class="hint">
+      Without an answer, Pooch closes by itself after {WAIT / 1000} seconds, so that it doesn't hold up logging out.
+      {#if app.unsent.length}Files you haven't sent are lost then.{/if}
+    </p>
     <div class="row">
       <button type="button" class="btn" onclick={() => void app.closeNow()}>Close Pooch</button>
       <button type="button" class="btn primary" data-autofocus onclick={() => app.show(null)}>Keep it open</button>

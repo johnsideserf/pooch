@@ -1659,9 +1659,9 @@ export class AppState {
   }
 
   /** Closes Pooch, unless files in a message box would be lost: then that
-   * is asked first. */
-  async closeNow() {
-    if (this.unsent.length) {
+   * is asked first. `anyway`: nobody is there to be asked. */
+  async closeNow(anyway = false) {
+    if (this.unsent.length && !anyway) {
       this.show({ kind: 'closing' });
       return;
     }

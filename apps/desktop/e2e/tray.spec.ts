@@ -142,6 +142,25 @@ test('without an answer a host closes after eight seconds, so that logging out g
   await expect.poll(async () => (await state(page)).closed).toBe(true);
 });
 
+test('nobody answers a host with a file that was not sent: no second question holds it up', async ({ page }) => {
+  await page.clock.install();
+  await openSeeded(page);
+  await page.locator('input[type=file]').setInputFiles({ name: 'plan.pdf', mimeType: '', buffer: Buffer.from('%PDF-1.7 x') });
+  await expect.poll(() => page.evaluate(() => window.__poochMock!.unsent)).toBe(true);
+  await pressX(page);
+  const q = page.getByRole('dialog', { name: 'Close Pooch?' });
+  await expect(q.getByText(/Files you haven't sent are lost then/)).toBeVisible();
+  // Somebody who is there is still asked about the file.
+  await q.getByRole('button', { name: 'Close Pooch' }).click();
+  await expect(q.getByRole('button', { name: 'Stay' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  expect((await state(page)).closed).toBe(false);
+  await pressX(page);
+  await expect(q.getByRole('button', { name: 'Keep it open' })).toBeVisible();
+  await page.clock.runFor(8_500);
+  await expect.poll(async () => (await state(page)).closed).toBe(true);
+});
+
 test('without an icon in the tray, and hosting nothing, X just closes', async ({ page }) => {
   await openSeeded(page);
   await page.evaluate(() => window.__poochMock!.handle('stop_hosting', { community: window.__poochMock!.order[0] }));
