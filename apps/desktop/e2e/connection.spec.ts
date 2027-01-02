@@ -99,11 +99,39 @@ test('a new link for a community you are in only brings its address', async ({ p
   await expect(page.getByText(/already in the community here, you stay who you are/)).toBeVisible();
   await expect(page.getByText(/Were you in it on another computer\?/)).toBeVisible();
   await page.getByLabel('Invite link').fill('https://pooch.chat/join#abcdefgh12345678');
+  await page.evaluate(() => window.__poochMock!.networkDown());
   await page.getByRole('button', { name: 'Join', exact: true }).click();
   await expect(page.getByText(/You're connected to Book club\. You were in already/)).toBeVisible();
   // No second membership, and no new recovery code to save.
   expect(await page.evaluate(() => window.__poochMock!.order.length)).toBe(before);
   await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+async function pasteLink(page: Page) {
+  await page.getByRole('button', { name: 'Start or join a community' }).click();
+  await page.getByRole('button', { name: /Join with a link/ }).click();
+  await page.getByLabel('Invite link').fill('https://pooch.chat/join#abcdefgh12345678');
+  await page.getByRole('button', { name: 'Join', exact: true }).click();
+}
+
+test('a new link while you are connected takes nothing, and says so', async ({ page }) => {
+  await openSeeded(page);
+  await page.evaluate(() => void (window.__poochMock!.linkOf = window.__poochMock!.order[1]));
+  await pasteLink(page);
+  await expect(page.getByText(/You're connected to Book club already, so the link wasn't used/)).toBeVisible();
+  await expect(page.getByText(/was taken from the link/)).toHaveCount(0);
+});
+
+test('somebody who was put out comes back with the invite, and reads that', async ({ page }) => {
+  await openSeeded(page);
+  await page.evaluate(() => {
+    const m = window.__poochMock!;
+    m.linkOf = m.order[1];
+    m.youAre('removed', { community: m.order[1] });
+  });
+  await pasteLink(page);
+  await expect(page.getByText("You're back in Book club.")).toBeVisible();
+  await expect(page.getByText(/was taken from the link/)).toHaveCount(0);
 });
 
 // On a Windows computer the check-up stayed on "Checking…" for good,
