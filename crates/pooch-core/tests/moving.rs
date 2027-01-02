@@ -285,7 +285,7 @@ async fn forwarder(to: std::net::SocketAddr, then: Passes) -> std::net::SocketAd
                     }
                 }
                 Ok((n, _)) = there.recv_from(&mut b) => {
-                    let small = matches!(then, Passes::Small) && n <= 230;
+                    let small = matches!(then, Passes::Small) && n <= 260;
                     if let (Some(who), true) = (from, b[0] & 0x80 != 0 || small) {
                         let _ = here.send_to(&b[..n], who).await;
                     }
@@ -314,22 +314,20 @@ async fn no_false_link_keeps_a_member_out() {
     let port = good.server.direct[0].parse().unwrap();
     let middle = forwarder(port, Passes::Nothing).await;
     let small = forwarder(port, Passes::Small).await;
-    let none: Vec<String> = Vec::new();
-    for (relays, direct) in [
-        (vec!["x".to_string()], "127.0.0.9:9".parse().unwrap()),
-        (none.clone(), small),
-        (none, middle),
-    ] {
-        let began = std::time::Instant::now();
+    let false_link = |relays: &[String], direct| {
         let mut i = Invite::from_link(&host.link).unwrap();
         for t in &mut i.transports {
             if let TransportDial::Iroh(d) = t {
-                (d.relays, d.direct) = (relays.clone(), vec![direct]);
+                (d.relays, d.direct) = (relays.to_vec(), vec![direct]);
             }
         }
-        // (Silence ends a connection only after a while.)
+        i.to_link()
+    };
+    let comes_back = async |link: String| {
+        let began = std::time::Instant::now();
         let mut s = Session::start(&dir).await.unwrap();
-        s.core.look_at(&i.to_link()).unwrap();
+        s.core.look_at(&link).unwrap();
+        // (Silence ends a connection only after a while.)
         let limit = Duration::from_secs(100);
         s.wait(limit, "the known address", |c| {
             let cfg = &c.profile().config;
@@ -339,13 +337,24 @@ async fn no_false_link_keeps_a_member_out() {
         .unwrap();
         s.close().await;
         assert_eq!(read_config(&dir).unwrap().server, good.server);
-        // (Or this forwarder held nothing up, and the test shows nothing.)
-        let took = began.elapsed();
-        assert!(
-            direct != small || took > Duration::from_secs(25),
-            "{took:?}"
-        );
+        began.elapsed()
+    };
+    let nobody = "127.0.0.9:9".parse().unwrap();
+    comes_back(false_link(&["x".into()], nobody)).await;
+    comes_back(false_link(&[], middle)).await;
+    // How the answer is cut into packets differs, and sometimes it gets
+    // through in small ones. That shows nothing, so again.
+    // (On one computer iroh may also find the direct way by itself after a
+    // while. So this alone can pass without the deadline, now and then.
+    // `places_tests.rs` can't.)
+    let mut held = false;
+    for _ in 0..20 {
+        held = comes_back(false_link(&[], small)).await > Duration::from_secs(25);
+        if held {
+            break;
+        }
     }
+    assert!(held, "this forwarder holds nobody up");
     host.stop().await.unwrap();
 }
 
