@@ -33,8 +33,11 @@
 //! - Transactions are numbered. Once one is on the disk, its number is noted
 //!   beside the keys (`done`). If the messages end before it, something is
 //!   missing that was there: it is damaged, or it is an older file. Only what
-//!   nobody was told was saved yet is cut off, as it always was: that is how
-//!   it looks when the computer stops while it writes.
+//!   is behind that is cut off, as it always was: that is how it looks when
+//!   the computer stops while it writes. (The note is flushed within a
+//!   second. If the power goes before that *and* the last record is damaged,
+//!   that one is taken for interrupted, although somebody may have been told
+//!   that it was saved.)
 //! - Each transaction says which number was noted there when the keys were
 //!   last flushed. If a smaller one is there, the keys are the older file.
 //! - Each text has a place of its own, and that is there.
@@ -185,6 +188,8 @@ pub(crate) struct Vault {
     wiped: Vec<u32>,
     /// Something was written beside the keys that may not be on the disk yet.
     dirty: bool,
+    /// The last flush failed: what was noted may not be there.
+    unnoted: bool,
     failed: bool,
     /// Writes fail (tests).
     #[cfg(test)]
@@ -292,6 +297,7 @@ impl Vault {
             unwiped: Vec::new(),
             wiped: Vec::new(),
             dirty: false,
+            unnoted: false,
             failed: trouble == Some(PrivateTrouble::Disk),
             #[cfg(test)]
             disk_full: false,
@@ -401,8 +407,24 @@ impl Vault {
             };
             of.push(n);
         }
+        if number > done {
+            // It stopped before that could be noted, or flushed.
+            v.note();
+        }
         v.tidy();
         Ok(v)
+    }
+
+    /// Notes beside the keys which transaction was the last. (If it can't be
+    /// done now, the next one is.)
+    fn note(&mut self) {
+        let number = self.number;
+        if self
+            .write(MAGIC.len() as u64, &number.to_le_bytes())
+            .is_ok()
+        {
+            self.done = number;
+        }
     }
 
     /// Puts both files aside, where nobody touches them again, and starts
@@ -636,11 +658,7 @@ impl Vault {
             kv.commit(out)?;
         }
         self.number = number;
-        // (If it can't be noted now, the next one is.)
-        let noted = self.write(MAGIC.len() as u64, &number.to_le_bytes());
-        if noted.is_ok() {
-            self.done = number;
-        }
+        self.note();
         for slot in old {
             self.wipe(slot);
         }
@@ -665,7 +683,7 @@ impl Vault {
             Err(_) => &mut self.unwiped,
         };
         of.append(&mut self.wiped);
-        self.dirty = done.is_err();
+        (self.dirty, self.unnoted) = (done.is_err(), done.is_err());
         done
     }
 
@@ -681,6 +699,9 @@ impl Vault {
     pub(crate) fn tidy(&mut self) {
         for slot in std::mem::take(&mut self.unwiped) {
             self.wipe(slot);
+        }
+        if self.unnoted {
+            self.note();
         }
         if self.dirty {
             let _ = self.flush();
@@ -1205,6 +1226,23 @@ mod tests {
                 assert!(all.contains_key(name), "{at}");
             }
         }
+    }
+
+    /// The number beside the keys is a second old after a power cut. The
+    /// next start puts that right, and doesn't wait for the next message.
+    #[test]
+    fn the_next_start_notes_what_it_found() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "one")], false).unwrap();
+        let keys = both(d.path()).1.unwrap();
+        v.commit(vec![put("p/a", "open")], false).unwrap();
+        drop(v);
+        let right = both(d.path()).1.unwrap();
+        assert!(keys != right);
+        std::fs::write(d.path().join(KEYS), keys).unwrap();
+        drop(Vault::open(d.path()).unwrap());
+        assert!(both(d.path()).1.unwrap() == right);
     }
 
     /// Everything that can happen to the two files, in any order, against a
