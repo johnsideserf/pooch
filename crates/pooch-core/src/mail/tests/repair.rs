@@ -130,3 +130,25 @@ fn a_disk_that_fails_for_long_costs_little() {
         assert_eq!(texts(&c, "bob", "alice").len(), 5, "{opens}");
     }
 }
+/// You were told of more losses than there are now. What is lost today is
+/// said all the same.
+#[test]
+fn a_new_loss_isnt_hidden_by_an_old_one() {
+    let d = tempfile::tempdir().unwrap();
+    let list = |all: &[u64]| {
+        let mut e = pooch_wire::codec::Enc::new();
+        e.array(all.len() as u64);
+        all.iter().for_each(|n| drop(e.u64(*n)));
+        e.into_bytes()
+    };
+    let all = vec![
+        (b"u".to_vec(), list(&[2, 0, 0])),
+        (b"s".to_vec(), list(&[0, 10, 0, 0])),
+    ];
+    let ops = Private::choose(all, 3, &PublicKey([1; 32]));
+    let mut v = vault::Vault::open(d.path()).unwrap();
+    v.commit(ops, false).unwrap();
+    drop(v);
+    let p = Private::open(d.path(), Hash([1; 32]));
+    assert_eq!(p.news(1), 3);
+}

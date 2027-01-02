@@ -676,6 +676,23 @@ fn read_day(b: Option<&[u8]>) -> (u64, u64) {
     read().unwrap_or_default()
 }
 
+/// How many losses you were told of, by kind.
+fn read_told(b: Option<&[u8]>) -> [u64; 4] {
+    let mut d = Dec::new(b.unwrap_or_default());
+    let mut read = || {
+        d.array_of(4)?;
+        Ok::<_, WireError>([d.u64()?, d.u64()?, d.u64()?, d.u64()?])
+    };
+    read().unwrap_or_default()
+}
+
+fn write_told(all: [u64; 4]) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.array(4);
+    all.into_iter().for_each(|n| drop(e.u64(n)));
+    e.into_bytes()
+}
+
 fn read_counts(b: Option<&[u8]>) -> (u64, u64, u64) {
     let mut d = Dec::new(b.unwrap_or_default());
     let mut read = || {
@@ -903,14 +920,7 @@ impl Private {
         }
         (p.unopened, p.refused, p.undelivered) = read_counts(p.kv.get(b"u"));
         (p.day, p.date) = read_day(p.kv.get(b"d"));
-        if let Some(b) = p.kv.get(b"s") {
-            let mut d = Dec::new(b);
-            let mut read = || {
-                d.array_of(4)?;
-                Ok::<_, WireError>([d.u64()?, d.u64()?, d.u64()?, d.u64()?])
-            };
-            p.noticed = read().unwrap_or_default();
-        }
+        p.noticed = read_told(p.kv.get(b"s"));
         let id = |k: &[u8]| Hash::from_slice(&k[2..]).unwrap_or(Hash::ZERO);
         let mut damaged = 0;
         for (k, v) in p.kv.scan(b"t/") {
@@ -1031,6 +1041,8 @@ impl Private {
         let last = p.items.keys().next_back();
         p.next_item = p.next_item.max(last.map_or(0, |n| n + 1));
         p.damaged = damaged;
+        // A text that couldn't be read when you were told can be fine now.
+        p.noticed[1] = p.noticed[1].min(p.losses()[1]);
         Ok(p)
     }
 
@@ -1608,7 +1620,7 @@ impl Private {
 
     /// What goes on when it starts anew ([`MemberCore::private_start_anew`]),
     /// of all that can still be read. What can't is counted.
-    fn choose(all: Vec<(Vec<u8>, Vec<u8>)>, lost: u64, device: &PublicKey) -> Vec<KvOp> {
+    pub(super) fn choose(all: Vec<(Vec<u8>, Vec<u8>)>, lost: u64, device: &PublicKey) -> Vec<KvOp> {
         let mut there: BTreeMap<Vec<u8>, Vec<u8>> = all.into_iter().collect();
         // Where one of yours was handed over makes no sense without it.
         let letters: BTreeSet<Vec<u8>> = there
@@ -1643,6 +1655,11 @@ impl Private {
             there.insert(name, n.to_be_bytes().to_vec());
         }
         let mut said = read_counts(there.get(&b"u"[..]).map(|v| &v[..]));
+        // (You may have been told of more than there is now. What is lost
+        // today must not pass for that.)
+        let mut told = read_told(there.get(&b"s"[..]).map(|v| &v[..]));
+        told[1] = told[1].min(said.0);
+        there.insert(b"s".to_vec(), write_told(told));
         said.0 += lost;
         there.insert(b"u".to_vec(), write_counts(said));
         there.into_iter().map(|(k, v)| KvOp::Put(k, v)).collect()
@@ -1956,7 +1973,7 @@ impl Private {
     }
 
     /// Those of them that you haven't been told.
-    fn news(&self, kind: usize) -> u64 {
+    pub(super) fn news(&self, kind: usize) -> u64 {
         self.losses()[kind].saturating_sub(self.noticed[kind])
     }
 
