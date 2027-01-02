@@ -88,6 +88,8 @@ pub struct KvStore {
     replaced: bool,
     /// The longest record put together so far, to write or to read it.
     most: usize,
+    /// How much goes into one record when the file is written anew.
+    piece: usize,
     /// The next compaction fails once it has replaced the file.
     #[cfg(test)]
     fail_once: bool,
@@ -414,6 +416,7 @@ impl KvStore {
                 live,
                 replaced: false,
                 most,
+                piece: CHUNK,
                 #[cfg(test)]
                 fail_once: false,
             },
@@ -492,6 +495,12 @@ impl KvStore {
         Ok(())
     }
 
+    /// So much goes into one record from now on when the file is written
+    /// anew. One wrong byte costs a whole record ([`salvage`]).
+    pub fn in_pieces_of(&mut self, bytes: usize) {
+        self.piece = bytes;
+    }
+
     /// Writes the file anew if it is more than `times` as long as what is
     /// live. That happens by itself at four times.
     /// If it fails, nothing is lost: everything committed is on the disk.
@@ -541,7 +550,7 @@ impl KvStore {
             let mut chunk_len = 0usize;
             for (k, v) in map {
                 let op = KvOp::Put(k.clone(), v.clone());
-                if chunk_len + op_len(&op) > CHUNK {
+                if chunk_len + op_len(&op) > self.piece {
                     flush(&mut chunk)?;
                     chunk_len = 0;
                 }

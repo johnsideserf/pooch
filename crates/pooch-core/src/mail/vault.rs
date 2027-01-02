@@ -92,6 +92,9 @@ const VERSION: u8 = 1;
 const TEXTS: [&[u8]; 5] = [b"l/", b"o/", b"w/", b"x/", b"q/"];
 /// So many records go into one transaction when it starts anew.
 const AT_ONCE: usize = 500;
+/// And so many bytes into one record when the file is written anew: one
+/// wrong byte costs so much at most.
+const PIECE: usize = 64 << 10;
 
 /// Why private messages are closed on this device. In no case was anything
 /// deleted.
@@ -361,7 +364,7 @@ impl Vault {
             Ok(())
         };
         readable(&file)?;
-        let (kv, _repair) = KvStore::open_if(&file, fits).map_err(|e| match e {
+        let (mut kv, _repair) = KvStore::open_if(&file, fits).map_err(|e| match e {
             CoreError::Store(StoreError::NotAPoochLog(_)) => DAMAGED,
             e => e,
         })?;
@@ -378,6 +381,7 @@ impl Vault {
             return Err(io(&file, "flush")(std::io::ErrorKind::Other.into()));
         }
         kv.flush()?;
+        kv.in_pieces_of(PIECE);
         // (Half a key at the end, from a write that was cut off, is a place.)
         let all = all.chunks(KEY);
         let slots = u32::try_from(all.len()).unwrap_or(u32::MAX);
@@ -459,6 +463,9 @@ impl Vault {
             v.commit(std::mem::replace(&mut ops, rest), false)?;
         }
         v.flush().map_err(io(&v.path, "flush"))?;
+        if let Some((kv, _)) = &mut v.files {
+            kv.compact()?;
+        }
         drop(v);
         step(1)?;
         let free = |n: &u32| !dir.join(format!("{ASIDE}-{n}")).exists();
@@ -1078,6 +1085,30 @@ mod tests {
                 let n: u32 = t.split(' ').next().unwrap().parse().unwrap();
                 assert_eq!(t, text(n));
             }
+        }
+    }
+
+    /// One wrong byte costs the messages near it, also in a file that was
+    /// written anew.
+    #[test]
+    fn one_wrong_byte_costs_little() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        let text = "x".repeat(1900);
+        let many = |n| put(&format!("l/{n:04}"), &text);
+        v.commit((0..1000).map(many).collect(), false).unwrap();
+        v.files.as_mut().unwrap().0.compact().unwrap();
+        drop(v);
+        for round in 0..2 {
+            let path = d.path().join(FILE);
+            let mut bad = std::fs::read(&path).unwrap();
+            let at = bad.len() / 2;
+            bad[at] ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            let v = Vault::start_anew(d.path(), keep).unwrap();
+            // The second time the file is one that starting anew has made.
+            let there = all(&v).len();
+            assert!(there > 900, "{round}: {there}");
         }
     }
 
