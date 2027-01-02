@@ -639,6 +639,45 @@ impl Engine {
         Ok(Some(e))
     }
 
+    /// Takes over from `all`, the records of a damaged file, every key that
+    /// stands for itself and that this engine lacks: those for reading, one
+    /// per epoch, and those from grants. They may be from a branch that
+    /// lost, and the record that said so may be gone. So they count as that
+    /// until the log shows the opposite, and go after the usual time.
+    pub fn rescue(&mut self, all: &Records) {
+        let now = self.clock.count();
+        let secret = |k: &[u8], v: &[u8]| {
+            let mut d = Dec::new(v);
+            d.array_of(3)?;
+            let s = SecretRec {
+                group: hash_of(k.get(..32).unwrap_or_default())?,
+                epoch: k
+                    .get(32..40)
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(0, u64::from_be_bytes),
+                branch: hash_of(k.get(40..).unwrap_or_default())?,
+                secret: bytes32(d.bytes()?)?,
+                created_at: d.u64()?.min(now),
+                orphaned_at: Some(now),
+            };
+            Ok::<_, WireError>(s)
+        };
+        for (k, v) in under(all, b"x/") {
+            let Ok(s) = secret(&k, &v) else { continue };
+            let id = |s: &SecretRec| (s.group, s.epoch, s.branch);
+            if !self.secrets.iter().any(|o| id(o) == id(&s)) {
+                self.secrets.push(s);
+            }
+        }
+        self.secrets.sort_by_key(|s| (s.created_at, s.epoch));
+        for (k, v) in under(all, b"h/") {
+            if let (Ok(id), Ok(key)) = (<[u8; 16]>::try_from(k), bytes32(&v)) {
+                self.history.entry(id).or_insert(key);
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Every record in one CBOR blob (what a copy of the disk holds).
     pub fn encode(&self) -> Result<Vec<u8>, GroupError> {
         let r = self.records();
@@ -685,6 +724,40 @@ mod tests {
                 .all(|k| k.starts_with(&group_prefix(&g)))
         );
         assert_eq!(&snap_keys(&g, 3)[0][35..37], b"n/");
+    }
+
+    /// What is saved from a damaged file for reading may be from a branch
+    /// that lost: it goes after the usual time if the log doesn't say
+    /// otherwise. What can't be read stops nothing, and what is there stays.
+    #[test]
+    fn keys_from_a_damaged_file_dont_stay_for_ever() {
+        let id = |n: u8| Hash([n; 32]);
+        let key = pooch_crypto::SigningKey::from_seed([1; 32]);
+        let mut old = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
+        for n in 3..6 {
+            old.secrets.push(SecretRec {
+                group: id(7),
+                epoch: 1,
+                branch: id(n),
+                secret: [n; 32],
+                created_at: 1 << 40,
+                orphaned_at: None,
+            });
+        }
+        old.history.insert([8; 16], [9; 32]);
+        let mut all = old.records();
+        all.insert(b"x/short".to_vec(), vec![1].into());
+        all.insert(b"h/short".to_vec(), vec![1].into());
+        let mut e = Engine::new(id(1), id(2), &key, Config::default()).unwrap();
+        e.secrets.push(old.secrets[0].clone());
+        e.rescue(&all);
+        assert_eq!(e.history, old.history);
+        assert_eq!(e.secrets.len(), 3);
+        for s in &e.secrets {
+            let was_there = s.branch == id(3);
+            assert_eq!(s.orphaned_at.is_none(), was_there);
+            assert!(was_there || s.created_at <= e.clock.count());
+        }
     }
 
     /// A group with a copy to go back to and one that is set aside.

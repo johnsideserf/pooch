@@ -138,7 +138,7 @@ fn what_cant_be_read_back_isnt_confirmed() {
     assert!(heard.messages.iter().any(|m| m.text == "still here"));
     disk(&mut c, "bob", true);
     c.node("bob").unwrap().core.private.cant_open(false);
-    trouble(&mut c, "bob", 300);
+    trouble(&mut c, "bob", 600);
     assert_eq!(c.nodes["bob"].core.private_trouble(), None);
     c.restart("bob").unwrap();
     steps(&mut c, 100);
@@ -157,7 +157,7 @@ fn what_cant_be_read_back_isnt_sent_twice() {
     assert!(trouble(&mut c, "alice", 400) > 0);
     disk(&mut c, "alice", true);
     c.node("alice").unwrap().core.private.cant_open(false);
-    trouble(&mut c, "alice", 300);
+    trouble(&mut c, "alice", 600);
     say(&mut c, "alice", "bob", "two");
     steps(&mut c, 300);
     for who in ["bob", "bob2"] {

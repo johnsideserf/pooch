@@ -553,6 +553,23 @@ impl MemberCore {
         Ok(())
     }
 
+    /// After the outbox was damaged: what the log has as sent is sent, and
+    /// nobody is asked about it. Returns how many that were.
+    pub(crate) fn find_sent(&mut self) -> Result<usize, CoreError> {
+        let device = self.profile.device.public();
+        let maybe = self.outbox.items();
+        let maybe = maybe.filter(|i| matches!(i.state, OutboxState::NotSent(_)));
+        let sent = maybe.filter_map(|i| {
+            let e = self.node.store().entry_by_seq(&device, i.attempt_seq?)?;
+            Some((i.id, e))
+        });
+        let sent: Vec<(u64, EntryId)> = sent.collect();
+        for (id, e) in &sent {
+            self.note_sent(*id, *e)?;
+        }
+        Ok(sent.len())
+    }
+
     /// Notes that an item was sent, and tells about whatever moved with it.
     fn note_sent(&mut self, id: u64, entry: EntryId) -> Result<(), CoreError> {
         let moved = self.outbox.sent(id, entry)?;
@@ -583,6 +600,7 @@ impl MemberCore {
             Err(Blocked::NotInGroup | Blocked::NotCurrent | Blocked::NeedsUpdate) => {
                 return Ok(Step::Wait(Waiting::Keys));
             }
+            Err(Blocked::KeysLost) => return Ok(Step::Wait(Waiting::KeysLost)),
             Err(Blocked::PendingRemoval) => return Ok(Step::Wait(Waiting::Removal)),
             Err(Blocked::AgentsInARow) => return Ok(Step::Wait(Waiting::Person)),
             Err(Blocked::NotAllowed) => {

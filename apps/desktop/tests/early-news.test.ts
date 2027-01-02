@@ -4,7 +4,7 @@
 
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { ConnectionStatus, Snapshot, UiEvent } from '../src/lib/types';
+import type { ConnectionStatus, DoctorFinding, Snapshot, UiEvent } from '../src/lib/types';
 
 type TL = typeof import('@testing-library/svelte');
 let current: TL | null = null;
@@ -121,4 +121,26 @@ it('a community in constant change still opens', async () => {
   });
   await t.screen.findByRole('list', { name: 'Messages in #general' });
   expect(looks).toBeLessThanOrEqual(5 * t.app.order.length);
+});
+
+it('a damaged file: what is so and what to do stays until somebody closes it', async () => {
+  const t = await start(false);
+  const cid = await t.waitFor(() => {
+    const first = Object.keys(t.app.communities)[0];
+    expect(first).toBeTruthy();
+    return first;
+  });
+  vi.useFakeTimers();
+  try {
+    for (const code of ['outbox.damaged', 'keys.lost', 'log.other']) {
+      const finding: DoctorFinding = { code, level: 'problem', message: `${code}: so it is.`, action: 'Do this.', action_kind: 'none' };
+      t.app.handle({ kind: 'community', community: cid, event: { type: 'doctor_warning', finding } });
+    }
+    const said = () => t.app.toasts.map((x) => x.text);
+    expect(said()).toEqual(['outbox.damaged: so it is. Do this.', 'keys.lost: so it is. Do this.', 'log.other: so it is.']);
+    vi.advanceTimersByTime(60_000);
+    expect(said()).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

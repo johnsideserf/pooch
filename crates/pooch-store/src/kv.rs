@@ -24,7 +24,10 @@
 //! several times the live data; then the live map is written to a new
 //! file by replacing it (temporary file, `fsync`,
 //! rename, directory `fsync`), so a crash leaves either the old file or
-//! the new one.
+//! the new one. That can take several records, which are only together what
+//! was live. So the first one says how long the file was then (a `put` with
+//! an empty key, which nobody else uses or sees): a file that stops being
+//! good before that wasn't interrupted, it is damaged.
 //!
 //! **Privacy.** The file holds secrets (MLS private keys, epoch secrets),
 //! so it is created owner-only (`0600` on Unix) and made so again on open
@@ -43,9 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::StoreError;
-use crate::files::{
-    Privacy, PrivacyCheck, check_private, make_private, read_optional, replace, sync_dir,
-};
+use crate::files::{Privacy, PrivacyCheck, check_private, make_private, replace, sync_dir};
 use crate::log::{RECORD_HEADER, Repair, check};
 
 const MAGIC: &[u8; 8] = b"POOCHKV1";
@@ -90,6 +91,8 @@ pub struct KvStore {
     replaced: bool,
     /// The longest record put together so far, to write or to read it.
     most: usize,
+    /// How much goes into one record when the file is written anew.
+    piece: usize,
     /// The next compaction fails once it has replaced the file.
     #[cfg(test)]
     fail_once: bool,
@@ -187,6 +190,9 @@ pub enum End {
     Interrupted,
     /// Something else. No interrupted write leaves that behind.
     Damaged,
+    /// The same, in what was written when the file was written anew: what is
+    /// in front of it is only a part, and never was all there was.
+    InPart,
 }
 
 /// Why there is no good record, and whether that can be a write that was
@@ -267,22 +273,80 @@ fn record_at(data: &[u8]) -> Option<(Vec<KvOp>, usize)> {
     Some((decode_txn(body)?, RECORD_HEADER + body.len()))
 }
 
-/// Everything in a damaged file that can still be read: the good records in
-/// their order, also those behind the damage. Changes nothing. What a lost
-/// record set, replaced or removed is as it was before it.
-pub fn salvage(path: &Path) -> Result<BTreeMap<Vec<u8>, Value>, StoreError> {
-    let data = read_optional(path)?.unwrap_or_default();
-    let (mut map, mut at) = (BTreeMap::new(), 0);
+/// How long the damaged record at the start of `data` is, if it is one.
+fn bad_record(data: &[u8]) -> Option<usize> {
+    let len = usize::try_from(u32::from_le_bytes(*data.first_chunk()?)).ok()?;
+    let len = RECORD_HEADER.checked_add(len)?;
+    (len > RECORD_HEADER && record_at(data.get(len..)?).is_some()).then_some(len)
+}
+
+/// Whether a good record comes behind the first bad one. Then no write was
+/// interrupted there: if its length is what is damaged, it can look as if it
+/// went on beyond the end of the file.
+pub fn goes_on(data: &[u8]) -> bool {
+    let mut at = MAGIC.len();
+    while let Some((_, len)) = data.get(at..).and_then(record_at) {
+        at += len;
+    }
+    (at + 1..data.len()).any(|at| record_at(&data[at..]).is_some())
+}
+
+/// Values that a later record has replaced or removed, with their keys.
+pub type Replaced = Vec<(Vec<u8>, Value)>;
+
+/// Everything in `data`, a damaged file, that can still be read: the good records in
+/// their order, also those behind the damage. What a lost record set,
+/// replaced or removed is as it was before it. Also every value that a later
+/// record has replaced or removed. For files in which nobody removes
+/// everything with a prefix ([`KvOp::DeletePrefix`]).
+pub fn salvage(data: &[u8]) -> (BTreeMap<Vec<u8>, Value>, Replaced) {
+    let (mut map, mut over, mut at) = (BTreeMap::new(), Vec::new(), 0);
     while at < data.len() {
-        match record_at(&data[at..]) {
+        // (What nobody here writes isn't a record: somebody else can have
+        // put those bytes into a value.)
+        let good = |r: &(Vec<KvOp>, usize)| !r.0.iter().any(|o| matches!(o, KvOp::DeletePrefix(_)));
+        match record_at(&data[at..]).filter(good) {
             Some((ops, len)) => {
+                for op in &ops {
+                    let (KvOp::Put(k, _) | KvOp::Delete(k) | KvOp::DeletePrefix(k)) = op;
+                    over.extend(map.get(k).map(|v: &Value| (k.clone(), v.clone())));
+                }
                 apply(&mut map, ops);
                 at += len;
             }
-            None => at += 1,
+            // If a good one follows just where this one says that it ends,
+            // only its text is damaged, and nothing in it is a record.
+            None => at += bad_record(&data[at..]).unwrap_or(1),
         }
     }
-    Ok(map)
+    map.remove(ANEW);
+    (map, over)
+}
+
+/// The same for a file in which records do that, when only values are wanted
+/// that each stand for themselves: nothing is removed because of a prefix.
+pub fn salvage_each(data: &[u8]) -> BTreeMap<Vec<u8>, Value> {
+    let (mut map, mut at) = (BTreeMap::new(), 0);
+    while at < data.len() {
+        match record_at(&data[at..]) {
+            Some((mut ops, len)) => {
+                ops.retain(|o| !matches!(o, KvOp::DeletePrefix(_)));
+                apply(&mut map, ops);
+                at += len;
+            }
+            None => at += bad_record(&data[at..]).unwrap_or(1),
+        }
+    }
+    map.remove(ANEW);
+    map
+}
+
+/// The name of what says how long the file was when it was written anew.
+const ANEW: &[u8] = b"";
+
+fn written_anew(len: usize) -> Result<Vec<u8>, &'static str> {
+    let len = (len as u64).to_le_bytes();
+    encode_record(&[KvOp::Put(ANEW.to_vec(), len[..].into())])
 }
 
 fn size(k: &[u8], v: &[u8]) -> u64 {
@@ -369,6 +433,7 @@ impl KvStore {
             // One record after the other: the file can be several times as
             // long as what is live.
             let mut records = 0;
+            let mut anew = 0;
             let mut stop = None;
             let mut end = End::Whole;
             let mut from = BufReader::new(&mut file);
@@ -377,7 +442,14 @@ impl KvStore {
                     .map_err(|e| StoreError::io(path, "read", e))?;
                 match next {
                     Ok((ops, size)) => {
-                        apply(&mut map, ops);
+                        if let [KvOp::Put(k, v)] = &ops[..]
+                            && k == ANEW
+                            && records == 0
+                        {
+                            anew = <[u8; 8]>::try_from(&v[..]).map_or(0, u64::from_le_bytes);
+                        } else {
+                            apply(&mut map, ops);
+                        }
                         kept += (RECORD_HEADER + size) as u64;
                         most = most.max(RECORD_HEADER + size);
                         records += 1;
@@ -391,6 +463,10 @@ impl KvStore {
                         break;
                     }
                 }
+            }
+            if kept < anew {
+                end = End::InPart;
+                stop = stop.or(Some("a part is missing"));
             }
             accept(&map, end)?;
             if let Some(reason) = stop {
@@ -417,6 +493,7 @@ impl KvStore {
                 live,
                 replaced: false,
                 most,
+                piece: CHUNK,
                 #[cfg(test)]
                 fail_once: false,
             },
@@ -495,6 +572,12 @@ impl KvStore {
         Ok(())
     }
 
+    /// So much goes into one record from now on when the file is written
+    /// anew. One wrong byte costs a whole record ([`salvage`]).
+    pub fn in_pieces_of(&mut self, bytes: usize) {
+        self.piece = bytes;
+    }
+
     /// Writes the file anew if it is more than `times` as long as what is
     /// live. That happens by itself at four times.
     /// If it fails, nothing is lost: everything committed is on the disk.
@@ -522,13 +605,17 @@ impl KvStore {
     }
 
     /// Rewrites the file with only the live data (atomically), a few
-    /// megabytes at a time.
+    /// megabytes at a time. The records come in the order of their keys; the
+    /// file of the private messages relies on that.
     pub fn compact(&mut self) -> Result<(), StoreError> {
         let mut written = MAGIC.len();
         let mut most = self.most;
         let map = &self.map;
         replace(&self.path, Privacy::OwnerOnly, |file| {
             file.write_all(MAGIC)?;
+            let first = written_anew(0).map_err(std::io::Error::other)?;
+            file.write_all(&first)?;
+            written += first.len();
             let mut flush = |chunk: &mut Vec<KvOp>| {
                 if !chunk.is_empty() {
                     let record = encode_record(chunk).map_err(std::io::Error::other)?;
@@ -543,14 +630,17 @@ impl KvStore {
             let mut chunk_len = 0usize;
             for (k, v) in map {
                 let op = KvOp::Put(k.clone(), v.clone());
-                if chunk_len + op_len(&op) > CHUNK {
+                if chunk_len + op_len(&op) > self.piece {
                     flush(&mut chunk)?;
                     chunk_len = 0;
                 }
                 chunk_len += op_len(&op);
                 chunk.push(op);
             }
-            flush(&mut chunk)
+            flush(&mut chunk)?;
+            let first = written_anew(written).map_err(std::io::Error::other)?;
+            file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+            file.write_all(&first)
         })?;
         self.most = most;
         // From here on `self.file` is the old one, which has no name.
@@ -690,6 +780,74 @@ mod tests {
         }
     }
 
+    /// A file that was just written anew is whole or damaged, never
+    /// interrupted: it took the place of the old one when all of it was
+    /// there. That holds for every byte and every cut, also between two
+    /// records.
+    #[test]
+    fn a_file_written_anew_was_never_interrupted() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.in_pieces_of(40);
+        kv.commit(vec![
+            put("a", "1"),
+            put("b", &"2".repeat(50)),
+            put("c", "3"),
+        ])
+        .unwrap();
+        kv.compact().unwrap();
+        let anew = kv.file_len() as usize;
+        kv.commit(vec![put("d", "4")]).unwrap();
+        assert_eq!(kv.map().len(), 4);
+        drop(kv);
+        let whole = std::fs::read(&p).unwrap();
+        let ask = |bytes: &[u8]| {
+            std::fs::write(&p, bytes).unwrap();
+            let mut said = None;
+            let no = KvStore::open_if(&p, |map, end| {
+                said = Some((map.len(), end));
+                Err(StoreError::NotAPoochLog(p.clone()))
+            });
+            assert!(no.is_err());
+            said.unwrap()
+        };
+        assert_eq!(ask(&whole), (4, End::Whole));
+        assert_eq!(ask(&whole[..anew]), (3, End::Whole));
+        // (Where it says how long it is, a cut looks like one in a new file:
+        // then there is nothing in front of it.)
+        for cut in 9..anew {
+            let (n, end) = ask(&whole[..cut]);
+            assert!(
+                end == End::InPart
+                    || (end, n) == (End::Damaged, 0)
+                    || (end, n) == (End::Interrupted, 0),
+                "{cut}"
+            );
+        }
+        for at in 8..anew {
+            let mut bad = whole[..anew].to_vec();
+            bad[at] ^= 0x10;
+            let (n, end) = ask(&bad);
+            assert!(
+                end == End::InPart
+                    || (end, n) == (End::Damaged, 0)
+                    || (end, n) == (End::Interrupted, 0),
+                "{at}"
+            );
+        }
+        for cut in anew + 1..whole.len() {
+            assert_eq!(ask(&whole[..cut]), (3, End::Interrupted), "{cut}");
+        }
+        // What is only for the file itself is nobody else's business.
+        std::fs::write(&p, &whole).unwrap();
+        let (kv, repair) = KvStore::open(&p).unwrap();
+        assert!(repair.is_none());
+        let names: Vec<_> = kv.map().keys().cloned().collect();
+        assert_eq!(names, [b"a", b"b", b"c", b"d"]);
+        let (all, _) = salvage(&whole);
+        assert_eq!(all.into_keys().collect::<Vec<_>>(), names);
+    }
+
     /// Whoever asks first can leave a file as it is, and is told whether
     /// the end looks like a write that was interrupted.
     #[test]
@@ -731,16 +889,16 @@ mod tests {
             // (With a wrong length it looks as if it went on beyond the end.)
             let long = (at - ends[1]) < 4;
             assert!(n == 1 && (end == End::Damaged || long), "{at}");
-            let there: Vec<_> = salvage(&p).unwrap().into_keys().collect();
+            let there: Vec<_> = salvage(&std::fs::read(&p).unwrap()).0.into_keys().collect();
             assert_eq!(there, [b"a", b"c"], "{at}");
             assert_eq!(std::fs::read(&p).unwrap(), bad);
         }
         let mut bad = whole.clone();
         bad[2] ^= 1;
         assert_eq!(ask(&bad), None);
-        assert_eq!(salvage(&p).unwrap().len(), 3);
+        assert_eq!(salvage(&std::fs::read(&p).unwrap()).0.len(), 3);
         std::fs::remove_file(&p).unwrap();
-        assert!(salvage(&p).unwrap().is_empty() && !p.exists());
+        assert!(salvage(&[]).0.is_empty() && !p.exists());
     }
 
     /// What somebody hands over is shared with them, not copied.

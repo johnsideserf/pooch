@@ -190,6 +190,8 @@ pub(crate) struct Desk {
     due: BTreeSet<PeerId>,
     out: VecDeque<(PeerId, MailMsg)>,
     tick: u64,
+    /// It was asked for something that it doesn't know.
+    lacks: bool,
     swept: Option<u64>,
     /// When a day last passed, in this run.
     day_at: Option<u64>,
@@ -245,6 +247,7 @@ impl Desk {
             due: BTreeSet::new(),
             out: VecDeque::new(),
             tick: 0,
+            lacks: false,
             swept: None,
             day_at: None,
             #[cfg(test)]
@@ -463,6 +466,12 @@ impl Desk {
                 });
                 if new || tick >= l.hello_at + AGAIN {
                     l.hello_at = tick;
+                    // Who asks again may have lost what was sent, or couldn't
+                    // save it. It doesn't wait as long as for somebody who
+                    // doesn't answer.
+                    for (_, tries) in l.sent.values_mut() {
+                        *tries = 1.min(*tries);
+                    }
                     let run = self.shelf.run();
                     self.out.push_back((from.peer, MailMsg::Hello { run }));
                 }
@@ -489,7 +498,9 @@ impl Desk {
             }
             MailMsg::Check { receipts } if self.may(from.identity, from.device) => {
                 self.pay(from.identity, from.device, 1);
-                let (known, lost) = receipts.into_iter().partition(|r| self.shelf.knows(r));
+                let (known, lost): (Vec<_>, Vec<_>) =
+                    receipts.into_iter().partition(|r| self.shelf.knows(r));
+                self.lacks |= !lost.is_empty();
                 let m = MailMsg::Checked { known, lost };
                 self.out.push_back((from.peer, m));
             }
@@ -506,9 +517,10 @@ impl Desk {
         envelope: Vec<u8>,
     ) -> Result<Result<Receipt, NotTaken>, CoreError> {
         if !self.may(from.identity, from.device) {
-            // (When the file had to be set aside, everybody hands over again
-            // what was in it.)
-            if !self.shelf.damage().0 || self.tick > DAY {
+            // (When the file had to be set aside, or is from an earlier day,
+            // everybody hands over again what was in it. Not for longer than
+            // a day after the start: anybody can ask for a made-up receipt.)
+            if !(self.shelf.damage().0 || self.lacks) || self.tick > DAY {
                 self.floods.insert(from.identity);
             }
             return Ok(Err(NotTaken::Slow));

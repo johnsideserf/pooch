@@ -245,6 +245,8 @@ function focusFirst(...els: (HTMLElement | null | undefined)[]) {
   }
 }
 
+const DAMAGED = new Set(['outbox.damaged', 'keys.lost']);
+
 export class AppState {
   screen = $state<'loading' | 'welcome' | 'main'>('loading');
   version = $state('');
@@ -2171,7 +2173,10 @@ export class AppState {
       }
       case 'doctor_warning': {
         if (!c.warnings.some((w) => w.code === ev.finding.code)) c.warnings.push(ev.finding);
-        if (ev.finding.level === 'problem') this.toast(ev.finding.message, 'error');
+        // A file that was damaged: there is something to do about it, so it
+        // stays until somebody has read it.
+        if (DAMAGED.has(ev.finding.code)) this.toast(`${ev.finding.message} ${ev.finding.action ?? ''}`.trim(), 'error', true);
+        else if (ev.finding.level === 'problem') this.toast(ev.finding.message, 'error');
         return;
       }
       case 'presence':
@@ -2230,9 +2235,10 @@ export class AppState {
     queueMicrotask(() => (this.announcement = text.slice(0, 300)));
   }
 
-  toast(text: string, tone: 'info' | 'error' = 'info') {
+  toast(text: string, tone: 'info' | 'error' = 'info', stays = false) {
     const id = ++this.toastId;
     this.toasts = [...this.toasts, { id, text, tone }];
+    if (stays) return;
     setTimeout(() => (this.toasts = this.toasts.filter((t) => t.id !== id)), tone === 'error' || text.length > 80 ? 8000 : 4000);
   }
 

@@ -195,13 +195,12 @@ pub(super) fn disk(c: &mut MemCommunity, who: &str, works: bool) {
     c.node(who).unwrap().core.private.disk_fails(!works);
 }
 
-/// Steps until `who`'s disk has failed a few times. The app goes on after
-/// each error, as the real one does.
+/// Steps, and how often something was wrong with `who`'s files after one.
 pub(super) fn trouble(c: &mut MemCommunity, who: &str, n: u32) -> u32 {
     let mut failed = 0;
     for _ in 0..n {
-        failed += u32::from(c.step().is_err());
-        c.node(who).unwrap();
+        c.step().unwrap();
+        failed += u32::from(c.nodes[who].core.private_trouble().is_some());
     }
     failed
 }

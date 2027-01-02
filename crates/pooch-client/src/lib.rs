@@ -355,7 +355,11 @@ impl Client {
             Session::start(&dir).await?
         };
         let repaired = s.core.profile().repair.is_some();
+        let damage: Vec<DoctorFinding> = s.core.files_damaged().iter().map(damaged).collect();
         let c = Community::spawn(s, info, self.clone());
+        for finding in damage {
+            let _ = c.events.send(Event::DoctorWarning { finding });
+        }
         if repaired {
             let _ = c.events.send(Event::DoctorWarning {
                 finding: DoctorFinding {
@@ -1862,6 +1866,9 @@ impl Actor {
                     }
                     self.tell_connection(&auth);
                 }
+                CoreEvent::Damaged(d) => self.emit(Event::DoctorWarning {
+                    finding: damaged(&d),
+                }),
                 CoreEvent::Presence => {
                     let here = here(&self.s.core);
                     self.emit(Event::Presence { here });

@@ -93,6 +93,8 @@ pub enum Waiting {
     CatchingUp,
     /// This device's keys for the channel aren't current yet.
     Keys,
+    /// This device has lost them.
+    KeysLost,
     /// A member removal is going through.
     Removal,
     /// An earlier message in the same channel goes first.
@@ -112,6 +114,9 @@ pub enum Waiting {
     NoRoom,
 }
 
+/// Why what waited isn't sent after the file was damaged.
+const MAYBE_SENT: &str = "The file with your unsent messages was damaged, and Pooch can't tell whether this one went out. See if it is there before you send it again.";
+
 /// What somebody reads who can't start a thread or DM.
 pub(crate) const NO_ROOM: &str =
     "This community has no room for more threads or direct messages from you.";
@@ -123,6 +128,7 @@ impl Waiting {
             Waiting::Offline => "waiting to connect",
             Waiting::CatchingUp => "catching up with the community",
             Waiting::Keys => "waiting for this channel's encryption keys",
+            Waiting::KeysLost => "this device has lost its keys for this conversation",
             Waiting::Removal => "waiting for a removal to go through",
             Waiting::Earlier => "waiting for an earlier message",
             Waiting::Target => "waiting for the message it refers to",
@@ -151,6 +157,7 @@ impl Waiting {
             Waiting::Keys => {
                 format!("This conversation's encryption keys weren't ready {span}.")
             }
+            Waiting::KeysLost => crate::group::KEYS_LOST.into(),
             Waiting::Removal => format!(
                 "A member removal didn't finish {span}, so it was never safe to send (the removed person could have read it)."
             ),
@@ -287,10 +294,30 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    /// Opens (or creates) the outbox in a profile directory.
-    pub fn open(dir: &Path) -> Result<Outbox, CoreError> {
+    /// Opens (or creates) the outbox in a profile directory. If its file was
+    /// damaged, everything that can still be read is kept, but nothing of it
+    /// goes out by itself: what says that it was sent, changed or thrown
+    /// away may be lost. Also how many those are.
+    pub fn open(dir: &Path) -> Result<(Outbox, Option<usize>), CoreError> {
         let path = dir.join(FILE);
-        let (kv, _repair) = KvStore::open(&path)?;
+        let now = crate::entries::now_ms();
+        let mut kept = 0;
+        let (kv, damaged) = crate::damage::open(dir, FILE, now, |left| {
+            let items = left.all.iter().filter(|(k, _)| k.starts_with(b"o/"));
+            let mut ops = Vec::new();
+            // The number of a lost one never stands for a new one.
+            let mut next = now;
+            for mut i in items.filter_map(|(_, v)| decode(v).ok()) {
+                next = next.max(i.id + 1);
+                if i.state == OutboxState::Queued {
+                    i.state = OutboxState::NotSent(MAYBE_SENT.into());
+                }
+                kept += usize::from(matches!(i.state, OutboxState::NotSent(_)));
+                ops.push(KvOp::Put(item_key(i.id), encode(&i).into()));
+            }
+            ops.push(KvOp::Put(b"n".to_vec(), next.to_be_bytes()[..].into()));
+            Ok(ops)
+        })?;
         let mut items = BTreeMap::new();
         for (_, v) in kv.scan(b"o/") {
             let item = decode(v).map_err(|e| CoreError::corrupt(&path, &e.to_string()))?;
@@ -302,13 +329,14 @@ impl Outbox {
             .map(u64::from_be_bytes)
             .unwrap_or(1);
         let next_id = stored_next.max(items.keys().next_back().map_or(1, |m| m + 1));
-        Ok(Outbox {
+        let outbox = Outbox {
             kv,
             items,
             next_id,
             waiting: BTreeMap::new(),
             opened: BTreeMap::new(),
-        })
+        };
+        Ok((outbox, damaged.then_some(kept)))
     }
 
     /// The thread that isn't sent yet and that `log` stands in for: the

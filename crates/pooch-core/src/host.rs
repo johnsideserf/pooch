@@ -236,6 +236,9 @@ pub enum HostEvent {
         /// How much of it.
         percent: usize,
     },
+    /// This server has lost its keys for at least one conversation: its file
+    /// was damaged, or is an older one. Once per start.
+    KeysLost,
     /// At the start, something in the file with the private messages that
     /// wait couldn't be read.
     MailDamaged {
@@ -266,6 +269,8 @@ pub struct HostCore {
     clock: fn() -> u64,
     groups: Groups,
     group_due: bool,
+    /// It has said that keys are lost.
+    keys_lost: bool,
     /// How each authenticated device wants to appear (spike 7). Memory
     /// only.
     presence: BTreeMap<PeerId, PresenceStatus>,
@@ -458,6 +463,7 @@ impl HostCore {
             mail_error: None,
             groups,
             group_due: true,
+            keys_lost: false,
             profile,
             node,
             book,
@@ -952,6 +958,10 @@ impl HostCore {
         let whole = !self.node.lost_something();
         self.groups
             .step(&mut self.node, &mut self.profile, whole, now)?;
+        if !self.keys_lost && !self.groups.engine().lost().is_empty() {
+            self.keys_lost = true;
+            self.events.push_back(HostEvent::KeysLost);
+        }
         // The founding welcome, sealed, once #general's group exists.
         if let Some(text) = self.profile.config.pending_welcome.clone() {
             let state = self.node.store().membership().state();

@@ -320,6 +320,7 @@ pub(crate) fn join(prov: &Prov<'_>, bytes: &[u8]) -> Result<MlsGroup, GroupError
 /// Processes a Commit. Whether the key packages in it have expired doesn't
 /// count: whoever made it checked that, and a device that was away for
 /// months must come to the same answer as the others.
+/// [`GroupError::NotPrepared`]: it is rightly signed, by this device.
 pub(crate) fn process(
     g: &mut MlsGroup,
     prov: &Prov<'_>,
@@ -327,7 +328,12 @@ pub(crate) fn process(
 ) -> Result<ProcessedMessage, GroupError> {
     let any = LeafNodeLifetimePolicy::Skip;
     g.process_message_with_lifetime_policy(prov, commit, any)
-        .map_err(mls_err)
+        .map_err(|e| match e {
+            ProcessMessageError::InvalidCommit(StageCommitError::OwnCommitMismatch) => {
+                GroupError::NotPrepared
+            }
+            e => mls_err(e),
+        })
 }
 
 /// The key package ref of an encoded key package, expired or not.

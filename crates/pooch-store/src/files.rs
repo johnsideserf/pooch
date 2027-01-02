@@ -12,7 +12,7 @@
 //! rather than pretending.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::StoreError;
@@ -125,6 +125,37 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(StoreError::io(path, "read", e)),
     }
+}
+
+/// How much is given up where a disk can't read.
+const BLOCK: usize = 4096;
+
+/// Reads a file of which parts may be unreadable, as on a disk with a bad
+/// sector: there it has zeros. Also how many such blocks there are.
+/// Nothing if it does not exist.
+pub fn read_what_can(path: &Path) -> Result<(Vec<u8>, usize), StoreError> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) => return Err(StoreError::io(path, "open", e)),
+    };
+    let mut all = Vec::new();
+    if file.read_to_end(&mut all).is_ok() {
+        return Ok((all, 0));
+    }
+    let len = file.metadata();
+    let len = len.map_err(|e| StoreError::io(path, "read", e))?.len();
+    all.clear();
+    all.resize(usize::try_from(len).unwrap_or(0), 0);
+    let mut bad = 0;
+    for (n, block) in all.chunks_mut(BLOCK).enumerate() {
+        let at = SeekFrom::Start((n * BLOCK) as u64);
+        if file.seek(at).and_then(|_| file.read_exact(block)).is_err() {
+            block.fill(0);
+            bad += 1;
+        }
+    }
+    Ok((all, bad))
 }
 
 /// Checks that only the owner can read and write `path`.

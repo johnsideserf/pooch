@@ -676,3 +676,49 @@ async fn owner_name(c: &Community) -> String {
         .person
         .name
 }
+
+/// Both files with records are damaged. Whoever opens the community hears of
+/// it, with what to do, and it opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_files_are_told_with_what_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Client::open(Some(dir.path())).unwrap();
+    c.create_community(&NewCommunity {
+        name: "pack".into(),
+        history_for_new_members: true,
+        retention_days: None,
+        local_only: true,
+        your_name: None,
+    })
+    .unwrap();
+    let id = c.communities().unwrap()[0].id.clone();
+    common::save_code(&c);
+    let host = c.start_host(None).await.unwrap();
+    let first = c.open_community(None).await.unwrap();
+    channel_ready(&first, "#general").await;
+    first.close().await;
+    host.stop().await.unwrap();
+    let me = pooch_store::paths::me_dir(dir.path(), &id);
+    for file in ["outbox.kv", "mls.kv"] {
+        std::fs::write(me.join(file), b"whatever it was").unwrap();
+    }
+    let here = c.open_offline(None).await.unwrap();
+    let mut events = here.subscribe();
+    for (code, words) in [
+        ("outbox.damaged", "may be gone"),
+        ("keys.lost", "encryption keys"),
+    ] {
+        let e = wait_event(
+            &mut events,
+            code,
+            |e| matches!(e, Event::DoctorWarning { finding } if finding.code == code),
+        )
+        .await;
+        let Event::DoctorWarning { finding } = e else {
+            unreachable!()
+        };
+        assert!(finding.message.contains(words), "{}", finding.message);
+        assert!(finding.action.is_some_and(|a| !a.contains('`')));
+    }
+    here.close().await;
+}

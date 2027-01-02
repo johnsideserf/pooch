@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::kinds::message;
 use super::*;
-use crate::error::CoreError;
 
 /// So many were deleted before anybody had them.
 static NEVER_SENT: AtomicUsize = AtomicUsize::new(0);
@@ -44,12 +43,10 @@ fn nothing_lost_nothing_twice() {
 }
 
 pub(super) fn step_or_crash(c: &mut MemCommunity, seed: u64) {
+    let all = c.nodes.values();
+    let failed = all.filter(|n| n.core.private_trouble() == Some(PrivateTrouble::Disk));
+    DISK_FAILED.fetch_add(failed.count(), Ordering::Relaxed);
     if let Err(e) = c.step() {
-        // The app says so and goes on.
-        if matches!(e, CoreError::Store(_) | CoreError::Private(_)) {
-            DISK_FAILED.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
         assert_eq!(e.code(), "test.crash", "seed {seed}: {e}");
         let armed = |n: &crate::memnet::MemNode| n.core.groups().kill_armed();
         let fired: Vec<String> = c
@@ -277,7 +274,9 @@ fn random_run(seed: u64) {
         c.node(who).unwrap().core.groups_mut().kill_at(None);
     }
     c.run_until(9000, |c| {
-        ALL.iter().all(|w| c.nodes[*w].core.private_all_done())
+        let core = |w: &&str| &c.nodes[*w].core;
+        let mut all = ALL.iter().map(core);
+        all.all(|core| core.private_all_done() && core.private_trouble().is_none())
     })
     .unwrap_or_else(|e| {
         for w in ALL {

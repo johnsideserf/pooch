@@ -12,7 +12,7 @@
 //! private/private.keys = "POOCHKY1"  done:u64le  key:32*   a place for each text
 //! private/private.kv   : records (`kv.rs`). Of a text:
 //!         value = place:u32le  XChaCha20-Poly1305(key, 0, name of the record, …)
-//!         g     = number:u64le  flushed:u64le              with every transaction
+//!         ~     = number:u64le  flushed:u64le              with every transaction
 //! ```
 //!
 //! - A key is used once, so the nonce can be zero. A text that changes gets
@@ -33,15 +33,17 @@
 //! - Transactions are numbered. Once one is on the disk, its number is noted
 //!   beside the keys (`done`). If the messages end before it, something is
 //!   missing that was there: it is damaged, or it is an older file. Only what
-//!   nobody was told was saved yet is cut off, as it always was: that is how
-//!   it looks when the computer stops while it writes.
+//!   is behind that is cut off, as it always was: that is how it looks when
+//!   the computer stops while it writes. (The note is flushed within a
+//!   second. If the power goes before that *and* the last record is damaged,
+//!   that one is taken for interrupted, although somebody may have been told
+//!   that it was saved.)
 //! - Each transaction says which number was noted there when the keys were
 //!   last flushed. If a smaller one is there, the keys are the older file.
 //! - Each text has a place of its own, and that is there.
 //!
 //! Otherwise neither file is touched, and private messages stay closed until
-//! somebody puts the right files back or starts anew
-//! ([`Vault::start_anew`]). That puts both aside and goes on with what can
+//! somebody starts anew ([`Vault::start_anew`]). That puts both aside and goes on with what can
 //! still be read.
 //!
 //! Two files from the same earlier moment can't be told from the newest.
@@ -57,7 +59,7 @@ use std::path::{Path, PathBuf};
 
 use pooch_crypto::{aead, random_bytes};
 use pooch_store::files::{
-    Privacy, PrivacyCheck, check_private, create_dir_private, make_private, read_optional,
+    Privacy, PrivacyCheck, check_private, create_dir_private, make_private, read_what_can,
     sync_dir, write_atomic,
 };
 use pooch_store::{End, KvOp, KvStore, StoreError, Value, salvage};
@@ -75,6 +77,8 @@ pub const KEYS: &str = "private/private.keys";
 pub const FILE: &str = "private/private.kv";
 /// What is put together to take their place.
 const NEW: &str = "private.new";
+/// The same as long as it isn't whole.
+const HALF: &str = "private.half";
 /// Where they are put aside, with a number.
 const ASIDE: &str = "private.damaged";
 
@@ -82,12 +86,20 @@ const MAGIC: &[u8; 8] = b"POOCHKY1";
 /// Where the keys begin.
 const HEAD: usize = MAGIC.len() + 8;
 const KEY: usize = 32;
+/// The name of the record with the number of the last transaction. When the
+/// file is written anew, the records go into it in the order of their names,
+/// in several pieces. This one has to be in the last, or nobody would notice
+/// that the last is missing.
+const LAST: &[u8] = b"~";
 /// Changes if an app from before would take the records for damaged.
 const VERSION: u8 = 1;
 /// Records with a text in them, by how their names begin.
 const TEXTS: [&[u8]; 5] = [b"l/", b"o/", b"w/", b"x/", b"q/"];
 /// So many records go into one transaction when it starts anew.
 const AT_ONCE: usize = 500;
+/// And so many bytes into one record when the file is written anew: one
+/// wrong byte costs so much at most.
+const PIECE: usize = 64 << 10;
 
 /// Why private messages are closed on this device. In no case was anything
 /// deleted.
@@ -178,6 +190,8 @@ pub(crate) struct Vault {
     wiped: Vec<u32>,
     /// Something was written beside the keys that may not be on the disk yet.
     dirty: bool,
+    /// The last flush failed: what was noted may not be there.
+    unnoted: bool,
     failed: bool,
     /// Writes fail (tests).
     #[cfg(test)]
@@ -190,10 +204,17 @@ pub(crate) struct Vault {
 /// What these tests break on this thread.
 #[cfg(test)]
 pub(crate) mod broken {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::ops::Range;
+
     thread_local! {
         /// The messages can't be flushed when they are opened.
         pub(crate) static FLUSH: Cell<bool> = const { Cell::new(false) };
+        /// So often files were opened.
+        pub(crate) static OPENED: Cell<u32> = const { Cell::new(0) };
+        /// This part of this file can't be read.
+        pub(crate) static UNREADABLE: RefCell<Option<(&'static str, Range<u64>)>> =
+            const { RefCell::new(None) };
         /// Starting anew stops before this step.
         pub(crate) static STEP: Cell<Option<u8>> = const { Cell::new(None) };
     }
@@ -221,6 +242,62 @@ fn io<'a>(path: &'a Path, doing: &'static str) -> impl Fn(std::io::Error) -> Cor
 
 const DAMAGED: CoreError = CoreError::Private(PrivateTrouble::Damaged);
 
+/// Whether the disk let somebody open a file and couldn't read it. If that
+/// stays so, the file is damaged: that is how a bad sector shows.
+pub(crate) fn cant_read(e: &CoreError) -> bool {
+    matches!(e, CoreError::Store(StoreError::Io { doing: "read", .. }))
+}
+
+/// Fails if a test wants that `path` can't be read.
+fn readable(_path: &Path) -> Result<(), CoreError> {
+    #[cfg(test)]
+    if broken::UNREADABLE.with_borrow(|u| u.as_ref().is_some_and(|(n, _)| _path.ends_with(n))) {
+        return Err(io(_path, "read")(std::io::ErrorKind::Other.into()));
+    }
+    Ok(())
+}
+
+/// All of a file, or nothing if it isn't there.
+fn read_all(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    readable(path)?;
+    let mut all = Vec::new();
+    match File::open(path) {
+        Ok(mut f) => f.read_to_end(&mut all).map_err(io(path, "read"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(path, "open")(e)),
+    };
+    Ok(Some(all))
+}
+
+/// What can be read of it, and how many blocks can't.
+fn read_some(path: &Path) -> Result<(Vec<u8>, usize), CoreError> {
+    #[allow(unused_mut)]
+    let (mut all, mut bad) = read_what_can(path)?;
+    #[cfg(test)]
+    if broken::UNREADABLE.with_borrow(|u| u.as_ref().is_some_and(|(n, _)| path.ends_with(n)))
+        && let Some((_, r)) = broken::UNREADABLE.take()
+    {
+        // (The next one of that name is a new file.)
+        all[r.start as usize..r.end as usize].fill(0);
+        bad += 1;
+    }
+    Ok((all, bad))
+}
+
+/// Deletes a folder with both files. The keys are overwritten first.
+fn destroy(folder: &Path) -> Result<(), CoreError> {
+    if !folder.try_exists().map_err(io(folder, "look for"))? {
+        return Ok(());
+    }
+    let path = folder.join("private.keys");
+    if let Ok(mut f) = OpenOptions::new().write(true).open(&path) {
+        let len = f.metadata().map_or(0, |m| m.len());
+        let _ = std::io::copy(&mut std::io::repeat(0).take(len), &mut f);
+        let _ = f.sync_data();
+    }
+    std::fs::remove_dir_all(folder).map_err(io(folder, "remove"))
+}
+
 impl Vault {
     /// One without files: `trouble` says why, or they are off.
     pub(crate) fn closed(trouble: Option<PrivateTrouble>) -> Vault {
@@ -236,6 +313,7 @@ impl Vault {
             unwiped: Vec::new(),
             wiped: Vec::new(),
             dirty: false,
+            unnoted: false,
             failed: trouble == Some(PrivateTrouble::Disk),
             #[cfg(test)]
             disk_full: false,
@@ -250,7 +328,10 @@ impl Vault {
         if !super::switch::is_on() {
             return Ok(Vault::closed(None));
         }
+        #[cfg(test)]
+        broken::OPENED.set(broken::OPENED.get() + 1);
         let (now, new) = (dir.join(DIR), dir.join(NEW));
+        destroy(&dir.join(HALF))?;
         let is_new = new.try_exists().map_err(io(&new, "look for"))?;
         if is_new && !now.try_exists().map_err(io(&now, "look for"))? {
             // It was stopped between the two steps of starting anew.
@@ -261,7 +342,7 @@ impl Vault {
         let v = Vault::open_in(&now)?;
         if is_new {
             // It was stopped before that, and isn't needed any more.
-            std::fs::remove_dir_all(&new).map_err(io(&new, "remove"))?;
+            destroy(&new)?;
         }
         Ok(v)
     }
@@ -269,7 +350,7 @@ impl Vault {
     fn open_in(folder: &Path) -> Result<Vault, CoreError> {
         let (file, path) = (folder.join("private.kv"), folder.join("private.keys"));
         let is_there = file.try_exists().map_err(io(&file, "look for"))?;
-        let keys = read_optional(&path)?;
+        let keys = read_all(&path)?;
         let done = match &keys {
             None => 0,
             Some(k) if !k.starts_with(MAGIC) || k.len() < HEAD => return Err(DAMAGED),
@@ -294,11 +375,11 @@ impl Vault {
             if keys.is_none() && is_there {
                 return Err(DAMAGED);
             }
-            (number, flushed) = match map.get(&b"g"[..]) {
+            (number, flushed) = match map.get(LAST) {
                 None => (0, 0),
                 Some(g) => pair(g).ok_or(DAMAGED)?,
             };
-            if end == End::Damaged || number < done || done < flushed {
+            if matches!(end, End::Damaged | End::InPart) || number < done || done < flushed {
                 return Err(DAMAGED);
             }
             for (_, v) in map.iter().filter(|(k, _)| is_text(k)) {
@@ -309,7 +390,8 @@ impl Vault {
             }
             Ok(())
         };
-        let (kv, _repair) = KvStore::open_if(&file, fits).map_err(|e| match e {
+        readable(&file)?;
+        let (mut kv, _repair) = KvStore::open_if(&file, fits).map_err(|e| match e {
             CoreError::Store(StoreError::NotAPoochLog(_)) => DAMAGED,
             e => e,
         })?;
@@ -326,6 +408,7 @@ impl Vault {
             return Err(io(&file, "flush")(std::io::ErrorKind::Other.into()));
         }
         kv.flush()?;
+        kv.in_pieces_of(PIECE);
         // (Half a key at the end, from a write that was cut off, is a place.)
         let all = all.chunks(KEY);
         let slots = u32::try_from(all.len()).unwrap_or(u32::MAX);
@@ -341,8 +424,24 @@ impl Vault {
             };
             of.push(n);
         }
+        if number > done {
+            // It stopped before that could be noted, or flushed.
+            v.note();
+        }
         v.tidy();
         Ok(v)
+    }
+
+    /// Notes beside the keys which transaction was the last. (If it can't be
+    /// done now, the next one is.)
+    fn note(&mut self) {
+        let number = self.number;
+        if self
+            .write(MAGIC.len() as u64, &number.to_le_bytes())
+            .is_ok()
+        {
+            self.done = number;
+        }
     }
 
     /// Puts both files aside, where nobody touches them again, and starts
@@ -357,12 +456,27 @@ impl Vault {
         choose: impl FnOnce(Vec<(Vec<u8>, Vec<u8>)>, u64) -> Vec<Op>,
     ) -> Result<Vault, CoreError> {
         let (now, new) = (dir.join(DIR), dir.join(NEW));
-        if new.try_exists().map_err(io(&new, "look for"))? {
-            std::fs::remove_dir_all(&new).map_err(io(&new, "remove"))?;
+        let is_new = new.try_exists().map_err(io(&new, "look for"))?;
+        if !now.try_exists().map_err(io(&now, "look for"))? {
+            // An attempt before this one got as far as putting them aside:
+            // what there is now is what it has put together.
+            return if is_new {
+                Vault::open(dir)
+            } else {
+                Err(DAMAGED)
+            };
         }
-        let keys = read_optional(&now.join("private.keys"))?.unwrap_or_default();
-        let all = salvage(&now.join("private.kv"))?.into_iter();
-        let all = all.filter(|(k, _)| !matches!(&k[..], b"v" | b"g"));
+        destroy(&new)?;
+        let (file, path) = (now.join("private.kv"), now.join("private.keys"));
+        let none = |p: &Path| Ok::<_, CoreError>(!p.try_exists().map_err(io(p, "look for"))?);
+        if none(&file)? && none(&path)? {
+            return Err(DAMAGED);
+        }
+        let (keys, bad_keys) = read_some(&path)?;
+        let (records, bad) = read_some(&file)?;
+        let (all, over) = salvage(&records);
+        let all = all.into_iter();
+        let all = all.filter(|(k, _)| k != b"v" && k != LAST);
         // Of a text whose record is gone the key is still there, unless it was
         // deleted.
         let places = keys.get(HEAD..).unwrap_or(&[]).as_chunks::<KEY>().0;
@@ -382,15 +496,31 @@ impl Vault {
         // (A record and a key that belong together can both be damaged: one
         // text is lost then, and not two.)
         let lost = unread.max(alone.len() as u64);
-        let mut ops = choose(there, lost);
-        let mut v = Vault::open_in(&new)?;
-        while !ops.is_empty() {
-            let rest = ops.split_off(ops.len().min(AT_ONCE));
-            v.commit(std::mem::replace(&mut ops, rest), false)?;
+        // (Where neither can be read, nobody can tell how many.)
+        let lost = lost.max(u64::from(bad + bad_keys > 0));
+        let half = dir.join(HALF);
+        destroy(&half)?;
+        if let Err(e) = Vault::write_anew(&half, choose(there, lost)) {
+            let _ = destroy(&half);
+            return Err(e);
         }
-        v.flush().map_err(io(&v.path, "flush"))?;
-        drop(v);
+        std::fs::rename(&half, &new).map_err(io(&new, "replace"))?;
         step(1)?;
+        // If the keys are from an earlier day, they have some of texts that
+        // were deleted since. Those go: what is put aside stays there.
+        let gone = over.iter().filter(|(k, _)| is_text(k));
+        let gone = gone.filter(|(k, v)| text_of(&keys, k, v).is_some());
+        let gone: BTreeSet<u32> = gone.filter_map(|(_, v)| slot_of(v)).collect();
+        if !gone.is_empty() {
+            let mut options = OpenOptions::new();
+            let mut of = options.write(true).open(&path).map_err(io(&path, "open"))?;
+            for slot in gone {
+                let at = of.seek(SeekFrom::Start(place(slot)));
+                at.and_then(|_| of.write_all(&[0; KEY]))
+                    .map_err(io(&path, "write"))?;
+            }
+            of.sync_data().map_err(io(&path, "flush"))?;
+        }
         let free = |n: &u32| !dir.join(format!("{ASIDE}-{n}")).exists();
         let n = (1..).find(free).unwrap_or(1);
         let aside = dir.join(format!("{ASIDE}-{n}"));
@@ -400,6 +530,20 @@ impl Vault {
         std::fs::rename(&new, &now).map_err(io(&now, "replace"))?;
         sync_dir(dir)?;
         Vault::open(dir)
+    }
+
+    /// Makes both files in `folder`, with `ops` in them.
+    fn write_anew(folder: &Path, mut ops: Vec<Op>) -> Result<(), CoreError> {
+        let mut v = Vault::open_in(folder)?;
+        while !ops.is_empty() {
+            let rest = ops.split_off(ops.len().min(AT_ONCE));
+            v.commit(std::mem::replace(&mut ops, rest), false)?;
+        }
+        v.flush().map_err(io(&v.path, "flush"))?;
+        if let Some((kv, _)) = &mut v.files {
+            kv.compact()?;
+        }
+        step(0)
     }
 
     /// Whether a write failed, or they couldn't be opened. What is in memory
@@ -412,6 +556,11 @@ impl Vault {
     pub(crate) fn trouble(&self) -> Option<PrivateTrouble> {
         let failed = self.failed.then_some(PrivateTrouble::Disk);
         self.trouble.or(failed)
+    }
+
+    /// The number of the last transaction.
+    pub(crate) fn number(&self) -> u64 {
+        self.number
     }
 
     /// Whether there are files.
@@ -438,6 +587,7 @@ impl Vault {
         let Some((kv, keys)) = &self.files else {
             return Ok(Vec::new());
         };
+        readable(&self.path)?;
         let mut file = keys;
         let mut all = Vec::new();
         let read = file.seek(SeekFrom::Start(0));
@@ -528,16 +678,12 @@ impl Vault {
         }
         let number = self.number + 1;
         let g = [number.to_le_bytes(), self.flushed.to_le_bytes()].concat();
-        out.push(KvOp::Put(b"g".to_vec(), g.into()));
+        out.push(KvOp::Put(LAST.to_vec(), g.into()));
         if let Some((kv, _)) = &mut self.files {
             kv.commit(out)?;
         }
         self.number = number;
-        // (If it can't be noted now, the next one is.)
-        let noted = self.write(MAGIC.len() as u64, &number.to_le_bytes());
-        if noted.is_ok() {
-            self.done = number;
-        }
+        self.note();
         for slot in old {
             self.wipe(slot);
         }
@@ -562,7 +708,7 @@ impl Vault {
             Err(_) => &mut self.unwiped,
         };
         of.append(&mut self.wiped);
-        self.dirty = done.is_err();
+        (self.dirty, self.unnoted) = (done.is_err(), done.is_err());
         done
     }
 
@@ -578,6 +724,9 @@ impl Vault {
     pub(crate) fn tidy(&mut self) {
         for slot in std::mem::take(&mut self.unwiped) {
             self.wipe(slot);
+        }
+        if self.unnoted {
+            self.note();
         }
         if self.dirty {
             let _ = self.flush();
@@ -631,7 +780,7 @@ mod tests {
         let keys = std::fs::read(d.path().join(KEYS)).unwrap();
         let old = d.path().join("old");
         std::fs::write(&old, &bytes).unwrap();
-        let then = salvage(&old).unwrap().into_iter();
+        let then = salvage(&std::fs::read(&old).unwrap()).0.into_iter();
         let then = then.filter(|(k, _)| is_text(k));
         let then: Vec<_> = then.map(|(k, v)| text_of(&keys, &k, &v)).collect();
         assert_eq!(then, [None, Some(b"two again".to_vec())]);
@@ -917,6 +1066,261 @@ mod tests {
         assert!(!d.path().join(NEW).exists());
     }
 
+    /// The second step of starting anew fails, and somebody presses the
+    /// button again.
+    #[test]
+    fn starting_anew_twice_empties_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let ends = three(d.path());
+        let path = d.path().join(FILE);
+        let mut bad = std::fs::read(&path).unwrap();
+        bad[ends[0] + 30] ^= 1;
+        std::fs::write(&path, bad).unwrap();
+        broken::STEP.set(Some(2));
+        assert!(Vault::start_anew(d.path(), keep).is_err());
+        assert!(Vault::start_anew(d.path(), keep).is_err() || !d.path().join(NEW).exists());
+        broken::STEP.set(None);
+        let _ = Vault::start_anew(d.path(), keep);
+        let v = Vault::open(d.path()).unwrap();
+        assert_eq!(all(&v), [some("a"), some("c")]);
+        drop(v);
+        // And with neither file there is nothing to start from.
+        std::fs::remove_file(d.path().join(FILE)).unwrap();
+        std::fs::remove_file(d.path().join(KEYS)).unwrap();
+        assert!(Vault::start_anew(d.path(), keep).is_err());
+    }
+
+    /// The file was just written anew, in several pieces, and nothing was
+    /// added since. Damage anywhere in it is damage.
+    #[test]
+    fn damage_right_after_it_was_written_anew_is_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        for t in ["a", "b", "c"] {
+            let text = "x".repeat(3 << 20);
+            v.commit(vec![put(&format!("l/{t}"), &text)], false)
+                .unwrap();
+        }
+        v.files.as_mut().unwrap().0.compact().unwrap();
+        drop(v);
+        let good = both(d.path()).0.unwrap();
+        // Where the first piece ends.
+        let first = 8 + 12 + u32::from_le_bytes(*good[8..].first_chunk().unwrap()) as usize;
+        assert!(first < good.len());
+        let mut late = good.clone();
+        let end = late.len();
+        late[end - 10] ^= 1;
+        let mut long = good.clone();
+        long[first + 2] ^= 0x10;
+        let all = [
+            ("the last piece", late),
+            ("a length", long),
+            ("half of it", good[..good.len() / 2].to_vec()),
+            ("only the first piece", good[..first].to_vec()),
+        ];
+        for (what, bytes) in all {
+            std::fs::write(d.path().join(FILE), bytes).unwrap();
+            is_left_alone(d.path(), what);
+        }
+        std::fs::write(d.path().join(FILE), good).unwrap();
+        assert!(Vault::open(d.path()).is_ok());
+    }
+
+    /// A part of a file can't be read, as on a disk with a bad sector. All
+    /// outside of it goes on.
+    #[test]
+    fn a_block_that_cant_be_read_costs_only_itself() {
+        for name in [FILE, KEYS] {
+            let d = tempfile::tempdir().unwrap();
+            let mut v = Vault::open(d.path()).unwrap();
+            let text = |n| format!("{n} {}", "x".repeat(60));
+            for n in 0..300 {
+                v.commit(vec![put(&format!("l/{n:03}"), &text(n))], false)
+                    .unwrap();
+            }
+            drop(v);
+            broken::UNREADABLE.set(Some((name, 4096..8192)));
+            let why = Vault::open(d.path()).err();
+            assert!(why.is_some_and(|e| cant_read(&e)), "{name}");
+            let mut lost = 0;
+            let v = Vault::start_anew(d.path(), |all, n| {
+                lost = n;
+                keep(all, n)
+            });
+            broken::UNREADABLE.set(None);
+            let there = all(&v.unwrap());
+            assert!(there.len() > 150, "{name}: {}", there.len());
+            assert_eq!(there.len() as u64 + lost, 300, "{name}");
+            for t in there {
+                let t = t.unwrap();
+                let n: u32 = t.split(' ').next().unwrap().parse().unwrap();
+                assert_eq!(t, text(n));
+            }
+        }
+    }
+
+    /// One wrong byte costs the messages near it, also in a file that was
+    /// written anew.
+    #[test]
+    fn one_wrong_byte_costs_little() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        let text = "x".repeat(1900);
+        let many = |n| put(&format!("l/{n:04}"), &text);
+        v.commit((0..1000).map(many).collect(), false).unwrap();
+        v.files.as_mut().unwrap().0.compact().unwrap();
+        drop(v);
+        for round in 0..2 {
+            let path = d.path().join(FILE);
+            let mut bad = std::fs::read(&path).unwrap();
+            let at = bad.len() / 2;
+            bad[at] ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            let v = Vault::start_anew(d.path(), keep).unwrap();
+            // The second time the file is one that starting anew has made.
+            let there = all(&v).len();
+            assert!(there > 900, "{round}: {there}");
+        }
+    }
+
+    /// The keys are from before a text was deleted. They don't stay beside
+    /// it.
+    #[test]
+    fn what_was_deleted_cant_be_read_in_what_is_put_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "a secret"), put("l/b", "two")], false)
+            .unwrap();
+        let keys = both(d.path()).1.unwrap();
+        v.commit(vec![Op::Delete(b"l/a".to_vec())], true).unwrap();
+        v.commit(vec![put("l/c", "three")], false).unwrap();
+        v.commit(vec![put("l/b", "two again")], true).unwrap();
+        drop(v);
+        let records = both(d.path()).0.unwrap();
+        std::fs::write(d.path().join(KEYS), keys).unwrap();
+        is_left_alone(d.path(), "older keys");
+        drop(Vault::start_anew(d.path(), keep).unwrap());
+        let aside = d.path().join(format!("{ASIDE}-1"));
+        let keys = std::fs::read(aside.join("private.keys")).unwrap();
+        assert!(std::fs::read(aside.join("private.kv")).unwrap() == records);
+        // Whatever name and place: nothing opens the two that are gone.
+        for name in [&b"l/a"[..], b"l/b"] {
+            for at in 0..records.len() {
+                let Some(len) = records[at..].first_chunk() else {
+                    break;
+                };
+                let len = u32::from_le_bytes(*len) as usize;
+                let value = records[at + 4..].get(..len).filter(|_| len < 200);
+                let text = value.and_then(|v| text_of(&keys, name, v));
+                assert_eq!(text, None);
+            }
+        }
+    }
+
+    /// A name or an ID that somebody else chose looks like a record that
+    /// deletes everything. Nobody falls for it.
+    #[test]
+    fn a_record_in_a_record_deletes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "one"), put("l/b", "two")], false)
+            .unwrap();
+        let start = both(d.path()).0.unwrap().len();
+        // As `KvOp::DeletePrefix(b"l/")`, with the right checksum.
+        let other = d.path().join("other");
+        let (mut kv, _) = KvStore::open(&other).unwrap();
+        kv.commit(vec![KvOp::DeletePrefix(b"l/".to_vec())]).unwrap();
+        drop(kv);
+        let planted = std::fs::read(&other).unwrap()[8..].to_vec();
+        assert!(planted.len() <= 32);
+        v.commit(vec![Op::Put(b"f/x".to_vec(), planted)], false)
+            .unwrap();
+        v.commit(vec![put("l/c", "three")], false).unwrap();
+        drop(v);
+        let path = d.path().join(FILE);
+        let good = std::fs::read(&path).unwrap();
+        // One wrong byte in the record around it: in its text, or in how
+        // long it is.
+        for at in [start + 12, start] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            let other = d.path().join("bad");
+            std::fs::write(&other, bad).unwrap();
+            let all = salvage(&std::fs::read(&other).unwrap()).0;
+            for name in [&b"l/a"[..], b"l/b", b"l/c"] {
+                assert!(all.contains_key(name), "{at}");
+            }
+        }
+    }
+
+    /// The same with one that deletes a single message, whose ID everybody in
+    /// the conversation knows. Where only the text around it is damaged, its
+    /// end is known, and nobody looks inside.
+    #[test]
+    fn a_record_in_a_damaged_text_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "one")], false).unwrap();
+        let start = both(d.path()).0.unwrap().len();
+        let other = d.path().join("other");
+        let (mut kv, _) = KvStore::open(&other).unwrap();
+        kv.commit(vec![KvOp::Delete(b"l/a".to_vec())]).unwrap();
+        drop(kv);
+        let planted = std::fs::read(&other).unwrap()[8..].to_vec();
+        v.commit(vec![Op::Put(b"f/x".to_vec(), planted)], false)
+            .unwrap();
+        v.commit(vec![put("l/b", "two")], false).unwrap();
+        drop(v);
+        let mut bad = both(d.path()).0.unwrap();
+        bad[start + 12] ^= 1;
+        let all = salvage(&bad).0;
+        assert!(all.contains_key(&b"l/a"[..]) && all.contains_key(&b"l/b"[..]));
+    }
+
+    /// The number beside the keys is a second old after a power cut. The
+    /// next start puts that right, and doesn't wait for the next message.
+    #[test]
+    fn the_next_start_notes_what_it_found() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "one")], false).unwrap();
+        let keys = both(d.path()).1.unwrap();
+        v.commit(vec![put("p/a", "open")], false).unwrap();
+        drop(v);
+        let right = both(d.path()).1.unwrap();
+        assert!(keys != right);
+        std::fs::write(d.path().join(KEYS), keys).unwrap();
+        drop(Vault::open(d.path()).unwrap());
+        assert!(both(d.path()).1.unwrap() == right);
+    }
+
+    /// The disk is full while it starts anew. Nothing of the attempt stays,
+    /// and nobody takes half of it for all.
+    #[test]
+    fn half_an_attempt_is_never_used() {
+        for stops in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            three(d.path());
+            std::fs::write(d.path().join(FILE), b"whatever").unwrap();
+            broken::STEP.set(Some(0));
+            assert!(Vault::start_anew(d.path(), |_, _| vec![put("l/a", "a")]).is_err());
+            broken::STEP.set(None);
+            let names = std::fs::read_dir(d.path()).unwrap();
+            let names = names.map(|f| f.unwrap().file_name());
+            assert_eq!(names.collect::<Vec<_>>(), [DIR]);
+            if stops {
+                // As if it had stopped just there.
+                let half = d.path().join(HALF);
+                std::fs::create_dir(&half).unwrap();
+                std::fs::write(half.join("private.keys"), b"POOCHKY1").unwrap();
+                std::fs::rename(d.path().join(DIR), d.path().join("mine")).unwrap();
+                let v = Vault::open(d.path()).unwrap();
+                assert_eq!(all(&v), []);
+                assert!(!half.exists());
+            }
+        }
+    }
+
     /// Everything that can happen to the two files, in any order, against a
     /// list of what was said.
     #[test]
@@ -925,6 +1329,7 @@ mod tests {
         let cases = std::env::var("PROPTEST_CASES").ok();
         let cases = cases.and_then(|v| v.parse().ok()).unwrap_or(256);
         let (mut refused, mut cut, mut both_old) = (0, 0, 0);
+        let (mut anew, mut unread, mut again) = (0, 0, 0);
         for seed in 0..cases {
             let mut rng = SimRng::new(seed);
             let d = tempfile::tempdir().unwrap();
@@ -967,12 +1372,19 @@ mod tests {
                 let day = both(d.path());
                 days.push((day.0.unwrap(), day.1.unwrap(), there.clone()));
             }
+            if rng.below(3) == 0 {
+                // It was just written anew, in several pieces.
+                let kv = &mut v.files.as_mut().unwrap().0;
+                kv.in_pieces_of(rng.range(60, 300) as usize);
+                kv.compact().unwrap();
+                anew += 1;
+            }
             drop(v);
             let name = [FILE, KEYS][rng.index(2)];
             let mut bytes = std::fs::read(file(name)).unwrap();
             let old = rng.index(days.len());
             let last = old + 1 == days.len();
-            let what = rng.below(5);
+            let what = rng.below(6);
             match what {
                 0 => {
                     let at = rng.index(bytes.len());
@@ -988,6 +1400,13 @@ mod tests {
                     let (kv, keys, _) = &days[old];
                     let of = if name == FILE { kv } else { keys };
                     std::fs::write(file(name), of).unwrap();
+                }
+                // A part of it can't be read.
+                4 => {
+                    let at = rng.index(bytes.len());
+                    let end = bytes.len().min(at + rng.range(1, 200) as usize);
+                    broken::UNREADABLE.set(Some((name, at as u64..end as u64)));
+                    unread += 1;
                 }
                 // Both are from the same moment: nobody can tell.
                 _ => {
@@ -1007,14 +1426,24 @@ mod tests {
                     all(&v)
                 }
                 Err(e) => {
-                    assert!(matches!(e, CoreError::Private(PrivateTrouble::Damaged)));
+                    let damaged = matches!(e, CoreError::Private(PrivateTrouble::Damaged));
+                    assert!(damaged || (what == 4 && cant_read(&e)), "seed {seed}: {e}");
                     assert!(both(d.path()) == was, "seed {seed}: changed");
                     refused += 1;
                     let mut lost = 0;
-                    let v = Vault::start_anew(d.path(), |all, n| {
+                    let mut choose = |all, n| {
                         lost = n;
                         keep(all, n)
-                    });
+                    };
+                    if rng.below(3) == 0 {
+                        // It fails somewhere, and somebody tries again.
+                        broken::STEP.set(Some(rng.below(3) as u8));
+                        assert!(Vault::start_anew(d.path(), &mut choose).is_err());
+                        broken::STEP.set(None);
+                        again += 1;
+                    }
+                    let v = Vault::start_anew(d.path(), &mut choose);
+                    broken::UNREADABLE.take();
                     let texts = all(&v.unwrap());
                     assert!(texts.iter().all(Option::is_some), "seed {seed}");
                     for t in texts.iter().flatten() {
@@ -1034,6 +1463,7 @@ mod tests {
             }
         }
         println!("{refused} refused, {cut} opened, {both_old} both old");
+        println!("{anew} written anew, {unread} not readable, {again} tried again");
         assert!(refused > 20 && cut > 0 && both_old > 0);
     }
 

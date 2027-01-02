@@ -102,7 +102,7 @@ use super::letter::{
     MAX_TEXT, Place, Signed, Start, Stated, Unread, conversation, envelope_info, join, pad, split,
     unpad,
 };
-use super::vault::{Op as KvOp, PrivateTrouble, Vault};
+use super::vault::{Op as KvOp, PrivateTrouble, Vault, cant_read};
 use super::{EnvelopeId, KEEP_DAYS, MAX_IDS, MailMsg, NotTaken, Receipt, Run, sized};
 use crate::Out;
 use crate::error::CoreError;
@@ -143,6 +143,16 @@ const NEWER_EACH: usize = 2 << 20;
 const MAX_JUNK: usize = 2000;
 /// Ticks until what was overwritten is flushed to the disk (a second).
 const TIDY: u64 = 20;
+/// Ticks after which a file that can be opened and not read counts as
+/// damaged (a minute).
+const UNREAD: u64 = 60 * TIDY;
+
+/// For how long it is left alone after so many failures in a row: a second,
+/// then longer and longer, at most 16 seconds. Each try reads
+/// everything, and a disk that can't read can take seconds to say so.
+fn rest(failures: u32) -> u64 {
+    TIDY << failures.min(4)
+}
 /// Why something waits when nobody it is for can get it.
 const NO_DEVICE: &str = "they haven't signed in with their device yet";
 /// More than this is just "many".
@@ -218,7 +228,9 @@ pub struct PrivateMessage {
     /// Its author had seen a letter that isn't here.
     pub after_missing: bool,
     /// Its device signed two different letters with one number: it told
-    /// different people, or devices, different things.
+    /// different people, or devices, different things. Or its files were
+    /// damaged and it doesn't know any more which numbers it has used. So
+    /// don't say that somebody is dishonest.
     pub twice: bool,
     /// The server told its author something else than this device, about the
     /// time when somebody was put out. One of the two, the server or the
@@ -580,9 +592,6 @@ pub struct Private {
     junk: BTreeMap<EnvelopeId, Junk>,
     /// Records that can't be read, counted at each start.
     damaged: u64,
-    /// Letters of this device of which nobody can tell any more how far they
-    /// came.
-    unsure: BTreeSet<LetterId>,
     /// What you have been told ([`MemberCore::private_noticed`]).
     noticed: [u64; 4],
     unopened: u64,
@@ -632,6 +641,14 @@ pub struct Private {
     came: Came,
     /// The files can't be opened: when it is tried again.
     try_at: Option<u64>,
+    /// A write failed, and the files could be opened again. They are left
+    /// alone until then, unless somebody writes something: the number of
+    /// the last transaction was this.
+    resting: Option<(u64, u64)>,
+    /// So often in a row something went wrong with the files.
+    failures: u32,
+    /// Since when they can be opened and not read.
+    unread_since: Option<u64>,
 }
 
 /// Says how much there is, never who or what.
@@ -651,6 +668,35 @@ fn number(b: Option<&[u8]>) -> u64 {
 }
 
 /// How many couldn't be opened, were refused, and weren't delivered.
+/// How many days it has counted, and the date of the last.
+fn read_day(b: Option<&[u8]>) -> (u64, u64) {
+    let mut d = Dec::new(b.unwrap_or_default());
+    let mut read = || {
+        d.array_of(2)?;
+        Ok::<_, WireError>((d.u64()?, d.u64()?))
+    };
+    read().unwrap_or_default()
+}
+
+/// How many losses you were told of, by kind.
+fn read_told(b: Option<&[u8]>) -> [u64; 4] {
+    let mut d = Dec::new(b.unwrap_or_default());
+    let mut read = || {
+        d.array_of(4)?;
+        Ok::<_, WireError>([d.u64()?, d.u64()?, d.u64()?, d.u64()?])
+    };
+    read().unwrap_or_default()
+}
+
+fn write_told(all: [u64; 4]) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.array(4);
+    for n in all {
+        e.u64(n);
+    }
+    e.into_bytes()
+}
+
 fn read_counts(b: Option<&[u8]>) -> (u64, u64, u64) {
     let mut d = Dec::new(b.unwrap_or_default());
     let mut read = || {
@@ -751,6 +797,19 @@ impl Post {
         })
     }
 
+    /// For a letter of which nobody can tell any more who has it. It can be
+    /// handed over again: who has it knows it.
+    fn forgotten(day: u64) -> Post {
+        Post {
+            sent: false,
+            day,
+            failed: Some("This device can't tell any more whether it went out.".into()),
+            stops: Vec::new(),
+            lost: Vec::new(),
+            stayed: false,
+        }
+    }
+
     fn only_mine(&self, me: &IdentityId) -> bool {
         self.stops.iter().all(|s| s.whose == *me)
     }
@@ -786,11 +845,14 @@ impl Private {
     /// they are closed, and everything else in the app works.
     pub(crate) fn open(dir: &Path, me: IdentityId) -> Private {
         Private::read(Vault::open(dir), me).unwrap_or_else(|e| {
+            let since = cant_read(&e).then_some(0);
             let why = match e {
                 CoreError::Private(why) => why,
                 _ => PrivateTrouble::Disk,
             };
-            Private::empty(Vault::closed(Some(why)), me)
+            let mut p = Private::empty(Vault::closed(Some(why)), me);
+            p.unread_since = since;
+            p
         })
     }
 
@@ -810,7 +872,6 @@ impl Private {
             locked_out: false,
             junk: BTreeMap::new(),
             damaged: 0,
-            unsure: BTreeSet::new(),
             noticed: [0; 4],
             unopened: 0,
             refused: 0,
@@ -840,6 +901,9 @@ impl Private {
             heard: Vec::new(),
             came: Came::new(),
             try_at: None,
+            resting: None,
+            failures: 0,
+            unread_since: None,
             kv,
         }
     }
@@ -859,22 +923,8 @@ impl Private {
             (p.missed, p.tally) = read().unwrap_or_default();
         }
         (p.unopened, p.refused, p.undelivered) = read_counts(p.kv.get(b"u"));
-        if let Some(b) = p.kv.get(b"d") {
-            let mut d = Dec::new(b);
-            let mut read = || {
-                d.array_of(2)?;
-                Ok::<_, WireError>((d.u64()?, d.u64()?))
-            };
-            (p.day, p.date) = read().unwrap_or_default();
-        }
-        if let Some(b) = p.kv.get(b"s") {
-            let mut d = Dec::new(b);
-            let mut read = || {
-                d.array_of(4)?;
-                Ok::<_, WireError>([d.u64()?, d.u64()?, d.u64()?, d.u64()?])
-            };
-            p.noticed = read().unwrap_or_default();
-        }
+        (p.day, p.date) = read_day(p.kv.get(b"d"));
+        p.noticed = read_told(p.kv.get(b"s"));
         let id = |k: &[u8]| Hash::from_slice(&k[2..]).unwrap_or(Hash::ZERO);
         let mut damaged = 0;
         for (k, v) in p.kv.scan(b"t/") {
@@ -976,11 +1026,10 @@ impl Private {
             p.know(id, l);
         }
         for (id, post) in posts {
-            let Ok(post) = post else {
+            let post = post.unwrap_or_else(|_| {
                 damaged += 1;
-                p.unsure.insert(id);
-                continue;
-            };
+                Post::forgotten(p.day)
+            });
             p.look_astray(&id, &post);
             let stayed = post.stayed && post.failed.is_some();
             p.put_post(id, post);
@@ -996,6 +1045,8 @@ impl Private {
         let last = p.items.keys().next_back();
         p.next_item = p.next_item.max(last.map_or(0, |n| n + 1));
         p.damaged = damaged;
+        // A text that couldn't be read when you were told can be fine now.
+        p.noticed[1] = p.noticed[1].min(p.losses()[1]);
         Ok(p)
     }
 
@@ -1188,7 +1239,7 @@ impl Private {
         });
         let unsure = |of: &LetterId| {
             let given_up = |p: &Post| !p.sent && p.failed.is_some();
-            self.unsure.contains(of) || self.posts.get(of).is_some_and(given_up)
+            self.posts.get(of).is_some_and(given_up)
         };
         if edited || all().any(unsure) {
             return Forgotten::OnItsWay { to_others: true };
@@ -1565,14 +1616,15 @@ impl Private {
     /// Something from the server. What can't be kept isn't confirmed, and so
     /// it waits there.
     pub(crate) fn hear(&mut self, m: MailMsg) {
-        if self.kv.is_open() {
+        // (While the disk fails nobody reads it, and it comes again.)
+        if self.kv.is_open() && !self.kv.failed() && self.resting.is_none() {
             self.heard.push(m);
         }
     }
 
     /// What goes on when it starts anew ([`MemberCore::private_start_anew`]),
     /// of all that can still be read. What can't is counted.
-    fn choose(all: Vec<(Vec<u8>, Vec<u8>)>, lost: u64, device: &PublicKey) -> Vec<KvOp> {
+    pub(super) fn choose(all: Vec<(Vec<u8>, Vec<u8>)>, lost: u64, device: &PublicKey) -> Vec<KvOp> {
         let mut there: BTreeMap<Vec<u8>, Vec<u8>> = all.into_iter().collect();
         // Where one of yours was handed over makes no sense without it.
         let letters: BTreeSet<Vec<u8>> = there
@@ -1581,14 +1633,24 @@ impl Private {
             .collect();
         there.retain(|k, _| k.strip_prefix(b"p/").is_none_or(|id| letters.contains(id)));
         // A number that you used already isn't used again, as far as can be
-        // told from what is here.
+        // told from what is here. And of one of yours that is younger than
+        // what is kept of each, it was written where it was handed over. If
+        // that is lost, it doesn't pass for sent.
         let mut last: BTreeMap<Hash, u64> = BTreeMap::new();
-        for (_, v) in there.iter().filter(|(k, _)| k.starts_with(b"l/")) {
-            if let Ok(k) = Kept::decode(v)
-                && k.letter().device == *device
-            {
-                let n = last.entry(k.letter().talk).or_default();
-                *n = k.letter().n.max(*n);
+        let all = there.iter().filter_map(|(k, v)| {
+            let id = k.strip_prefix(b"l/")?;
+            Some((id.to_vec(), Kept::decode(v).ok()?))
+        });
+        let all: Vec<(Vec<u8>, Kept)> = all.collect();
+        let (day, date) = read_day(there.get(&b"d"[..]).map(|v| &v[..]));
+        let newest = all.iter().map(|(_, k)| k.arrived).max().unwrap_or(0);
+        let now = newest.max(date.saturating_mul(DAY_MS));
+        for (id, k) in all.iter().filter(|(_, k)| k.letter().device == *device) {
+            let n = last.entry(k.letter().talk).or_default();
+            *n = k.letter().n.max(*n);
+            let post = there.entry([b"p/", &id[..]].concat());
+            if k.arrived.saturating_add(LONG * DAY_MS) > now {
+                post.or_insert_with(|| Post::forgotten(day).encode());
             }
         }
         for (talk, n) in last {
@@ -1597,6 +1659,11 @@ impl Private {
             there.insert(name, n.to_be_bytes().to_vec());
         }
         let mut said = read_counts(there.get(&b"u"[..]).map(|v| &v[..]));
+        // (You may have been told of more than there is now. What is lost
+        // today must not pass for that.)
+        let mut told = read_told(there.get(&b"s"[..]).map(|v| &v[..]));
+        told[1] = told[1].min(said.0);
+        there.insert(b"s".to_vec(), write_told(told));
         said.0 += lost;
         there.insert(b"u".to_vec(), write_counts(said));
         there.into_iter().map(|(k, v)| KvOp::Put(k, v)).collect()
@@ -1910,7 +1977,7 @@ impl Private {
     }
 
     /// Those of them that you haven't been told.
-    fn news(&self, kind: usize) -> u64 {
+    pub(super) fn news(&self, kind: usize) -> u64 {
         self.losses()[kind].saturating_sub(self.noticed[kind])
     }
 
@@ -2201,6 +2268,7 @@ impl MemberCore {
         if !self.private.kv.failed() {
             return done;
         }
+        let tick = self.ticks();
         let was = &self.private;
         #[cfg(test)]
         let out = was.locked_out;
@@ -2217,22 +2285,35 @@ impl MemberCore {
             Err(CoreError::Private(why)) if why != PrivateTrouble::Disk => {
                 Private::empty(Vault::closed(Some(why)), was.me)
             }
-            Err(_) => {
-                let tick = self.ticks();
+            Err(e) => {
                 let p = &mut self.private;
-                p.changed |= p.try_at.is_none();
-                p.try_at = Some(tick + TIDY);
-                return done.and(Err(CoreError::Private(PrivateTrouble::Disk)));
+                let since = p.unread_since.unwrap_or(tick);
+                p.unread_since = cant_read(&e).then_some(since);
+                if !cant_read(&e) || tick < since + UNREAD {
+                    p.changed |= p.try_at.is_none();
+                    p.try_at = Some(tick + rest(p.failures));
+                    p.failures += 1;
+                    return done.and(Err(CoreError::Private(PrivateTrouble::Disk)));
+                }
+                // It won't get better by itself.
+                Private::empty(Vault::closed(Some(PrivateTrouble::Damaged)), p.me)
             }
         };
+        let was = &self.private;
         p.day_at = was.day_at;
         p.changed = true;
+        p.failures = was.failures + 1;
+        // (If they couldn't be opened, it has waited already.)
+        let waited = was.try_at.is_some();
+        if p.kv.is_open() && !waited {
+            p.resting = Some((tick + rest(was.failures), p.kv.number()));
+        }
         #[cfg(test)]
         {
             p.kv.disk_full = was.kv.disk_full;
         }
         self.private = p;
-        if *self.auth() == AuthState::Ready {
+        if waited && *self.auth() == AuthState::Ready {
             self.collect_private();
         }
         done
@@ -2242,7 +2323,8 @@ impl MemberCore {
     /// there is nothing to see, or only what was there before, and every
     /// call that changes something fails and says the same.
     pub fn private_trouble(&self) -> Option<PrivateTrouble> {
-        self.private.kv.trouble()
+        let resting = self.private.resting.map(|_| PrivateTrouble::Disk);
+        self.private.kv.trouble().or(resting)
     }
 
     /// Before anything is changed: what is in memory is what is on the disk.
@@ -2582,11 +2664,6 @@ impl MemberCore {
             return None;
         }
         let p = &self.private;
-        if p.unsure.contains(id) {
-            return Some(PrivateState::NotSent(
-                "This device can't tell any more whether it went out.".into(),
-            ));
-        }
         let Some(post) = p.posts.get(id).filter(|post| !post.sent) else {
             return Some(PrivateState::Sent);
         };
@@ -2777,8 +2854,23 @@ impl MemberCore {
         } else {
             self.private_or_back(Ok(()))
         };
-        let done = if done.is_ok() && self.private.kv.is_open() && !self.private.kv.failed() {
+        if let Some((until, number)) = self.private.resting
+            && (tick >= until || self.private.kv.number() > number)
+        {
+            self.private.resting = None;
+            self.private.changed = true;
+            if *self.auth() == AuthState::Ready {
+                self.collect_private();
+            }
+        }
+        let p = &self.private;
+        let works = p.kv.is_open() && !p.kv.failed() && p.resting.is_none();
+        let done = if done.is_ok() && works {
+            let number = p.kv.number();
             let done = self.step_private();
+            if done.is_ok() && self.private.kv.number() > number {
+                self.private.failures = 0;
+            }
             self.private_or_back(done)
         } else {
             done

@@ -45,6 +45,7 @@ pub mod channels;
 pub mod checks;
 pub mod cleanup;
 pub mod control;
+pub mod damage;
 pub mod device;
 pub mod device_news;
 pub mod devices;

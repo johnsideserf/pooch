@@ -34,6 +34,7 @@ mod lasting;
 mod limits;
 mod months;
 mod random;
+mod repair;
 mod screens;
 
 const DEVICES: [&str; 4] = ["alice", "alice2", "bob", "bob2"];
