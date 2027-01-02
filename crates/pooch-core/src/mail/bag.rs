@@ -228,7 +228,9 @@ pub struct PrivateMessage {
     /// Its author had seen a letter that isn't here.
     pub after_missing: bool,
     /// Its device signed two different letters with one number: it told
-    /// different people, or devices, different things.
+    /// different people, or devices, different things. Or its files were
+    /// damaged and it doesn't know any more which numbers it has used. So
+    /// don't say that somebody is dishonest.
     pub twice: bool,
     /// The server told its author something else than this device, about the
     /// time when somebody was put out. One of the two, the server or the

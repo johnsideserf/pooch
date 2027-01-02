@@ -1305,6 +1305,7 @@ mod tests {
         let cases = std::env::var("PROPTEST_CASES").ok();
         let cases = cases.and_then(|v| v.parse().ok()).unwrap_or(256);
         let (mut refused, mut cut, mut both_old) = (0, 0, 0);
+        let (mut anew, mut unread, mut again) = (0, 0, 0);
         for seed in 0..cases {
             let mut rng = SimRng::new(seed);
             let d = tempfile::tempdir().unwrap();
@@ -1347,12 +1348,19 @@ mod tests {
                 let day = both(d.path());
                 days.push((day.0.unwrap(), day.1.unwrap(), there.clone()));
             }
+            if rng.below(3) == 0 {
+                // It was just written anew, in several pieces.
+                let kv = &mut v.files.as_mut().unwrap().0;
+                kv.in_pieces_of(rng.range(60, 300) as usize);
+                kv.compact().unwrap();
+                anew += 1;
+            }
             drop(v);
             let name = [FILE, KEYS][rng.index(2)];
             let mut bytes = std::fs::read(file(name)).unwrap();
             let old = rng.index(days.len());
             let last = old + 1 == days.len();
-            let what = rng.below(5);
+            let what = rng.below(6);
             match what {
                 0 => {
                     let at = rng.index(bytes.len());
@@ -1368,6 +1376,13 @@ mod tests {
                     let (kv, keys, _) = &days[old];
                     let of = if name == FILE { kv } else { keys };
                     std::fs::write(file(name), of).unwrap();
+                }
+                // A part of it can't be read.
+                4 => {
+                    let at = rng.index(bytes.len());
+                    let end = bytes.len().min(at + rng.range(1, 200) as usize);
+                    broken::UNREADABLE.set(Some((name, at as u64..end as u64)));
+                    unread += 1;
                 }
                 // Both are from the same moment: nobody can tell.
                 _ => {
@@ -1387,14 +1402,24 @@ mod tests {
                     all(&v)
                 }
                 Err(e) => {
-                    assert!(matches!(e, CoreError::Private(PrivateTrouble::Damaged)));
+                    let damaged = matches!(e, CoreError::Private(PrivateTrouble::Damaged));
+                    assert!(damaged || (what == 4 && cant_read(&e)), "seed {seed}: {e}");
                     assert!(both(d.path()) == was, "seed {seed}: changed");
                     refused += 1;
                     let mut lost = 0;
-                    let v = Vault::start_anew(d.path(), |all, n| {
+                    let mut choose = |all, n| {
                         lost = n;
                         keep(all, n)
-                    });
+                    };
+                    if rng.below(3) == 0 {
+                        // It fails somewhere, and somebody tries again.
+                        broken::STEP.set(Some(rng.below(3) as u8));
+                        assert!(Vault::start_anew(d.path(), &mut choose).is_err());
+                        broken::STEP.set(None);
+                        again += 1;
+                    }
+                    let v = Vault::start_anew(d.path(), &mut choose);
+                    broken::UNREADABLE.take();
                     let texts = all(&v.unwrap());
                     assert!(texts.iter().all(Option::is_some), "seed {seed}");
                     for t in texts.iter().flatten() {
@@ -1414,6 +1439,7 @@ mod tests {
             }
         }
         println!("{refused} refused, {cut} opened, {both_old} both old");
+        println!("{anew} written anew, {unread} not readable, {again} tried again");
         assert!(refused > 20 && cut > 0 && both_old > 0);
     }
 
