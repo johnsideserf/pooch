@@ -24,8 +24,10 @@ use crate::moderation::BanWith;
 use crate::send::Draft;
 
 mod apart;
+mod damage;
 mod findings;
 mod format;
+mod fourth;
 mod golden;
 mod kinds;
 mod lasting;
@@ -50,17 +52,16 @@ fn readable(profile: &Path) -> Vec<u8> {
     let keys = std::fs::read(profile.join(vault::KEYS)).unwrap();
     let mut out = all.clone();
     let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("then");
     // The file as it was after each transaction (`kv.rs`).
     let mut end = 8;
     while let Some(len) = all.get(end..end + 4) {
         end += 12 + u32::from_le_bytes(len.try_into().unwrap()) as usize;
-        std::fs::write(dir.path().join(vault::FILE), &all[..end]).unwrap();
-        std::fs::write(dir.path().join(vault::KEYS), &keys).unwrap();
-        let v = vault::Vault::open(dir.path()).unwrap();
-        for prefix in [b"l/", b"o/", b"w/", b"x/", b"q/"] {
-            let texts = v.texts(prefix).unwrap();
-            out.extend(texts.into_iter().filter_map(|(_, t)| t).flatten());
-        }
+        std::fs::write(&file, &all[..end]).unwrap();
+        let (kv, _) = pooch_store::KvStore::open(&file).unwrap();
+        let texts = kv.map().iter().filter(|(k, _)| vault::is_text(k));
+        let texts = texts.filter_map(|(k, v)| vault::text_of(&keys, k, v));
+        out.extend(texts.flatten());
     }
     out
 }
@@ -669,6 +670,13 @@ fn the_log_says_nothing() {
             .any(|s| *s != PrivateState::Sent),
         "at the limit"
     );
+    // Only who sent so much. Not to whom.
+    let (alice, name) = (c.identity("alice").unwrap(), None);
+    let flood = crate::host::HostEvent::MailFlood {
+        identity: alice,
+        name,
+    };
+    assert_eq!(c.host.next_event(), Some(flood));
     assert!(c.host.next_event().is_none());
 }
 

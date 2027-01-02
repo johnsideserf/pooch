@@ -145,9 +145,16 @@ This is to replace what 4.4a says about direct messages ([protocol outline](prot
 - **A dishonest server can withhold letters.** That shows once a later one from the same device arrives, or an answer to it, and not before. A device that is new can't tell what it lacks from what is older than itself.
 - **An author can tell people different things.** Two different letters with the same number are marked where both arrive. If each goes to another device, neither shows a mark until somebody answers.
 - **A deletion is a request.** Pooch removes the text on every device that gets it, and doesn't hand over what was still waiting in the author's app. The rest stays, signed: who wrote something to whom, when, and in answer to what. Where the text never was, Pooch shows nothing, but a changed app can. A changed app can also keep the text, and so can a backup or a device that doesn't come online any more. On a device the key to each text is overwritten; what the disk itself keeps of overwritten places is out of Pooch's reach. An envelope that waits already is delivered first.
+- **Deleted text stays longer on a device in these cases:**
+  - A letter that can't be judged yet, because its app waits for word of a removal, keeps its text until it can, for about 91 days at most, even if its deletion is there.
+  - You take something back without a connection: your own text stays until the deletion is signed. The app shows that.
+  - The disk refuses to overwrite a key. Pooch tries again every second, and at the next start.
+  - **Files that were put aside after damage** hold every message that wasn't deleted by then. Pooch never removes them: whoever wants them gone deletes the folders `private.damaged-…` in the community's folder. A server's `mailbox.slots.damaged` is the same for envelopes that waited.
+  - Memory isn't cleared, so swap space and crash reports can hold text.
 - **Everybody in a conversation can prove** to others what somebody wrote in it, because letters are signed. That is so today as well.
 - **Whoever records envelopes and later steals a device** can open those from about the last four months ([protocol outline](protocol-outline.md), 8). What was shown on it is there anyway.
 - **"Delete here only"** on something of yours that nobody else can have yet: it is never sent. That goes by what the server says; one that lies can keep an envelope it claims not to have taken, and deliver it. If the message is or may be out, it keeps your own text on your disk, unseen, until everybody it is for has it, for 90 days at most. Otherwise they would get a letter without its text. That still happens if the server is put back from an older copy after your app let go of the text and before they fetched it: they see that a text is missing.
+- **If both files with your private messages are gone,** the app starts with none and can't tell that there ever were any. If one is gone or damaged, it says so.
 - **Two devices with one key,** after somebody copied an app's folder and used both, sign two letters with one number, which others see as a contradiction. A device that is put back from a copy has to become a new device, as for the encryption of channels.
 - **A new device** starts without earlier letters.
 
