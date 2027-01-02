@@ -909,7 +909,10 @@ impl Conflicts {
     /// Whether `who` is a server to somebody who has seen `past`: on one of
     /// the owner's latest lists there. Once all of those leave them out,
     /// they are a person like any other again. Whether a list took effect
-    /// doesn't matter: that isn't known yet.
+    /// doesn't matter: that isn't known yet. (So one that is void because it
+    /// names somebody with a rank ends this as well, and an admin could then
+    /// give the server a role that is on the list still. No app signs such
+    /// a list and no honest server takes it.)
     pub(crate) fn is_listed(
         &self,
         graph: &CausalGraph,

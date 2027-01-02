@@ -104,6 +104,31 @@ fn a_server_is_an_ordinary_member_and_lets_people_in() {
     assert!(!may(&f.carol), "an ordinary member that isn't a server");
 }
 
+/// A server that the last list doesn't name lets nobody in, also while that
+/// list isn't decided: it names Carol, who was a moderator. Whether she
+/// still is hangs on Alice's word, and that on a ban of Alice that is looked
+/// at later and falls, because the owner banned Bob.
+#[test]
+fn what_a_server_adds_waits_for_the_last_list() {
+    let mut f = founded();
+    let on = f.log.role(&f.owner, &f.carol, Role::Mod, &[f.head]);
+    let down = f.log.role(&f.alice, &f.carol, Role::Member, &[on]);
+    let list = f.log.write(&f.owner, listing(&[&f.carol]), &[down]);
+    let dave = f.log.identity(40, &[list]);
+    let add = f.log.add(&f.server, &dave, &[dave.id]);
+    f.log.ban(&f.owner, &f.bob, &[on]);
+    let mut late = on;
+    for n in 0..8 {
+        late = f.log.channel(&f.bob, &format!("c{n}"), &[late]);
+    }
+    let ban = f.log.ban(&f.bob, &f.alice, &[late]);
+    assert_eq!(agreed(&f.log).servers, [f.carol.id]);
+    let view = f.log.view();
+    assert!(view.is_effective(&down) && view.is_effective(&list));
+    assert!(!view.is_effective(&add) && !view.is_effective(&ban));
+    assert!(!view.state().is_member(&dave.id));
+}
+
 /// Whatever needs a rank, now and as if from long ago.
 #[test]
 fn a_seized_server_cant_ban_promote_or_open_channels() {
@@ -842,7 +867,12 @@ fn a_dishonest_server_gets_nothing_else_in_random_histories() {
                     Kind::DEVICE_REMOVE,
                     Kind::IDENTITY_RECOVER,
                 ];
-                let may = may.contains(&kind);
+                // (To whatever has seen a later list without it, it is a
+                // person like any other, and can be given a role. That goes
+                // also for a list that is void because it names somebody
+                // with a rank: nobody waits to find out. No app signs one,
+                // and no honest server takes it.)
+                let may = may.contains(&kind) || !server_to(&server, Some(n));
                 assert!(may || !counts, "history {seed}: {kind:?}");
                 let_in += usize::from(counts && kind == Kind::MEMBER_ADD);
                 refused += usize::from(!may);
