@@ -26,7 +26,7 @@ use crate::host::{HostCore, HostEvent};
 use crate::joining::{Keep, link_scope};
 use crate::member::{AuthState, Enroll, EnrollMode, MemberCore, Welcomed};
 use crate::profile::{AgentConfig, NewKeys, Profile, parse_hash};
-use crate::reach::{Case, LadderInput, ReachReport, Router, decide, lan_ipv4};
+use crate::reach::{Ask, Case, LadderInput, ReachReport, Router, StandIn, decide, lan_ipv4};
 use crate::recovery::{Contact, Recovery};
 use crate::relaying::RelayMembers;
 use crate::setup::{
@@ -44,6 +44,7 @@ const ONLINE_WAIT: Duration = Duration::from_secs(5);
 const PORT_WAIT: Duration = Duration::from_secs(12);
 /// How often a server looks whether its own address is still the same. It
 /// asks the routing table and its router's last answer; nothing is sent.
+/// (The router is asked once a minute: [`crate::reach`].)
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// [`apply`], and a line on standard error about what couldn't be sent. The
@@ -534,6 +535,12 @@ async fn come_back(
 ) -> Result<Session, CoreError> {
     let mut s = match Session::start(&dir).await {
         // Open in another program: that one is in, or says it isn't.
+        Err(CoreError::Store(pooch_store::StoreError::Locked(_))) if agent => {
+            return Err(CoreError::Cannot(
+                "You have an agent with this name here already, and it is running.".into(),
+                "For another agent, choose another name. If the host has a new address, stop the program that runs this agent, and then do this again.",
+            ));
+        }
         Err(CoreError::Store(pooch_store::StoreError::Locked(_))) => {
             return Err(CoreError::Cannot(
                 "You're already in this community, and Pooch is open on this computer.".into(),
@@ -550,7 +557,6 @@ async fn come_back(
             })
             .await;
         match (answered, s.core.auth().clone()) {
-            (_, AuthState::Ready) if agent => return Err(CoreError::AlreadyExists(dir)),
             (_, AuthState::Ready) => {
                 s.was_in = true;
                 return Ok(s);
@@ -715,6 +721,8 @@ pub struct HostStart {
     /// This computer's address on its network, for tests that change it;
     /// otherwise the system is asked.
     pub lan: Option<watch::Receiver<Ipv4Addr>>,
+    /// The router to ask, for tests; otherwise the one that is there.
+    pub router: Option<StandIn>,
     /// Keeps this public address for the community from now on
     /// (`Some(None)`: none).
     pub public_address: Option<Option<Ipv4Addr>>,
@@ -728,6 +736,10 @@ struct Whereabouts {
     loopback_only: bool,
     ask_router: bool,
     router: Option<Router>,
+    stand_in: Option<StandIn>,
+    public_ports: Option<(u16, u16)>,
+    /// How the router lists our ports ([`router_name`]).
+    name: String,
     backup_relay: Option<String>,
     tunnel_requested: bool,
     public_address: Option<Ipv4Addr>,
@@ -748,15 +760,25 @@ impl Whereabouts {
             self.lan_ip = lan;
             // Another network, perhaps: what the last router agreed to is
             // about the old address.
-            self.router = self
-                .ask_router
-                .then(|| Router::ask(self.relay_port, self.quic_port));
+            self.router = lan.filter(|_| self.ask_router).map(|here| {
+                Router::ask(Ask {
+                    here,
+                    relay_port: self.relay_port,
+                    quic_port: self.quic_port,
+                    public_ports: self.public_ports,
+                    name: self.name.clone(),
+                    stand_in: self.stand_in.clone(),
+                })
+            });
         }
+        let mapping = self.router.as_mut().map(Router::now);
+        // (Without a network there is no router to ask, and it was tried.)
+        let mapping = mapping.or_else(|| self.ask_router.then(Default::default));
         decide(
             &LadderInput {
                 lan_ip: self.lan_ip,
                 loopback_only: self.loopback_only,
-                mapping: self.router.as_mut().map(Router::now),
+                mapping,
                 backup_relay: self.backup_relay.clone(),
                 tunnel_requested: self.tunnel_requested,
                 public_address: self.public_address,
@@ -765,6 +787,19 @@ impl Whereabouts {
             self.quic_port,
         )
     }
+}
+
+/// How the router lists the ports of this server, for the person who looks
+/// there, and to tell our entries from those of another Pooch at home.
+pub(crate) fn router_name(server: &[u8; 32]) -> String {
+    let [a, b, c, ..] = server;
+    format!("Pooch {a:02x}{b:02x}{c:02x}")
+}
+
+/// The public ports in `reach` that the router opened for us.
+fn public_ports(reach: &ReachReport) -> Option<(u16, u16)> {
+    let m = reach.mapping.as_ref()?;
+    Some((m.tcp?.port(), m.udp?.port()))
 }
 
 /// The addresses in `reach`, as invite links hold them.
@@ -970,6 +1005,9 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
         loopback_only,
         ask_router,
         router: None,
+        stand_in: opts.router,
+        public_ports: host.public_ports,
+        name: router_name(&endpoint_id(&profile.transport_secret)),
         backup_relay: host.backup_relay.clone(),
         tunnel_requested: opts.tunnel_requested,
         public_address: host.public_address,
@@ -977,11 +1015,8 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
         lan_ip: None,
     };
     at.look();
-    if ask_router {
-        // (Also on a computer without a network: it may get one.)
-        let router = at
-            .router
-            .get_or_insert_with(|| Router::ask(host.relay_port, host.quic_port));
+    // (A computer without a network may get one: then it is asked.)
+    if let Some(router) = at.router.as_mut() {
         router
             .answers(opts.mapping_wait.unwrap_or(Duration::from_secs(5)))
             .await;
@@ -1048,6 +1083,8 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
     let dial = dial_of(local, &reach, local_ip, ports);
     if let Some(h) = profile.config.host.as_mut() {
         h.reachable_at = Some(server_info_from(&dial, &pooch_crypto::PublicKey([0; 32])));
+        at.public_ports = public_ports(&reach).or(at.public_ports);
+        h.public_ports = at.public_ports;
         profile.save_config()?;
     }
     let mut core = HostCore::new(profile, store, local, vec![TransportDial::Iroh(dial)])?;
@@ -1106,13 +1143,16 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                         let _ = reply.send(core.set_file_limits(limits));
                     }
                     Some(HostCmd::SetPublicAddress { ip, reply }) => {
+                        let before = std::mem::replace(&mut at.public_address, ip);
                         match core.settings(|h| h.public_address = ip) {
                             Ok(()) => {
-                                at.public_address = ip;
                                 next_look = tokio::time::Instant::now();
                                 entered.push(reply);
                             }
                             Err(e) => {
+                                // A later save mustn't keep it after all.
+                                at.public_address = before;
+                                let _ = core.settings(|h| h.public_address = before);
                                 let _ = reply.send(Err(e));
                             }
                         }
@@ -1129,7 +1169,13 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                             || was.invite_relays != now.invite_relays
                             || was.invite_direct != now.invite_direct
                     };
-                    if moved {
+                    // A router that is still at it: better told once, and
+                    // whole, than twice.
+                    let wait = entered.is_empty()
+                        && at.router.as_mut().is_some_and(Router::may_take_longer);
+                    if moved && wait {
+                        next_look = tokio::time::Instant::now() + Duration::from_secs(1);
+                    } else if moved {
                         let ours: Vec<String> = now
                             .invite_relays
                             .iter()
@@ -1141,8 +1187,15 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                         }
                         let dial = dial_of(local, &now, local_ip, ports);
                         let info = server_info_from(&dial, &pooch_crypto::PublicKey([0; 32]));
-                        if let Err(e) = core.settings(|h| h.reachable_at = Some(info)) {
-                            break Err(e);
+                        at.public_ports = public_ports(&now).or(at.public_ports);
+                        let ports = at.public_ports;
+                        // (Only for the next start and for the owner's
+                        // notes: a full disk is no reason to stop.)
+                        if let Err(e) = core.settings(|h| {
+                            h.reachable_at = Some(info);
+                            h.public_ports = ports;
+                        }) {
+                            eprintln!("pooch: {e}");
                         }
                         core.set_dials(vec![TransportDial::Iroh(dial)]);
                         let _ = ev_tx.send(HostEvent::Moved { to: now.summary() });
@@ -1167,8 +1220,16 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
         };
         // Persist anything left before shutting down.
         let flushed = core.drain().map(|_| ());
-        net.shutdown().await;
-        relay.shutdown().await;
+        let ports_back = async {
+            if let Some(router) = at.router.take() {
+                router.close().await;
+            }
+        };
+        let quiet = async {
+            net.shutdown().await;
+            relay.shutdown().await;
+        };
+        tokio::join!(ports_back, quiet);
         result.and(flushed)
     });
     Ok(RunningHost {

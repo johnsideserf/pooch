@@ -21,7 +21,7 @@
 use crate::error::CoreError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU16;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
@@ -323,83 +323,170 @@ fn route_to(to: SocketAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
-/// What the router was asked for: `quic_port` (UDP) and `relay_port` (TCP),
-/// forwarded to this computer. The clients keep that alive, and renew it,
-/// until this is dropped.
+/// A router that isn't there, for tests: the only one that is asked then.
+#[derive(Clone, Debug)]
+pub struct StandIn {
+    /// Where UPnP's search goes.
+    pub at: SocketAddr,
+    /// How often it is asked where it is.
+    pub every: Duration,
+}
+
+/// What the router is asked for.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    /// This computer's address on its network.
+    pub here: Ipv4Addr,
+    /// The port of our relay (TCP), on this computer.
+    pub relay_port: u16,
+    /// The port of our connections (UDP), on this computer.
+    pub quic_port: u16,
+    /// The public ports that people know, for the relay and for connections.
+    pub public_ports: Option<(u16, u16)>,
+    /// How the router lists what it opened.
+    pub name: String,
+    /// Another router to ask, in tests.
+    pub stand_in: Option<StandIn>,
+}
+
+/// How often the router is asked where it is, and for what is missing.
+const ASK_EVERY: Duration = Duration::from_secs(60);
+/// How long a router may take to open both ports before somebody is told
+/// that it didn't.
+const SLOW_ROUTER: Duration = Duration::from_secs(10);
+
+/// The router's two ports, kept open and looked at again and again until
+/// this is dropped or [closed](Router::close). UPnP first
+/// ([`crate::upnp`]). If that doesn't do, also NAT-PMP and PCP, which
+/// `portmapper` speaks.
 #[derive(Debug)]
 pub struct Router {
+    ask: Ask,
+    since: Instant,
+    upnp: crate::upnp::Upnp,
+    other: Option<Other>,
+}
+
+/// NAT-PMP and PCP.
+#[derive(Debug)]
+struct Other {
     udp: portmapper::Client,
     tcp: portmapper::Client,
     probe: Option<oneshot::Receiver<Result<portmapper::ProbeOutput, portmapper::ProbeError>>>,
-    protocols: Option<(bool, bool, bool)>,
+    /// Which of them answered: (NAT-PMP, PCP).
+    answered: (bool, bool),
+    asked: Instant,
 }
 
-impl Router {
-    /// Asks. The answers come later ([`Router::now`]).
-    pub fn ask(relay_port: u16, quic_port: u16) -> Router {
+impl Other {
+    fn new() -> Other {
         let mk = |protocol| {
             portmapper::Client::new(portmapper::Config {
-                enable_upnp: true,
+                enable_upnp: false,
                 enable_pcp: true,
                 enable_nat_pmp: true,
                 protocol,
             })
         };
-        let udp = mk(portmapper::Protocol::Udp);
-        let tcp = mk(portmapper::Protocol::Tcp);
-        let probe = udp.probe();
-        if let Some(p) = NonZeroU16::new(quic_port) {
-            udp.update_local_port(p);
-        }
-        if let Some(p) = NonZeroU16::new(relay_port) {
-            tcp.update_local_port(p);
-        }
-        Router {
+        let (udp, tcp) = (mk(portmapper::Protocol::Udp), mk(portmapper::Protocol::Tcp));
+        // (It chooses between the two by what it heard last. So the ports
+        // are only asked for when the answer is there.)
+        let probe = Some(udp.probe());
+        drop(tcp.probe());
+        Other {
             udp,
             tcp,
-            probe: Some(probe),
-            protocols: None,
+            probe,
+            answered: (false, false),
+            asked: Instant::now(),
+        }
+    }
+
+    fn now(&mut self, ask: &Ask) -> (Option<SocketAddrV4>, Option<SocketAddrV4>) {
+        let heard = match self.probe.as_mut().map(oneshot::Receiver::try_recv) {
+            Some(Ok(answer)) => Some(answer.ok()),
+            Some(Err(oneshot::error::TryRecvError::Closed)) => Some(None),
+            _ => None,
+        };
+        if let Some(answer) = heard {
+            self.probe = None;
+            self.answered = answer.map_or((false, false), |p| (p.nat_pmp, p.pcp));
+            for (client, port) in [(&self.udp, ask.quic_port), (&self.tcp, ask.relay_port)] {
+                if let Some(port) = NonZeroU16::new(port) {
+                    client.update_local_port(port);
+                }
+            }
+        }
+        let udp = *self.udp.watch_external_address().borrow();
+        let tcp = *self.tcp.watch_external_address().borrow();
+        if (udp.is_none() || tcp.is_none()) && self.asked.elapsed() >= ASK_EVERY {
+            self.asked = Instant::now();
+            self.udp.procure_mapping();
+            self.tcp.procure_mapping();
+        }
+        (udp, tcp)
+    }
+}
+
+impl Router {
+    /// Asks. The answers come later ([`Router::now`]).
+    pub fn ask(ask: Ask) -> Router {
+        let wanted = crate::upnp::Wanted {
+            here: ask.here,
+            ports: (ask.relay_port, ask.quic_port),
+            public: ask.public_ports,
+            name: ask.name.clone(),
+        };
+        let every = ask.stand_in.as_ref().map_or(ASK_EVERY, |s| s.every);
+        Router {
+            upnp: crate::upnp::Upnp::ask(wanted, every, ask.stand_in.clone()),
+            other: None,
+            since: Instant::now(),
+            ask,
         }
     }
 
     /// Waits for both ports, up to `wait`.
     pub async fn answers(&mut self, wait: Duration) -> MappingResult {
-        let mut udp_w = self.udp.watch_external_address();
-        let mut tcp_w = self.tcp.watch_external_address();
-        let deadline = tokio::time::Instant::now() + wait;
+        let deadline = Instant::now() + wait;
         loop {
-            let (u, t) = (*udp_w.borrow(), *tcp_w.borrow());
-            if u.is_some() && t.is_some() {
-                break;
+            let now = self.now();
+            if (now.udp.is_some() && now.tcp.is_some()) || Instant::now() >= deadline {
+                return now;
             }
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => break,
-                r = udp_w.changed() => if r.is_err() { break },
-                r = tcp_w.changed() => if r.is_err() { break },
-            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Some(probe) = self.probe.as_mut()
-            && let Ok(answer) = tokio::time::timeout(Duration::from_millis(100), probe).await
-        {
-            self.probe = None;
-            if let Ok(Ok(p)) = answer {
-                self.protocols = Some((p.upnp, p.nat_pmp, p.pcp));
-            }
-        }
-        self.now()
     }
 
     /// What it has agreed to at this moment.
     pub fn now(&mut self) -> MappingResult {
-        if let Some(Ok(answer)) = self.probe.as_mut().map(oneshot::Receiver::try_recv) {
-            self.probe = None;
-            self.protocols = answer.ok().map(|p| (p.upnp, p.nat_pmp, p.pcp));
+        let f = self.upnp.found();
+        if f.udp.is_some() && f.tcp.is_some() {
+            self.other = None;
+        } else if f.tried && self.other.is_none() && self.ask.stand_in.is_none() {
+            self.other = Some(Other::new());
         }
+        let (udp, tcp) = self
+            .other
+            .as_mut()
+            .map_or((None, None), |o| o.now(&self.ask));
+        let (pmp, pcp) = self.other.as_ref().map_or((false, false), |o| o.answered);
         MappingResult {
-            udp: *self.udp.watch_external_address().borrow(),
-            tcp: *self.tcp.watch_external_address().borrow(),
-            protocols: self.protocols,
+            udp: f.udp.or(udp),
+            tcp: f.tcp.or(tcp),
+            protocols: f.tried.then_some((f.answered, pmp, pcp)),
         }
+    }
+
+    /// It may still be at it: what it says now is perhaps only half of it.
+    pub fn may_take_longer(&mut self) -> bool {
+        let now = self.now();
+        (now.udp.is_none() || now.tcp.is_none()) && self.since.elapsed() < SLOW_ROUTER
+    }
+
+    /// Gives the ports back.
+    pub async fn close(self) {
+        self.upnp.close().await;
     }
 }
 

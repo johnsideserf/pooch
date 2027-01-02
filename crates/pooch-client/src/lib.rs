@@ -279,6 +279,7 @@ impl Client {
                 tunnel_requested: false,
                 mapping_wait: None,
                 lan: None,
+                router: None,
                 public_address: None,
             },
         )

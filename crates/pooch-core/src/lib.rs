@@ -91,6 +91,7 @@ mod spike7_tests;
 pub mod threads;
 #[cfg(test)]
 mod threads_tests;
+mod upnp;
 
 pub use error::CoreError;
 

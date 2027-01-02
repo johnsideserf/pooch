@@ -126,6 +126,11 @@ pub struct HostConfig {
     /// the router by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_address: Option<std::net::Ipv4Addr>,
+    /// The public ports that the router opened last, for the relay (TCP) and
+    /// the server (UDP). People outside know these, so it is asked for the
+    /// same again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ports: Option<(u16, u16)>,
     /// Limits on files (spike 9).
     #[serde(default)]
     pub files: crate::files::FileLimits,

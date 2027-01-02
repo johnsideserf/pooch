@@ -34,7 +34,7 @@ use pooch_wire::SignedEntry;
 use crate::entries::now_ms;
 use crate::net::Session;
 use crate::profile::{ProfileConfig, ProfileKind};
-use crate::reach::{Case, LadderInput, Router, decide, lan_ipv4};
+use crate::reach::{Ask, Case, LadderInput, Router, decide, lan_ipv4};
 
 /// What to check.
 #[derive(Clone, Debug)]
@@ -298,19 +298,28 @@ pub async fn gather(opts: &DoctorOptions) -> Facts {
     if let Some(cfg) = host_cfg
         && let Some(h) = cfg.host
     {
+        let server = crate::profile::parse_hex32(&cfg.server.endpoint).unwrap_or_default();
         let loopback = h
             .bind_ip
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
         let tried = opts.port_mapping && h.port_mapping && !loopback;
-        let mapping = if tried {
-            Some(
-                Router::ask(h.relay_port, h.quic_port)
-                    .answers(Duration::from_secs(4))
-                    .await,
-            )
-        } else {
-            None
+        let mapping = match lan_ipv4().filter(|_| tried) {
+            // (The same as the server asks for. If that runs, nothing
+            // changes for it, and the ports stay open.)
+            Some(here) => Some(
+                Router::ask(Ask {
+                    here,
+                    relay_port: h.relay_port,
+                    quic_port: h.quic_port,
+                    public_ports: h.public_ports,
+                    name: crate::net::router_name(&server),
+                    stand_in: None,
+                })
+                .answers(Duration::from_secs(6))
+                .await,
+            ),
+            None => tried.then(Default::default),
         };
         let report = decide(
             &LadderInput {

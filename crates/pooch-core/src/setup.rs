@@ -175,6 +175,7 @@ pub fn create_community(data: &Path, setup: &HostSetup) -> Result<Created, CoreE
             settings: setup.settings.clone(),
             backup_relay: setup.backup_relay.clone(),
             public_address: None,
+            public_ports: None,
             port_mapping: setup.port_mapping,
             files: Default::default(),
             owner_code_saved: None,
