@@ -177,6 +177,7 @@ export const api = {
     call<MemberInfo>('set_agent_files', { community, member, allowed }),
   setFileLimits: (community: string, maxFile: number, maxTotal: number) =>
     call<null>('set_file_limits', { community, maxFile, maxTotal }),
+  setPublicAddress: (community: string, address: string | null) => call<null>('set_public_address', { community, address }),
   // Spike 10: keeping a community in order.
   removeMember: (community: string, member: string, linksOff: boolean) =>
     call<MemberInfo>('remove_member', { community, member, linksOff }),

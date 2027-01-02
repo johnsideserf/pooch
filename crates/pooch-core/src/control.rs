@@ -106,11 +106,15 @@
 //! only: after a restart everyone shows offline until their app connects
 //! again and says so.
 
+use std::net::SocketAddr;
+
 use pooch_crypto::{Mac, PublicKey, Signature};
 use pooch_invite::JoinTranscript;
 use pooch_wire::WireError;
 use pooch_wire::codec::{Dec, Enc, decode_canonical};
 use pooch_wire::{CommunityId, EntryId, IdentityId};
+
+use crate::places::{MOST_DIRECT, MOST_RELAYS, MOST_URL};
 
 /// Channel byte for sync frames.
 pub const CH_SYNC: u8 = 0;
@@ -292,6 +296,16 @@ pub enum Control {
     Room {
         /// Whether there is any.
         left: bool,
+    },
+    /// Host → client: where the host can be reached
+    /// ([`crate::places`]). Said after signing in, and again whenever it
+    /// changes. Only members hear it, over a connection that has proven the
+    /// host's key. An app that doesn't know this message passes over it.
+    Addresses {
+        /// Relay URLs, best first; at most [`MOST_RELAYS`].
+        relays: Vec<String>,
+        /// Direct UDP addresses; at most [`MOST_DIRECT`].
+        direct: Vec<SocketAddr>,
     },
 }
 
@@ -640,6 +654,16 @@ impl Control {
             Control::Room { left } => {
                 e.array(2).u64(21).bool(*left);
             }
+            Control::Addresses { relays, direct } => {
+                e.array(3).u64(22);
+                e.list(relays, |e, r| {
+                    e.str(r);
+                });
+                let direct: Vec<String> = direct.iter().map(SocketAddr::to_string).collect();
+                e.list(&direct, |e, a| {
+                    e.str(a);
+                });
+            }
         }
         e.into_bytes()
     }
@@ -654,7 +678,7 @@ impl Control {
                 let want = match tag {
                     0 | 2 | 14 => 4,
                     1 | 3 | 13 => 5,
-                    4 | 5 => 3,
+                    4 | 5 | 22 => 3,
                     6..=8 | 10 | 12 | 15..=21 => 2,
                     9 => 1,
                     11 => 6,
@@ -735,6 +759,21 @@ impl Control {
                     16 => Control::CodeSaved { key: d.key()? },
                     17 => Control::Level { level: d.u32()? },
                     21 => Control::Room { left: d.bool()? },
+                    22 => {
+                        let relays = d.list(|d| d.str())?;
+                        let direct = d.list(|d| {
+                            let a = d.str()?;
+                            a.parse::<SocketAddr>()
+                                .map_err(|_| WireError::Shape("an address".into()))
+                        })?;
+                        if relays.len() > MOST_RELAYS
+                            || direct.len() > MOST_DIRECT
+                            || relays.iter().any(|r| r.len() > MOST_URL)
+                        {
+                            return Err(WireError::Shape("too many addresses".into()));
+                        }
+                        Control::Addresses { relays, direct }
+                    }
                     REMOVE_DEVICE => Control::RemoveDevice {
                         entry: short(d, MAX_RECOVER_ENTRY)?,
                     },
@@ -838,6 +877,15 @@ mod tests {
         // An unknown message, and a known one of the wrong length.
         assert!(Control::decode(&[0x82, 0x13, 0x00]).is_err());
         assert!(Control::decode(&[0x82, 0x09, 0x00]).is_err());
+        // Where the host is: no more than an invite link holds.
+        let at = |relays: usize, direct: usize| Control::Addresses {
+            relays: vec!["http://81.2.3.4:20001".into(); relays],
+            direct: vec!["81.2.3.4:20002".parse().unwrap(); direct],
+        };
+        let most = at(MOST_RELAYS, MOST_DIRECT);
+        assert_eq!(Control::decode(&most.encode()).unwrap(), most);
+        assert!(Control::decode(&at(MOST_RELAYS + 1, 1).encode()).is_err());
+        assert!(Control::decode(&at(1, MOST_DIRECT + 1).encode()).is_err());
         let entries = vec![vec![1]; MAX_APPEAL + 1];
         assert!(Control::decode(&Control::Appeal { entries }.encode()).is_err());
     }

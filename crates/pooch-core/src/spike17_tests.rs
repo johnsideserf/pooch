@@ -742,6 +742,45 @@ fn a_stranger_gets_nothing_from_the_server_and_nothing_into_it() {
     assert!(t.devices(bob).contains(&t.key("bob")));
 }
 
+/// The server moves: members hear where to, and nobody else who happens to
+/// be connected.
+#[test]
+fn only_members_hear_the_servers_addresses() {
+    use pooch_invite::{IrohDial, TransportDial};
+    let mut t = town(1712);
+    let stranger = PeerId([77; 32]);
+    t.c.host.handle(TransportEvent::PeerUp {
+        peer: stranger,
+        inbound: true,
+    });
+    let from = stranger;
+    let hello = Control::Level { level: LEVEL }.to_frame();
+    let frame = Frame::new(hello).unwrap();
+    t.c.host.handle(TransportEvent::Frame { from, frame });
+    let _ = t.c.host.drain().unwrap();
+
+    t.c.host.set_dials(vec![TransportDial::Iroh(IrohDial {
+        endpoint: [9; 32],
+        relays: vec!["http://81.2.3.4:20001".into()],
+        direct: vec!["81.2.3.4:20002".parse().unwrap()],
+    })]);
+    let told: Vec<PeerId> =
+        t.c.host
+            .drain()
+            .unwrap()
+            .into_iter()
+            .filter_map(|o| match o {
+                Out::Send { to, bytes } if bytes[0] == CH_CONTROL => {
+                    let c = Control::decode(&bytes[1..]).unwrap();
+                    matches!(c, Control::Addresses { .. }).then_some(to)
+                }
+                _ => None,
+            })
+            .collect();
+    assert!(!told.contains(&stranger), "{told:?}");
+    assert!(told.len() >= 3, "the owner, Bob and Carl: {told:?}");
+}
+
 /// The owner, who has an agent, is locked out and comes back as the owner.
 #[test]
 fn g7_an_owner_with_an_agent_recovers_and_owns_both() {

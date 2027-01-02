@@ -16,17 +16,18 @@ describe('the words', () => {
     expect(w.more).not.toMatch(/host|Pack/i);
   });
 
-  it('no answer: the host may be off, and your own internet comes second', () => {
+  it('no answer: the host may be off or have moved, and your own internet comes second', () => {
     const w = connectionWords(facts({}));
     expect(w.short).toBe("Can't reach Book club");
     expect(w.text).toBe("Can't reach Book club. The host's computer may be off.");
-    expect(w.more).toMatch(/check your own internet connection/);
+    expect(w.more).toMatch(/firewall.*new address.*new invite link.*check your own internet connection/);
   });
 
   it('no answer while another community is connected: your own connection seems to work', () => {
     const w = connectionWords(facts({ other: 'Climbing crew' }));
     expect(w.text).toBe("Can't reach Book club. The host's computer may be off.");
-    expect(w.more).toBe('Pooch is connected to Climbing crew, so your own connection seems to work.');
+    expect(w.more).toMatch(/new invite link/);
+    expect(w.more).toMatch(/Pooch is connected to Climbing crew, so your own connection seems to work\.$/);
   });
 
   it("your own community: its server's state, and never \"the host\"", () => {

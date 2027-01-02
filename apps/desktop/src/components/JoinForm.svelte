@@ -22,9 +22,26 @@
     busy = true;
     error = null;
     try {
+      const before = app.communities;
+      const was = Object.fromEntries(Object.values(before).map((c) => [c.info.id, c.ended ? 'ended' : c.connection.state]));
       const s = await api.joinCommunity(link.trim(), myName.trim() || null);
+      const then = was[s.info.id];
+      if (then === 'ended') app.communities[s.info.id].ended = null;
       app.adopt(s);
       app.modal = null;
+      if (then === 'ended') {
+        app.toast(`You're back in ${s.info.name}.`);
+        return;
+      }
+      if (then === 'online') {
+        // (If the host has just gone, this computer may not know it yet.)
+        app.toast(`You're connected to ${s.info.name} already, so the link wasn't used. If you lose the connection, paste it again.`);
+        return;
+      }
+      if (then) {
+        app.toast(`You're connected to ${s.info.name}. You were in already, so only the host's address was taken from the link.`);
+        return;
+      }
       app.toast(`You joined ${s.info.name}.`);
       void app.offerCode(s.info.id, 'new', null);
     } catch (err) {
@@ -71,7 +88,10 @@
   {/if}
   {#if onrecover && !busy}
     <p class="hint">
-      Were you in this community before? This makes you somebody new.
+      {#if app.order.length}
+        If you're already in the community here, you stay who you are: only the host's new address is taken from the link.
+      {/if}
+      Were you in it on another computer? Joining makes you somebody new.
       <button type="button" class="btn link" onclick={onrecover}>Get back in with your code</button>
     </p>
   {/if}

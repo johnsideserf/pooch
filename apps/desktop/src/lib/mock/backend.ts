@@ -75,6 +75,7 @@ import type {
   FileLimits,
   GivenRole,
   Hosting,
+  HostReach,
   KeptFiles,
   LinksOff,
   MemberInfo,
@@ -163,6 +164,11 @@ interface Community {
 }
 
 const RANK: Record<Role, number> = { owner: 3, admin: 2, mod: 1, member: 0, removed: 0 };
+const ROUTER_OPENED: HostReach = {
+  case: 'router_opened',
+  summary: 'Your router opened a port for Pooch, so friends can join from anywhere.',
+  outside_can_join: true,
+};
 
 const ENDED: Record<EndedHow, string> = {
   removed: "You've been removed from this community. You can come back if someone there sends you a new invite link.",
@@ -266,6 +272,27 @@ export class MockBackend {
   hidden = false;
   /** Clean-ups stay where they are while this is on. */
   holdCleanUps = false;
+  /** How people reach a community that is started now. */
+  reachOfNew = ROUTER_OPENED;
+  /** The firewall ufw is on here. */
+  ufw = false;
+
+  withPorts(r: HostReach): HostReach {
+    const lines = ["sudo ufw allow 26248/tcp comment 'Pooch'", "sudo ufw allow 22342/udp comment 'Pooch'"];
+    return { ...r, ports: { tcp: 26248, udp: 22342, ufw: this.ufw, lines: this.ufw ? lines : [] } };
+  }
+
+  /** How people reach a community hosted here, from now on. */
+  setReach(id: string, r: HostReach) {
+    const c = this.c(id);
+    c.hosting = { ...c.hosting, reach: this.withPorts(r) };
+    this.emit({ kind: 'hosting', community: id, hosting: c.hosting });
+  }
+
+  /** The next invite link is for this community (by ID), which you are in. */
+  linkOf: string | null = null;
+  /** Communities hosted here that the window doesn't know of, by name. */
+  alsoHosts: string[] = [];
   /** Nobody answers while a code is being used. */
   unreachable = false;
   /** What the server says to whoever uses a code, instead of looking. */
@@ -576,11 +603,7 @@ export class MockBackend {
       hosting: hostedHere
         ? {
             running: true,
-            reach: {
-              case: 'router_opened',
-              summary: 'Your router opened a port for Pooch, so friends can join from anywhere.',
-              outside_can_join: true,
-            },
+            reach: this.withPorts(this.reachOfNew),
             problem: null,
           }
         : { running: false, reach: null, problem: null },
@@ -840,6 +863,14 @@ export class MockBackend {
         }
         const yourName = this.checkName(a.yourName);
         await new Promise((r) => setTimeout(r, this.delay));
+        const known = this.communities.get(this.linkOf ?? '');
+        if (known) {
+          // Put out: the invite counts, and you are in again.
+          if (known.connection.state === 'ended') this.youAre(null, { community: known.info.id });
+          // In already: the host has a new address, and there it is.
+          else this.connect(known, { state: 'online' });
+          return this.snapshot(known);
+        }
         const c = this.newCommunity('Climbing crew', false, true, yourName);
         const host = this.newMember('owner');
         c.members.push(host);
@@ -858,11 +889,7 @@ export class MockBackend {
         while (this.holdHosting) await new Promise((r) => setTimeout(r, 20));
         c.hosting = {
           running: true,
-          reach: {
-            case: 'router_opened',
-            summary: 'Your router opened a port for Pooch, so friends can join from anywhere.',
-            outside_can_join: true,
-          },
+          reach: this.withPorts(ROUTER_OPENED),
           problem: null,
         };
         this.emit({ kind: 'hosting', community: c.info.id, hosting: c.hosting });
@@ -1242,6 +1269,23 @@ export class MockBackend {
         const c = this.c(a.community);
         if (!c.hosting.running) throw fail('app.not_host', "This community isn't hosted on this computer.", '');
         c.limits = { max_file: Number(a.maxFile), max_total: Number(a.maxTotal) };
+        return null;
+      }
+      case 'set_public_address': {
+        const c = this.c(a.community);
+        if (!c.hosting.running || !c.hosting.reach) throw fail('app.not_host', "This community isn't hosted on this computer.", '');
+        const ip = a.address as string | null;
+        if (ip?.startsWith('192.168.')) {
+          throw fail('input.cannot', `${ip} isn't a public address: it works only on your own network, if at all.`, "Look in your router's settings.");
+        }
+        c.hosting = {
+          ...c.hosting,
+          reach: this.withPorts(
+            ip
+              ? { case: 'address_entered', summary: `Invite links lead to ${ip}, the public address you entered.`, outside_can_join: true, public_address: ip }
+              : { case: 'same_network_only', summary: 'Only people on your own network can join right now.', outside_can_join: false },
+          ),
+        };
         return null;
       }
       // ---- Spike 10 ----
@@ -2635,11 +2679,13 @@ export class MockBackend {
     this.emit({ kind: 'resync', community: c.info.id });
   }
 
-  /** Someone presses the window's close button (as tray.rs decides). */
+  /** Someone presses the window's close button (as `press_x` decides). */
   closing() {
-    const choice = this.tray ? this.prefs.onClose : 'close';
+    const shown = [...this.communities.values()].filter((c) => c.hosting.running || c.hosting.starting);
+    const hosting = [...shown.map((c) => c.info.name), ...this.alsoHosts];
+    const choice = this.tray ? this.prefs.onClose : hosting.length ? undefined : 'close';
     if (choice === 'keep') this.hidden = true;
-    else if (!choice) this.emit({ kind: 'ask_close' });
+    else if (!choice) this.emit({ kind: 'ask_close', hosting });
     else this.quit();
   }
 
