@@ -64,6 +64,8 @@ use std::fmt;
 pub enum GroupError {
     /// openmls refused an operation.
     Mls(String),
+    /// A Commit by this very device, and nothing is prepared for it.
+    NotPrepared,
     /// A crypto primitive failed.
     Crypto,
     /// The OS random source failed.
@@ -78,6 +80,7 @@ impl fmt::Display for GroupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GroupError::Mls(e) => write!(f, "MLS: {e}"),
+            GroupError::NotPrepared => f.write_str("the private half of an own commit is missing"),
             GroupError::Crypto => f.write_str("crypto failure"),
             GroupError::Random => f.write_str("no randomness"),
             GroupError::Storage => f.write_str("MLS storage unavailable"),

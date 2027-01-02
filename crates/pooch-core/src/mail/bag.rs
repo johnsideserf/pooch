@@ -691,7 +691,9 @@ fn read_told(b: Option<&[u8]>) -> [u64; 4] {
 fn write_told(all: [u64; 4]) -> Vec<u8> {
     let mut e = Enc::new();
     e.array(4);
-    all.into_iter().for_each(|n| drop(e.u64(n)));
+    for n in all {
+        e.u64(n);
+    }
     e.into_bytes()
 }
 

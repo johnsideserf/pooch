@@ -1,8 +1,6 @@
 //! Files that are damaged, can't be read or can't be written for a while:
 //! what goes on then, and what is said.
 
-use super::desk::Desk;
-use super::findings::{a_desk, were, who};
 use super::screens::{disk, view};
 use super::*;
 use crate::error::CoreError;
@@ -138,7 +136,9 @@ fn a_new_loss_isnt_hidden_by_an_old_one() {
     let list = |all: &[u64]| {
         let mut e = pooch_wire::codec::Enc::new();
         e.array(all.len() as u64);
-        all.iter().for_each(|n| drop(e.u64(*n)));
+        for n in all {
+            e.u64(*n);
+        }
         e.into_bytes()
     };
     let all = vec![

@@ -190,6 +190,9 @@ pub enum End {
     Interrupted,
     /// Something else. No interrupted write leaves that behind.
     Damaged,
+    /// The same, in what was written when the file was written anew: what is
+    /// in front of it is only a part, and never was all there was.
+    InPart,
 }
 
 /// Why there is no good record, and whether that can be a write that was
@@ -277,12 +280,26 @@ fn bad_record(data: &[u8]) -> Option<usize> {
     (len > RECORD_HEADER && record_at(data.get(len..)?).is_some()).then_some(len)
 }
 
+/// Whether a good record comes behind the first bad one. Then no write was
+/// interrupted there: if its length is what is damaged, it can look as if it
+/// went on beyond the end of the file.
+pub fn goes_on(data: &[u8]) -> bool {
+    let mut at = MAGIC.len();
+    while let Some((_, len)) = data.get(at..).and_then(record_at) {
+        at += len;
+    }
+    (at + 1..data.len()).any(|at| record_at(&data[at..]).is_some())
+}
+
+/// Values that a later record has replaced or removed, with their keys.
+pub type Replaced = Vec<(Vec<u8>, Value)>;
+
 /// Everything in `data`, a damaged file, that can still be read: the good records in
 /// their order, also those behind the damage. What a lost record set,
 /// replaced or removed is as it was before it. Also every value that a later
 /// record has replaced or removed. For files in which nobody removes
 /// everything with a prefix ([`KvOp::DeletePrefix`]).
-pub fn salvage(data: &[u8]) -> (BTreeMap<Vec<u8>, Value>, Vec<(Vec<u8>, Value)>) {
+pub fn salvage(data: &[u8]) -> (BTreeMap<Vec<u8>, Value>, Replaced) {
     let (mut map, mut over, mut at) = (BTreeMap::new(), Vec::new(), 0);
     while at < data.len() {
         // (What nobody here writes isn't a record: somebody else can have
@@ -304,6 +321,24 @@ pub fn salvage(data: &[u8]) -> (BTreeMap<Vec<u8>, Value>, Vec<(Vec<u8>, Value)>)
     }
     map.remove(ANEW);
     (map, over)
+}
+
+/// The same for a file in which records do that, when only values are wanted
+/// that each stand for themselves: nothing is removed because of a prefix.
+pub fn salvage_each(data: &[u8]) -> BTreeMap<Vec<u8>, Value> {
+    let (mut map, mut at) = (BTreeMap::new(), 0);
+    while at < data.len() {
+        match record_at(&data[at..]) {
+            Some((mut ops, len)) => {
+                ops.retain(|o| !matches!(o, KvOp::DeletePrefix(_)));
+                apply(&mut map, ops);
+                at += len;
+            }
+            None => at += bad_record(&data[at..]).unwrap_or(1),
+        }
+    }
+    map.remove(ANEW);
+    map
 }
 
 /// The name of what says how long the file was when it was written anew.
@@ -430,7 +465,7 @@ impl KvStore {
                 }
             }
             if kept < anew {
-                end = End::Damaged;
+                end = End::InPart;
                 stop = stop.or(Some("a part is missing"));
             }
             accept(&map, end)?;
@@ -783,7 +818,9 @@ mod tests {
         for cut in 9..anew {
             let (n, end) = ask(&whole[..cut]);
             assert!(
-                end == End::Damaged || (end, n) == (End::Interrupted, 0),
+                end == End::InPart
+                    || (end, n) == (End::Damaged, 0)
+                    || (end, n) == (End::Interrupted, 0),
                 "{cut}"
             );
         }
@@ -792,7 +829,9 @@ mod tests {
             bad[at] ^= 0x10;
             let (n, end) = ask(&bad);
             assert!(
-                end == End::Damaged || (end, n) == (End::Interrupted, 0),
+                end == End::InPart
+                    || (end, n) == (End::Damaged, 0)
+                    || (end, n) == (End::Interrupted, 0),
                 "{at}"
             );
         }

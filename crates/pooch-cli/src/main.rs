@@ -1344,6 +1344,9 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
                 Some(HostEvent::MailFilling { percent }) => println!(
                     "{percent} % of the room for private messages that wait on this server is used. They go when people's devices fetch them, or after about 90 days. If somebody here fills it on purpose, this server tells you who."
                 ),
+                Some(HostEvent::KeysLost) => println!(
+                    "This server has lost its encryption keys for at least one conversation: the file mls.kv was damaged, or is an older one. The community goes on, and nobody has to do anything. But whoever joins from now on may not see older messages there. If you see this again, check the disk."
+                ),
                 Some(HostEvent::MailDamaged { aside: true, .. }) => println!(
                     "The file with the private messages that wait on this server was damaged. It was set aside as mailbox.slots.damaged, and a new one was begun. People's apps send again what they still have."
                 ),

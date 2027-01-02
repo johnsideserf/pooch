@@ -164,6 +164,8 @@ pub enum Blocked {
     NotInGroup,
     /// The group has ordered Commits this device hasn't applied.
     NotCurrent,
+    /// This device has lost its keys for the group ([`Engine::lost`]).
+    KeysLost,
     /// The group's current epoch still has a leaf the membership log says
     /// is gone (§7.4: don't encrypt to it; wait for the removal Commit).
     PendingRemoval,
@@ -183,6 +185,7 @@ impl std::fmt::Display for Blocked {
             Blocked::UnknownLog => "not a channel, thread or DM",
             Blocked::NotInGroup => "not in this channel's encryption group yet",
             Blocked::NotCurrent => "catching up on this channel's key changes",
+            Blocked::KeysLost => "this device has lost its keys for this channel",
             Blocked::PendingRemoval => "waiting for a removal to take effect",
             Blocked::NotAllowed => "no longer allowed to read this channel",
             Blocked::NeedsUpdate => "this community needs a newer version of Pooch",
@@ -335,6 +338,11 @@ pub struct Engine {
     pub(crate) whole_since: Option<u64>,
     pub(crate) ordered: BTreeSet<(EntryId, Option<IdentityId>)>,
     pub(crate) kp_emitted: bool,
+    /// See [`Engine::lost`].
+    lost: BTreeSet<GroupKind>,
+    /// Whether this device was out of the group in the state that a Commit
+    /// was made for, for those after it was let in to one that it has lost.
+    out_by: BTreeMap<EntryId, bool>,
     /// Leaves already granted (or with nothing to grant) this session,
     /// per add: the Commit that added the leaf, so a re-add gets a new
     /// grant (spike 7).
@@ -419,6 +427,18 @@ enum Pos {
 enum Check {
     Valid(Box<StagedCommit>),
     Own,
+    /// This device's own, and what was prepared for it is gone. It can't be
+    /// applied here, and may be right for everybody else.
+    Lost,
+    Invalid,
+}
+
+/// What became of a Commit that was to be applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applied {
+    Yes,
+    /// See [`Check::Lost`].
+    Lost,
     Invalid,
 }
 
@@ -547,6 +567,8 @@ impl Engine {
             whole_since: None,
             ordered: BTreeSet::new(),
             kp_emitted: false,
+            lost: BTreeSet::new(),
+            out_by: BTreeMap::new(),
             no_grant: BTreeSet::new(),
             refused: BTreeSet::new(),
             left: BTreeMap::new(),
@@ -894,12 +916,20 @@ impl Engine {
         self.tell_clock(now);
         let at = self.clock.count();
         self.new_looks = 0;
-        let published = log.kps.get(&self.device).is_some_and(|v| {
-            let newest = self.kps.last().map(|k| &k.bytes);
-            v.iter().any(|r| Some(&r.bytes) == newest)
+        let there = log.kps.get(&self.device).map_or(&[][..], |v| &v[..]);
+        let newest = self.kps.last().map(|k| &k.bytes);
+        let ours = there.iter().find(|r| Some(&r.bytes) == newest);
+        // A later one whose private key is gone: whoever lets this device in
+        // would take that.
+        let later = ours.is_some_and(|o| {
+            there.iter().any(|r| {
+                !self.kps.iter().any(|k| k.bytes == r.bytes)
+                    && store.is_ancestor(&o.entry, &r.entry)
+            })
         });
-        if !published
+        if (ours.is_none() || later)
             && !self.kp_emitted
+            && (!later || self.new_key_package(key, now).is_ok())
             && let Ok(b) = self.key_package_at(key, now)
         {
             out.push(b);
@@ -942,6 +972,16 @@ impl Engine {
             }
             if !through {
                 continue;
+            }
+            match self.has_lost(store, log, &spec, kind, &g) {
+                Some(true) => {
+                    self.lost.insert(kind);
+                }
+                Some(false) => {
+                    self.lost.remove(&kind);
+                }
+                // (Not everything was looked at: there is another step.)
+                None => self.dirty = true,
             }
             if let Some(place) = my_place {
                 out.extend(self.confirm(store, log, &by_server, place, kind, g));
@@ -1117,11 +1157,29 @@ impl Engine {
                 let before = self.worked_out;
                 match self.position(&g, &chain) {
                     Pos::At => match self.apply(store, log, &g, c, now) {
-                        Ok(true) => {
+                        Ok(Applied::Yes) => {
                             picked = Some(c);
                             break;
                         }
-                        Ok(false) => {
+                        // It was ordered, and everybody else has gone on.
+                        Ok(Applied::Lost) => {
+                            let rec = log.commits.get(&c);
+                            match rec.map(|r| self.looks_right(store, log, r, kind)) {
+                                None | Some(None) => return false,
+                                Some(Some(false)) => {
+                                    self.invalid.insert(c);
+                                    self.dirty = true;
+                                }
+                                Some(Some(true)) => {
+                                    self.groups.remove(&g);
+                                    self.forgot_key = true;
+                                    self.dirty = true;
+                                    picked = Some(c);
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Applied::Invalid) => {
                             self.invalid.insert(c);
                             self.dirty = true;
                             // An admin can order thousands of these. The
@@ -1156,8 +1214,80 @@ impl Engine {
         }
         // Still ahead means our next applied Commit isn't visible here
         // yet; `sendable` refuses until the chain catches up.
+        // What was saved for reading and is on the chain isn't a lost branch's
+        // ([`Engine::rescue`]).
+        for s in &mut self.secrets {
+            if s.group == g && s.orphaned_at.is_some() && chain.contains(&s.branch) {
+                s.orphaned_at = None;
+                self.dirty = true;
+            }
+        }
         self.heads.insert(g, chain);
         true
+    }
+
+    fn is_mine(&self, log: &KeyLog, c: &EntryId) -> bool {
+        let rec = log.commits.get(c);
+        rec.is_some_and(|r| (r.author, r.device) == (self.me, self.device))
+    }
+
+    /// Whether this device should be in a group, and was let in, and has no
+    /// keys for it ([`Engine::lost`]). `None`: not known yet.
+    fn has_lost(
+        &mut self,
+        store: &CommunityStore,
+        log: &KeyLog,
+        spec: &GroupSpec,
+        kind: GroupKind,
+        g: &GroupRef,
+    ) -> Option<bool> {
+        let me = Leaf {
+            identity: self.me,
+            device: self.device,
+        };
+        if !spec.leaves.contains(&me) || self.member_of(g).is_some() {
+            return Some(false);
+        }
+        let chain = self.heads.get(g).cloned().unwrap_or_default();
+        let mine = log.kps.get(&self.device).into_iter().flatten();
+        let mine: Vec<Vec<u8>> = mine
+            .filter_map(|r| mls::kp_ref(&self.crypto, &r.bytes))
+            .collect();
+        let mut came = None;
+        for (i, c) in chain.iter().enumerate().rev() {
+            let Some(rec) = log.commits.get(c) else {
+                continue;
+            };
+            let mut welcome = self.welcomed(store, rec).iter();
+            let let_in = welcome.any(|t| mine.iter().any(|m| m[..] == t.0));
+            if let_in || self.is_mine(log, c) {
+                came = Some(i);
+                break;
+            }
+        }
+        let Some(came) = came else {
+            return Some(false);
+        };
+        // Put out since, and nobody has let it in again yet.
+        for c in &chain[came + 1..] {
+            let out = match (self.out_by.get(c), log.commits.get(c)) {
+                (Some(out), _) => *out,
+                (None, None) => false,
+                (None, Some(_)) if self.new_looks >= NEW_LOOKS => return None,
+                (None, Some(rec)) => {
+                    let before = self.worked_out;
+                    let then = self.spec_at(store.membership(), &rec.auth_heads, kind);
+                    self.new_looks += usize::from(self.worked_out > before);
+                    let out = !then.leaves.contains(&me);
+                    self.out_by.insert(*c, out);
+                    out
+                }
+            };
+            if out {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Rolls a group back to the state before `applied[to]`, or drops it if
@@ -1444,8 +1574,11 @@ impl Engine {
             crypto: &self.crypto,
             storage: &l.storage,
         };
-        let Ok(processed) = mls::process(&mut l.group, &prov, pm) else {
-            return Check::Invalid;
+        let processed = match mls::process(&mut l.group, &prov, pm) {
+            Ok(p) => p,
+            // (Somebody else can publish the same bytes as theirs.)
+            Err(GroupError::NotPrepared) if want == me => return Check::Lost,
+            Err(_) => return Check::Invalid,
         };
         let Sender::Member(idx) = processed.sender().clone() else {
             return Check::Invalid;
@@ -1479,8 +1612,8 @@ impl Engine {
         Check::Valid(staged)
     }
 
-    /// Applies chain Commit `c` at the current epoch. `Ok(false)` if it is
-    /// invalid (state unchanged).
+    /// Applies chain Commit `c` at the current epoch. If it can't be
+    /// applied, the state is unchanged.
     fn apply(
         &mut self,
         store: &CommunityStore,
@@ -1488,26 +1621,27 @@ impl Engine {
         g: &GroupRef,
         c: EntryId,
         now: u64,
-    ) -> Result<bool, GroupError> {
+    ) -> Result<Applied, GroupError> {
         let Some(rec) = log.commits.get(&c) else {
-            return Ok(false);
+            return Ok(Applied::Invalid);
         };
         let (map, e, pending) = {
             let Some(l) = self.groups.get(g) else {
-                return Ok(false);
+                return Ok(Applied::Invalid);
             };
             (l.storage.snapshot(), l.applied.len(), l.pending.clone())
         };
         let checked = self.check(store, log, rec, g);
         let Some(l) = self.groups.get_mut(g) else {
-            return Ok(false);
+            return Ok(Applied::Invalid);
         };
         let prov = Prov {
             crypto: &self.crypto,
             storage: &l.storage,
         };
+        let lost = matches!(checked, Check::Lost);
         let merged = match checked {
-            Check::Invalid => false,
+            Check::Invalid | Check::Lost => false,
             Check::Own => l.group.merge_pending_commit(&prov).is_ok(),
             Check::Valid(staged) => {
                 let _ = l.group.clear_pending_commit(&l.storage);
@@ -1522,7 +1656,11 @@ impl Engine {
                 l.storage = storage;
                 l.group = group;
             }
-            return Ok(false);
+            return Ok(if lost {
+                Applied::Lost
+            } else {
+                Applied::Invalid
+            });
         }
         // Whoever catches up applies many at once. The copy from before the
         // first of them is enough: going back, the ones between are applied
@@ -1560,7 +1698,7 @@ impl Engine {
                 self.left.insert(*joined, c);
             }
         }
-        Ok(true)
+        Ok(Applied::Yes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1723,6 +1861,9 @@ impl Engine {
                 let checked = self.check(store, log, rec, &g);
                 self.new_looks += usize::from(self.worked_out > before);
                 match checked {
+                    // Nobody knows if it is right. Another server may order
+                    // it, so it isn't remembered as wrong.
+                    Check::Lost => self.reload(&g),
                     Check::Invalid => {
                         self.invalid.insert(c);
                         self.dirty = true;
@@ -2591,7 +2732,10 @@ impl Engine {
         if store.log_status() != LogStatus::Ok {
             return Err(Blocked::NeedsUpdate);
         }
-        let l = self.member_of(&g).ok_or(Blocked::NotInGroup)?;
+        let l = self.member_of(&g).ok_or(match self.lost.contains(&kind) {
+            true => Blocked::KeysLost,
+            false => Blocked::NotInGroup,
+        })?;
         let chain = self.heads.get(&g).ok_or(Blocked::NotCurrent)?;
         if l.applied != *chain || l.applied.is_empty() || store.too_scattered() {
             return Err(Blocked::NotCurrent);
@@ -2913,6 +3057,17 @@ impl Engine {
     pub fn epoch(&self, kind: GroupKind) -> Option<u64> {
         let g = kind.group_ref(&self.community);
         self.member_of(&g).map(|l| l.group.epoch().as_u64())
+    }
+
+    /// The groups that this device is in and has no keys for, as far as the
+    /// log says: one of its own Commits counts there, or somebody let it in,
+    /// and the private half of that is gone (the file was damaged, or is an
+    /// older one). It can't go on from there, and nobody else adds a device
+    /// whose leaf is still in the group. It seals nothing, proposes nothing,
+    /// and otherwise is like a device that isn't in the group. If it is put
+    /// out and let in again, all is well.
+    pub fn lost(&self) -> &BTreeSet<GroupKind> {
+        &self.lost
     }
 
     /// The group's state here, if this device is in it (and it isn't just

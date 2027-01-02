@@ -239,6 +239,7 @@ Option 1, with a bounded fork-repair rule:
 - *Implemented in spike 4 (sequencer order, split-brain rule, queue on removal, 72 h window); plan B not needed so far. Details and open questions: [poc/spike-4.md](poc/spike-4.md).*
 - *(Decided 21 Dec 2026.) After a split brain settles, each sender's client re-seals and re-posts its own losing-branch messages on the winning branch. The sealed plaintext names the message's first entry; readers show one copy per (author, first entry) and keep the first copy as superseded.*
 - *(Decided 21 Dec 2026.) Adds don't hold back senders: unlike removals, a pending add doesn't queue messages (see §8 for how joiners read them).*
+- **A device that has lost its keys.** If its file is damaged or an older one, a device applies the Commits since then from the log. With two it can't: one of its own, and one that let it in with a key package whose private key is gone. It sees both in the log, and then it has lost its place in that group: it seals nothing there, proposes nothing, and says so. Before, it took its own Commit for a wrong one and went on sealing with an old key, which somebody who was removed since may have. A server that has lost its place still orders what others propose. Nobody adds a device whose leaf is still in the group, so the way back is to be removed and let in again.
 - **Setup check:** passes. The sequencer is the server the community already has. No new infrastructure or settings.
 
 ## 8. History sharing (mechanism Proposed)

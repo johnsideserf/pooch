@@ -28,6 +28,7 @@ use crate::control::{
     CH_CONTROL, CH_FILE, CH_SYNC, Control, Ended, LEVEL, MAX_APPEAL, PresenceStatus,
     device_auth_transcript,
 };
+use crate::damage::Damage;
 use crate::entries::{identity_genesis, membership_entry, next_seq, now_ms};
 use crate::error::CoreError;
 use crate::files::member::MemberFiles;
@@ -541,6 +542,9 @@ pub enum CoreEvent {
     PrivateSent(crate::mail::letter::LetterId),
     /// So many private messages waited too long for this device.
     PrivateMissed(u64),
+    /// A file of this device was damaged, and something may be gone. Those
+    /// from the start are only in [`MemberCore::files_damaged`].
+    Damaged(Damage),
     /// Something else about private messages is new: why one of yours waits,
     /// that one was given up, or how many can't be read. Look again at what
     /// is on the screen.
@@ -572,6 +576,8 @@ pub struct MemberCore {
     /// How many entries were stored when the group engine last looked.
     keys_seen: usize,
     pub(crate) outbox: Outbox,
+    /// What to say about files that were damaged.
+    damage: Vec<Damage>,
     pub(crate) outbox_limit_ms: u64,
     pub(crate) events: Option<VecDeque<CoreEvent>>,
     last_auth: AuthState,
@@ -641,7 +647,7 @@ impl MemberCore {
         connected: bool,
     ) -> Result<MemberCore, CoreError> {
         let groups = Groups::load(&profile)?;
-        let outbox = Outbox::open(profile.dir())?;
+        let (outbox, waited) = Outbox::open(profile.dir())?;
         // Spike 8: an owner or admin device sequences (signs heads
         // statements) while the server is out of reach; the node checks
         // the role itself.
@@ -719,6 +725,7 @@ impl MemberCore {
             group_due: true,
             keys_seen: 0,
             outbox,
+            damage: Vec::new(),
             outbox_limit_ms: crate::outbox::DEFAULT_LIMIT_MS,
             events: None,
             last_auth: AuthState::Offline,
@@ -726,6 +733,10 @@ impl MemberCore {
         // What came in an earlier run and wasn't told then.
         m.look_at_checks();
         m.look_at_devices(true);
+        if let Some(kept) = waited {
+            let kept = kept.saturating_sub(m.find_sent()?);
+            m.damage.push(Damage::Waiting { kept });
+        }
         if connected {
             m.auth = AuthState::Ready;
             m.last_dial = Some(0);
@@ -764,6 +775,14 @@ impl MemberCore {
         self.groups
             .step(&mut self.node, &mut self.profile, whole, now)?;
         self.keys_seen = self.node.store().len();
+        let lost = !self.groups.engine().lost().is_empty();
+        if lost != self.damage.contains(&Damage::Keys) {
+            self.damage.retain(|d| *d != Damage::Keys);
+            if lost {
+                self.damage.push(Damage::Keys);
+                self.emit(CoreEvent::Damaged(Damage::Keys));
+            }
+        }
         Ok(())
     }
 
@@ -778,6 +797,12 @@ impl MemberCore {
     /// Replaces the wall clock (ms), for deterministic simulations.
     pub fn set_clock(&mut self, clock: fn() -> u64) {
         self.clock = clock;
+    }
+
+    /// What was wrong with this device's files when it was opened, and
+    /// whether it lacks keys because of that ([`crate::damage`]).
+    pub fn files_damaged(&self) -> &[Damage] {
+        &self.damage
     }
 
     /// The store.

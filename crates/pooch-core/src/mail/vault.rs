@@ -379,7 +379,7 @@ impl Vault {
                 None => (0, 0),
                 Some(g) => pair(g).ok_or(DAMAGED)?,
             };
-            if end == End::Damaged || number < done || done < flushed {
+            if matches!(end, End::Damaged | End::InPart) || number < done || done < flushed {
                 return Err(DAMAGED);
             }
             for (_, v) in map.iter().filter(|(k, _)| is_text(k)) {
@@ -1251,6 +1251,30 @@ mod tests {
                 assert!(all.contains_key(name), "{at}");
             }
         }
+    }
+
+    /// The same with one that deletes a single message, whose ID everybody in
+    /// the conversation knows. Where only the text around it is damaged, its
+    /// end is known, and nobody looks inside.
+    #[test]
+    fn a_record_in_a_damaged_text_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        v.commit(vec![put("l/a", "one")], false).unwrap();
+        let start = both(d.path()).0.unwrap().len();
+        let other = d.path().join("other");
+        let (mut kv, _) = KvStore::open(&other).unwrap();
+        kv.commit(vec![KvOp::Delete(b"l/a".to_vec())]).unwrap();
+        drop(kv);
+        let planted = std::fs::read(&other).unwrap()[8..].to_vec();
+        v.commit(vec![Op::Put(b"f/x".to_vec(), planted)], false)
+            .unwrap();
+        v.commit(vec![put("l/b", "two")], false).unwrap();
+        drop(v);
+        let mut bad = both(d.path()).0.unwrap();
+        bad[start + 12] ^= 1;
+        let all = salvage(&bad).0;
+        assert!(all.contains_key(&b"l/a"[..]) && all.contains_key(&b"l/b"[..]));
     }
 
     /// The number beside the keys is a second old after a power cut. The

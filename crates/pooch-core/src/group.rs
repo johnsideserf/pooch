@@ -18,7 +18,8 @@ use pooch_sync::SyncNode;
 use pooch_wire::body::Body;
 use pooch_wire::{EntryId, IdentityId, LogId, SignedEntry};
 
-use crate::entries::next_seq;
+use crate::damage::Left;
+use crate::entries::{next_seq, now_ms};
 use crate::error::CoreError;
 use crate::profile::Profile;
 
@@ -48,6 +49,9 @@ pub enum Kill {
     BeforeGot,
 }
 
+/// How often it looks for damaged files that have been there long enough.
+const TIDY_MS: u64 = 3_600_000;
+
 /// Rounds per [`Groups::step`]: a Commit, its order and the follow-up
 /// fit in three; the rest is slack.
 const ROUNDS: usize = 6;
@@ -72,13 +76,19 @@ fn group_err(e: pooch_group::GroupError) -> CoreError {
     }
 }
 
-/// Opens the profile's state store.
+/// Opens the profile's state store. If it was damaged, it goes on with what
+/// was in front of that, if that is a whole state: the Commits since then
+/// are in the log. Is one of this device's among them, or is nothing left,
+/// the engine notices ([`Engine::lost`]). Records from behind the damage
+/// belong to another moment, and together with the others would be a group
+/// that never was; only keys that stand for themselves are taken from there
+/// ([`Engine::rescue`]).
 fn open_store(profile: &Profile) -> Result<KvStore, CoreError> {
     // Written anew, the file is a second one for a moment. If Pooch was
     // stopped in just that moment, that one is still there, with keys that
     // are deleted since. (Nobody else is writing one: the profile is
     // locked.)
-    let half = format!(".{STATE_FILE}.tmp-");
+    let half = crate::damage::half_of(STATE_FILE);
     for f in std::fs::read_dir(profile.dir()).into_iter().flatten() {
         if let Ok(f) = f
             && f.file_name().to_string_lossy().starts_with(&half)
@@ -86,8 +96,25 @@ fn open_store(profile: &Profile) -> Result<KvStore, CoreError> {
             let _ = std::fs::remove_file(f.path());
         }
     }
-    let (kv, _repair) = KvStore::open(&profile.dir().join(STATE_FILE))?;
+    let keep = |left: Left| {
+        let before = Engine::from_records(&left.before, config_for(profile));
+        let mut engine = match before.ok().flatten() {
+            Some(e) => e,
+            None => new_engine(profile)?,
+        };
+        engine.rescue(&left.all);
+        // (All of it: this is a new file.)
+        engine.save_failed();
+        Ok(engine.take_changes())
+    };
+    let (kv, _) = crate::damage::open(profile.dir(), STATE_FILE, now_ms(), keep)?;
     Ok(kv)
+}
+
+fn new_engine(profile: &Profile) -> Result<Engine, CoreError> {
+    let community = profile.config.community_id()?;
+    let me = profile.config.identity_id()?;
+    Engine::new(community, me, &profile.device, config_for(profile)).map_err(group_err)
 }
 
 /// Saves the state an [`crate::member::Enroll`] built (an encoded
@@ -99,6 +126,7 @@ pub fn write_enrolled_state(profile: &Profile, encoded: &[u8]) -> Result<(), Cor
         kv: open_store(profile)?,
         compact: false,
         kill: None,
+        tidied: 0,
     };
     g.save()
 }
@@ -111,6 +139,8 @@ pub struct Groups {
     /// A private key was deleted, and the file may still hold it.
     compact: bool,
     kill: Option<Kill>,
+    /// When it last looked for files that were put aside long ago.
+    tidied: u64,
 }
 
 impl Groups {
@@ -129,17 +159,14 @@ impl Groups {
         let kv = open_store(profile)?;
         let engine = match Engine::from_records(kv.map(), cfg).map_err(group_err)? {
             Some(e) => e,
-            None => {
-                let community = profile.config.community_id()?;
-                let me = profile.config.identity_id()?;
-                Engine::new(community, me, &profile.device, cfg).map_err(group_err)?
-            }
+            None => new_engine(profile)?,
         };
         Ok(Groups {
             engine,
             kv,
             compact: false,
             kill: None,
+            tidied: 0,
         })
     }
 
@@ -215,6 +242,10 @@ impl Groups {
         now: u64,
     ) -> Result<usize, CoreError> {
         let identity = profile.config.identity_id()?;
+        if now.abs_diff(self.tidied) >= TIDY_MS {
+            self.tidied = now;
+            crate::damage::tidy(profile.dir(), now);
+        }
         self.engine.nothing_missing(whole, now);
         let mut inserted = 0;
         for _ in 0..ROUNDS {
@@ -398,6 +429,10 @@ impl Groups {
     }
 }
 
+/// What somebody reads whose device has lost its keys.
+pub(crate) const KEYS_LOST: &str =
+    "This device has lost its encryption keys for this conversation.";
+
 /// A plain-language error for a message that can't be sealed yet.
 pub fn not_ready(b: Blocked) -> CoreError {
     let msg = match b {
@@ -409,6 +444,7 @@ pub fn not_ready(b: Blocked) -> CoreError {
         Blocked::NotCurrent => {
             "Your encryption keys are catching up with the community. Stay connected a moment and try again."
         }
+        Blocked::KeysLost => KEYS_LOST,
         Blocked::PendingRemoval => {
             "Someone was just removed; waiting for the community to rotate keys before sending."
         }

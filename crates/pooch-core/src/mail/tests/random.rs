@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::kinds::message;
 use super::*;
-use crate::error::CoreError;
 
 /// So many were deleted before anybody had them.
 static NEVER_SENT: AtomicUsize = AtomicUsize::new(0);

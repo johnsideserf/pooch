@@ -3,6 +3,7 @@
 use pooch_auth::MemberStatus;
 use pooch_core::channels::ChannelKind as CoreKind;
 use pooch_core::control::Ended;
+use pooch_core::damage::Damage;
 use pooch_core::due::Day;
 use pooch_core::member::{AuthState, MemberCore};
 use pooch_core::outbox::{OutboxItem, OutboxState, stand_in};
@@ -692,6 +693,36 @@ pub(crate) fn turned_away(code: &str, message: &str) -> DoctorFinding {
         message,
         action: Some(action.into()),
         action_kind,
+    }
+}
+
+/// What to say about a damaged file.
+pub(crate) fn damaged(d: &Damage) -> DoctorFinding {
+    let (code, message, action) = match d {
+        Damage::Waiting { kept } => (
+            "outbox.damaged",
+            match kept {
+                0 => "The file with your unsent messages was damaged. What you wrote before and that wasn't sent yet may be gone.".to_string(),
+                1 => "The file with your unsent messages was damaged. Some may be gone. One is still there, and it wasn't sent.".to_string(),
+                n => format!("The file with your unsent messages was damaged. Some may be gone. {n} are still there, and they weren't sent."),
+            },
+            match kept {
+                0 => "Look whether your last messages are there, and write again what is missing.",
+                _ => "Look at the ones marked \"Not sent\": send them again, or delete them.",
+            },
+        ),
+        Damage::Keys => (
+            "keys.lost",
+            "This device has lost its encryption keys for at least one conversation. You can't write there or read anything new. What you could read before is still there.".to_string(),
+            "If you have another device here, remove this one there and add it again. Otherwise use your recovery code. Without one, ask an admin to remove you from the community, and join again with a new invite link.",
+        ),
+    };
+    DoctorFinding {
+        code: code.into(),
+        level: Level::Problem,
+        message,
+        action: Some(action.into()),
+        action_kind: ActionKind::None,
     }
 }
 

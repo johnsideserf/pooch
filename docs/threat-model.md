@@ -318,6 +318,7 @@ Each item gives the attack, then the mitigations, then what's left.
 - **Mitigations:**
   - Revoke from another device, or use the recovery code (spike 17).
   - **Not built:** encrypting local data with a key in the OS keystore. Today keys, messages waiting to be sent and drafts are in plain files that only the user's own account may open (0600 on Unix, the folder's default rights on Windows). Whoever can read the disk can read what the device could. Only the system's own disk encryption protects a computer that is switched off.
+  - **After damage:** if the file with the keys or the one with unsent messages is damaged, the app goes on with what is left and puts the damaged file aside (`mls.kv.damaged-…`, `outbox.kv.damaged-…`). It can hold keys that were to be deleted, so Pooch deletes it after 72 hours, or at the next start after that. What the disk keeps of deleted files is out of its reach.
   - An optional app PIN (Proposed). Opt-in, because it adds friction on every launch.
 - **UX cost:** revocation needs another device or the recovery code. Members with a single device and no saved code can't revoke at all. That is why the code is offered right after joining (DD §12).
 - **Residual:** an unlocked, stolen laptop has everything that device can read until it's revoked. (spike 11) Search makes that quicker to go through, but adds no copy on disk: no word list and no search history ([poc/spike-11.md](poc/spike-11.md)).
