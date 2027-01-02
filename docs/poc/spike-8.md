@@ -283,7 +283,10 @@ logs somebody spreads them over: see "Loose ends in channels" in the
 - **Whatever a signer had said in something that had to go is undecided on
   their part, for good.** That is written down, so it is the same after a
   restart. They aren't skipped: otherwise the next one would be asked, who may
-  say "before".
+  say "before". If it goes at a start, because what is on the disk is more than
+  there is room for, that is written down too, before anything new is taken. So
+  a later start with more room doesn't take the rest for all there was. What
+  that costs: more room, as in a newer version, doesn't bring the word back.
 - The same goes for a statement that is refused for its length, or set aside
   beyond the limit: its number is written down, and until that one or a later
   one of the device is here, the signer is undecided about whatever the device
