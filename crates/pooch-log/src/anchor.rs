@@ -1220,7 +1220,12 @@ impl CommunityStore {
     /// sequencer since, and the limits. What can't be read any more is left
     /// out: sync fetches it again if it still matters. False if there was
     /// such a one.
+    ///
+    /// From then on changes are recorded, and what had to go here is the
+    /// first of them. Otherwise the next start, with more room, would take
+    /// what is left on the disk for all that the signer ever said.
     pub fn restore_statements(&mut self, mut kept: Vec<StatementDelta>) -> bool {
+        self.enable_statement_journal();
         // A statement builds on an earlier one of its chain.
         kept.sort_by_key(StatementDelta::seq);
         let many = kept.len();
@@ -1268,6 +1273,7 @@ impl CommunityStore {
             self.take_statement(s);
             self.keep_within(&signer);
         }
+        self.book_mut().settle();
         read == many
     }
 

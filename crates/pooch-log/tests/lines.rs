@@ -573,6 +573,29 @@ fn thefts() -> impl Strategy<Value = Vec<Act>> {
     )
 }
 
+/// The way to have an app take half of what a signer said for all of it: two
+/// devices say something short or long, the app starts with little room, they
+/// go on, and the app starts with more.
+fn starts_again() -> impl Strategy<Value = Vec<Act>> {
+    let one = || {
+        let logs = prop_oneof![Just(0u32), 200..600u32];
+        (any_statement(2), prop::bool::weighted(0.8), logs).prop_map(|(mut a, next, logs)| {
+            (a.next, a.hides) = (next, 0);
+            Act::States(a, logs)
+        })
+    };
+    let some = |most| prop::collection::vec(one(), 1..most);
+    let room = |r: std::ops::Range<usize>| r.prop_map(Act::Starts);
+    let parts = (
+        some(4),
+        room(10_000..120_000),
+        some(3),
+        room(60_000..1_000_000),
+        prop::collection::vec(one(), 0..3),
+    );
+    parts.prop_map(|(a, b, c, d, e)| [a, vec![b], c, vec![d], e].concat())
+}
+
 /// A few statements of the devices from `by` on, then maybe a removal, long
 /// statements of others, a start, and statements again: all in any order
 /// only now and then, because hardly anything happens then.
@@ -614,7 +637,7 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
         [a, b, c, d, e, f, g, h].concat()
     });
     let all = all.boxed();
-    prop_oneof![5 => all.clone(), 1 => all.prop_shuffle(), 4 => thefts()]
+    prop_oneof![5 => all.clone(), 1 => all.prop_shuffle(), 4 => thefts(), 3 => starts_again()]
 }
 
 proptest! {
@@ -724,6 +747,111 @@ proptest! {
             }
         }
     }
+}
+
+/// An app starts from `disk`, with room for so many bytes of each signer.
+fn starts(t: &Theft, disk: &Disk, room: usize) -> CommunityStore {
+    let mut app = deliver_in_order(&t.w.entries[0], &t.w.entries);
+    app.limit_statements(StatementLimits {
+        server: room,
+        other: room,
+        ..StatementLimits::default()
+    });
+    disk.read(&mut app);
+    app
+}
+
+/// `s` with so many logs more that nobody else has heard of.
+fn with_logs(s: &HeadsStatement, by: &Person, more: u32) -> HeadsStatement {
+    let mut logs: Vec<LogHeads> = s.logs.iter().map(|l| (**l).clone()).collect();
+    logs.extend((0..more).map(|n| {
+        let mut id = [150; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        LogHeads {
+            log: Hash(id),
+            heads: vec![Hash(id)],
+        }
+    }));
+    HeadsStatement::sign(&by.key, s.community, s.signer, s.seq, s.prev, logs)
+}
+
+const LITTLE: usize = 30_000;
+const MORE: usize = 1_000_000;
+
+/// The server lies with two devices: one had the thief's message and the
+/// removal at once, the other had the message first. An app starts with too
+/// little room for the second one's long list and lets go of all that the
+/// server said. Whatever it says from then on isn't taken. When it starts
+/// with more room, it must not take the rest for all there was: it would say
+/// "after", and everybody else says "before".
+#[test]
+fn what_went_at_a_start_is_still_gone_at_the_next() {
+    let mut t = theft();
+    let server = dup(&t.server);
+    let second = dup(&t.others[0]);
+    let on = t.adds(&second, t.before);
+    let both = [t.removed, on];
+    let tie = t.sign(&server, 1, None, (&both, true));
+    let had = with_logs(&t.sign(&second, 1, None, (&[on], true)), &second, 300);
+    let then = with_logs(&t.sign(&second, 2, Some(&had), (&both, true)), &second, 300);
+
+    let mut disk = Disk::default();
+    let mut app = starts(&t, &disk, MORE);
+    app.add_statement(tie.clone());
+    app.add_statement(had.clone());
+    disk.write(&mut app);
+    let mut app = starts(&t, &disk, LITTLE);
+    assert!(app.takes_nothing_of(&server.id));
+    app.add_statement(then.clone());
+    disk.write(&mut app);
+    let app = starts(&t, &disk, MORE);
+
+    let mut all = starts(&t, &Disk::default(), MORE);
+    for s in [tie, had, then] {
+        all.add_statement(s);
+    }
+    let side = |s: &CommunityStore| s.anchor_side(&t.removed, &t.msg).unwrap();
+    assert_eq!(side(&all), Side::Before);
+    assert_eq!(side(&app), Side::Undecided);
+}
+
+/// With an honest server. It had the removal first and says so, but the app
+/// had no room for its long lists when it started, and didn't take that in.
+/// At the next start there is room. Alice, an admin, works together with the
+/// thief and says that the message came first. She must not be asked in the
+/// server's place.
+#[test]
+fn nobody_speaks_in_place_of_a_server_whose_word_went_at_a_start() {
+    let t = theft();
+    let (server, alice) = (dup(&t.server), dup(&t.alice));
+    let first = with_logs(
+        &t.sign(&server, 1, None, (&[t.before], false)),
+        &server,
+        300,
+    );
+    let gone = t.sign(&server, 2, Some(&first), (&[t.removed], false));
+    let gone = with_logs(&gone, &server, 300);
+
+    let mut disk = Disk::default();
+    let mut app = starts(&t, &disk, MORE);
+    app.add_statement(first.clone());
+    disk.write(&mut app);
+    let mut app = starts(&t, &disk, LITTLE);
+    app.add_statement(gone.clone());
+    disk.write(&mut app);
+    let mut app = starts(&t, &disk, MORE);
+    let a1 = t.sign(&alice, 1, None, (&[t.before], true));
+    let a2 = t.sign(&alice, 2, Some(&a1), (&[t.removed], true));
+    let mut all = starts(&t, &Disk::default(), MORE);
+    for s in [&first, &gone, &a1, &a2] {
+        all.add_statement(s.clone());
+    }
+    for s in [a1, a2] {
+        app.add_statement(s);
+    }
+    let side = |s: &CommunityStore| s.anchor_side(&t.removed, &t.msg).unwrap();
+    assert_eq!(side(&all), Side::After);
+    assert_eq!(side(&app), Side::Undecided);
 }
 
 /// It leaves numbers free and uses one later, with the same heads as the
