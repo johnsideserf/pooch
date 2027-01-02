@@ -428,8 +428,10 @@ fn the_doctor_says_that_a_community_is_from_an_older_version() {
             }
         }
         let file = to.join("profile.json");
-        let now = std::fs::read_to_string(&file).unwrap();
-        std::fs::write(&file, now.replace("\"version\": 4", "\"version\": 3")).unwrap();
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        old["version"] = (old["version"].as_u64().unwrap() - 1).into();
+        std::fs::write(&file, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
     }
     let facts = tokio::runtime::Builder::new_current_thread()
         .enable_all()
