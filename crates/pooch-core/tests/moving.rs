@@ -223,6 +223,37 @@ fn host_dir(data: &Path) -> PathBuf {
     all[0].join("host")
 }
 
+/// An agent has a profile of its own, so it needs the link itself: `pooch
+/// agent add` with the same name took the address, and then said that it had
+/// failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_gets_the_new_address_with_the_same_command() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, _at) = host(a.path()).await;
+    let owner = enter(b.path(), &host.link).await.unwrap();
+    let id = owner.core.identity();
+    owner.close().await;
+    let agent = || JoinAs::Agent {
+        name: "scout".into(),
+        owner: id,
+    };
+    let s = join(b.path(), &host.link, agent(), WAIT).await.unwrap();
+    assert!(!s.was_in);
+    // It is running: the person's own window can't help it.
+    let busy = join(b.path(), &host.link, agent(), WAIT).await;
+    let busy = busy.err().unwrap();
+    let words = format!("{busy} {}", busy.action());
+    assert!(
+        words.contains("agent") && !words.contains("open Pooch"),
+        "{words}"
+    );
+    s.close().await;
+    let s = join(b.path(), &host.link, agent(), WAIT).await.unwrap();
+    assert!(s.was_in);
+    s.close().await;
+    host.stop().await.unwrap();
+}
+
 /// Passes on what comes, in both directions, as long as it belongs to the
 /// opening of a connection (QUIC's long headers). So the server proves its
 /// key through it, and then nothing more arrives.

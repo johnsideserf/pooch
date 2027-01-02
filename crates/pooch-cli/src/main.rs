@@ -1259,6 +1259,7 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
             tunnel_requested: a.tunnel,
             mapping_wait: None,
             lan: None,
+            router: None,
             public_address,
         },
     )
@@ -1386,7 +1387,7 @@ async fn host(ctx: &Ctx, a: HostArgs) -> Result<ExitCode, CoreError> {
                     "This server's data was put back to an earlier state, and entries are missing. Until they are back, removals of devices and recoveries aren't fully checked, and messages aren't confirmed. The entries come from members' devices as they connect."
                 ),
                 Some(HostEvent::Moved { to }) => println!(
-                    "This computer's address changed. {to} Whoever is still connected was told. Somebody who can't connect any more needs a new link: `pooch invite`."
+                    "People now reach this community another way. {to} Whoever is connected was told. Somebody who can't connect any more needs a new link: `pooch invite`."
                 ),
                 Some(HostEvent::HistoryBack) => println!(
                     "The missing entries are back. Everything is checked again."
@@ -1578,6 +1579,13 @@ async fn agent_add(ctx: &Ctx, name: &str, link: &str) -> Result<ExitCode, CoreEr
         CONNECT_WAIT,
     )
     .await?;
+    if agent.was_in {
+        agent.close().await;
+        println!(
+            "Agent \"{name}\" is in already, and can connect. Only the host's address was taken from the link."
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     agent.wait_synced(CONNECT_WAIT).await?;
     let agent_id = agent.core.identity();
     let mut s = ctx.session().await?;
