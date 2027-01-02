@@ -1178,6 +1178,8 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                     // whole, than twice.
                     let wait = entered.is_empty()
                         && at.router.as_mut().is_some_and(Router::may_take_longer);
+                    let silent = |r: &ReachReport| r.router_silent();
+                    let answered = silent(&reach_tx.borrow()) != silent(&now);
                     if moved && wait {
                         next_look = tokio::time::Instant::now() + Duration::from_secs(1);
                     } else if moved {
@@ -1204,6 +1206,9 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                         }
                         core.set_dials(vec![TransportDial::Iroh(dial)]);
                         let _ = ev_tx.send(HostEvent::Moved { to: now.summary() });
+                        reach_tx.send_replace(now);
+                    } else if answered {
+                        // (Only what is said here about the router.)
                         reach_tx.send_replace(now);
                     }
                     for reply in entered.drain(..) {

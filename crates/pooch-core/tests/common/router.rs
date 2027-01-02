@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -37,11 +38,19 @@ pub struct State {
     pub only_for: Option<String>,
     /// Before each answer.
     pub slow: Duration,
+    /// After something was closed, before it says so.
+    pub slow_to_close: Duration,
+    /// It never answers this.
+    pub deaf_to: Option<&'static str>,
 }
 
 pub struct FakeRouter {
     pub state: Arc<Mutex<State>>,
     at: SocketAddr,
+    /// How often it is asked.
+    pub every: Duration,
+    /// How many seconds the clock on the wall is ahead.
+    ahead: Arc<AtomicU64>,
 }
 
 const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
@@ -56,6 +65,8 @@ impl FakeRouter {
             permanent_only: false,
             only_for: None,
             slow: Duration::ZERO,
+            slow_to_close: Duration::ZERO,
+            deaf_to: None,
         }));
         let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let web_at = web.local_addr().unwrap();
@@ -80,7 +91,12 @@ impl FakeRouter {
                 tokio::spawn(serve(c, s.clone()));
             }
         });
-        FakeRouter { state, at }
+        FakeRouter {
+            state,
+            at,
+            every: Duration::from_millis(300),
+            ahead: Arc::default(),
+        }
     }
 
     pub fn now(&self) -> MutexGuard<'_, State> {
@@ -91,8 +107,24 @@ impl FakeRouter {
     pub fn stand_in(&self) -> StandIn {
         StandIn {
             at: self.at,
-            every: Duration::from_millis(300),
+            gateway: None,
+            every: self.every,
+            ahead: self.ahead.clone(),
         }
+    }
+
+    /// Another device answers a call to all, and this is the gateway.
+    pub fn stand_in_beside(&self, other: &FakeRouter) -> StandIn {
+        StandIn {
+            at: other.at,
+            gateway: Some(self.at),
+            ..self.stand_in()
+        }
+    }
+
+    /// The computer slept for so long: its timers stood still.
+    pub fn sleep(&self, time: Duration) {
+        self.ahead.fetch_add(time.as_secs(), Ordering::SeqCst);
     }
 
     /// The public ports that are open: the relay's and the server's.
@@ -126,7 +158,8 @@ async fn serve(mut c: TcpStream, state: Arc<Mutex<State>>) {
     };
     let slow = state.lock().unwrap().slow;
     tokio::time::sleep(slow).await;
-    if state.lock().unwrap().silent {
+    let deaf = |s: &State| s.deaf_to.is_some_and(|a| text.contains(&format!("#{a}")));
+    if state.lock().unwrap().silent || deaf(&state.lock().unwrap()) {
         return;
     }
     let (ok, body) = if text.starts_with("GET /root.xml") {
@@ -152,6 +185,10 @@ async fn serve(mut c: TcpStream, state: Arc<Mutex<State>>) {
             ),
         }
     };
+    if text.contains("#DeletePortMapping") {
+        let slow = state.lock().unwrap().slow_to_close;
+        tokio::time::sleep(slow).await;
+    }
     let status = if ok {
         "200 OK"
     } else {

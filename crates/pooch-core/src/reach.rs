@@ -21,6 +21,8 @@
 use crate::error::CoreError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -326,10 +328,15 @@ pub(crate) fn route_to(to: SocketAddr) -> Option<IpAddr> {
 /// A router that isn't there, for tests: the only one that is asked then.
 #[derive(Clone, Debug)]
 pub struct StandIn {
-    /// Where UPnP's search goes.
+    /// Where UPnP's search for anybody goes.
     pub at: SocketAddr,
+    /// Where its search for the gateway goes, if there is one.
+    pub gateway: Option<SocketAddr>,
     /// How often it is asked where it is.
     pub every: Duration,
+    /// How many seconds the clock on the wall is ahead: a computer that
+    /// slept.
+    pub ahead: Arc<AtomicU64>,
 }
 
 /// What the router is asked for.

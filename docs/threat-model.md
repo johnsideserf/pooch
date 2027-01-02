@@ -463,6 +463,16 @@ A home's address changes, and the old one may be given to strangers. So a member
 - **What members learn:** every signed-in member is told all of the host's addresses, the one on its home network too, and each change while they are in. So members can see when the host's laptop changes networks or a VPN goes on or off, and its address inside that network. People who are removed hear nothing more. An always-on computer that stays in one place shows nothing like that.
 - **A hostile host** can send its members' devices to any address, as an invite link always could, within the same limits: at most 4 relays and 8 direct addresses at a time. It can't make the community fail to open.
 
+### 6.17b The host's home router, and false ones
+Pooch asks the router over UPnP (or NAT-PMP, PCP) to open two ports, and for its public address. None of these has any proof of who answers.
+
+- **Who is asked:** first the gateway, the device that this computer's own traffic goes through. If it doesn't answer within a second, whichever device answers first: in some homes that is a second router or a service on a computer. So where the gateway speaks UPnP, another device can't pose as it just by being faster. Elsewhere anybody on the home network can, a guest or an infected device.
+- **What a false router can do:** choose the public address that goes into invite links and to every connected member. Members call it first from then on, so somebody there learns their IP addresses (6.17a). It counts more than an address that the host entered by hand. If it names a new address again and again, it pushes the real one out of the few that members keep. Friends outside who then lose the connection need a new link, also after the false router is gone. It can't read anything or pose as the host: the server's key is proven on every connection.
+- **What it can't do:** make this computer send requests to itself, follow redirects, or hang Pooch with endless answers. With a forged sender it can make Pooch send a plain web request to another device at home. Other programs that use UPnP do the same.
+- **What the router's list shows** to everybody at home who can read it: "Pooch" and six characters of the server's public ID. A stranger learns that this computer hosts a community, and somebody who has its link learns which one.
+- **Closing:** Pooch only closes what its own name stands on, unless the router shows no list. Then it closes the ports it opened itself.
+- **Mitigation that is left:** opening the ports by hand and hosting with `pooch host --no-port-mapping`. Nobody is asked then.
+
 ### 6.18 Traffic analysis inside Private mode
 - **Attack:** the host or a wide-view observer uses timing and sizes to work out who is active, or to link a member's route to their IP.
 - **Mitigations (Proposed):** pad entries to size buckets, automatically and always, so there's nothing to configure. Optionally batch sends. Use 2 hops per side once latency has been measured.
