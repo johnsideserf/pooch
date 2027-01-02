@@ -59,7 +59,7 @@ fn an_admin_cant_change_the_server_list() {
     t.settle();
     let e = t.signed(&t.device_of("bob"), bob, t.heads(), 1, what(&list(bob)));
     let r = t.c.host.take_in(e.bytes());
-    assert!(format!("{r:?}").contains("NeverCounted"), "{r:?}");
+    assert!(format!("{r:?}").contains("OtherServer"), "{r:?}");
     t.core("bob").receive_unanchored(e.bytes());
     t.steps_of(100);
     assert!(!t.c.host.store().contains(&e.id()));
@@ -100,7 +100,9 @@ fn no_detour(seed: u64, first: impl Fn(&Town, IdentityId) -> Body) {
     let old = t.heads();
     let dora = t.dora_joins();
     let body = first(&t, server);
-    assert!(t.takes("owner", t.heads(), &body));
+    // (Past the door, which doesn't take every one of these.)
+    let (key, owner, on) = (t.device_of("owner"), t.id("owner"), t.heads());
+    t.forge(&key, owner, on, 1, what(&body));
     t.steps_of(pooch_sync::GRACE as u32 + 1);
     let ways = [role(server, Role::Member), ban(server), remove(server)];
     let signers = [
@@ -273,6 +275,36 @@ fn three_admins_cant_undo_what_the_server_did() {
         assert!(t.has_member(&dora), "way {n}: Dora never was a member");
         assert_eq!(said, Some(NotTaken::NeverCounted), "way {n}");
     }
+}
+
+/// Two admins ban Dora at once, and each lifts their own ban and lets her in.
+/// Then one of them lifts theirs once more. She is out, as nobody who let her
+/// in had seen both bans, until somebody lets her in again. (The same as
+/// `two_returns_that_each_know_one_ban` in `pooch-auth`, which works it out
+/// in the way for long logs. Here it is the one for short ones.)
+#[test]
+fn a_late_word_that_lifts_a_ban_puts_out_who_came_back_twice() {
+    let (mut t, _) = two_admins(4123);
+    let dora = t.dora_joins();
+    let on = t.heads();
+    let signed = |t: &mut Town, who: &str, ts: u64, on: &[EntryId], body: Body| {
+        let (key, id) = (t.device_of(who), t.id(who));
+        t.forge(&key, id, on.to_vec(), ts, what(&body))
+    };
+    let b1 = signed(&mut t, "bob", 1, &on, ban(dora));
+    let b2 = signed(&mut t, "carl", 1, &on, ban(dora));
+    for (who, ban) in [("bob", b1), ("carl", b2)] {
+        let lifted = signed(&mut t, who, 1, &[ban], unban(dora));
+        signed(&mut t, who, 1, &[lifted], add(dora));
+    }
+    assert!(t.has_member(&dora));
+    let first = signed(&mut t, "bob", 1, &[b1], unban(dora));
+    let again = signed(&mut t, "bob", 2, &[b1], unban(dora));
+    assert_ne!(first, again);
+    assert!(!t.has_member(&dora));
+    let on = t.heads();
+    signed(&mut t, "carl", 2, &on, add(dora));
+    assert!(t.has_member(&dora));
 }
 
 /// The same with a role instead of the first ban: Eve is an admin by Carl's

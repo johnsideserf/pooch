@@ -194,9 +194,10 @@ pub enum NotTaken {
     /// signs such a thing. Or it says whether this server is in, and isn't by
     /// the owner (`MembershipView::only_the_owner_may`).
     NeverCounted,
-    /// A list of servers that could become void later, and the one before it
-    /// would be in force again (`MembershipView::list_can_fall`).
-    CanFall,
+    /// A list of servers that isn't this server alone. There is no second
+    /// server yet, so nobody honest signs one, and a list falls later with
+    /// whoever else is on it.
+    OtherServer,
     /// It raises the community's level above what this server
     /// understands. The server is updated first: it has to judge what others
     /// sign. And whoever has the owner's device can't stop every app there is
@@ -2525,6 +2526,17 @@ impl SyncNode {
     fn closed_to(&self, e: &SignedEntry) -> Option<NotTaken> {
         let f = e.entry();
         let view = self.store.membership();
+        // As long as there is one server, it takes no list but the one with
+        // itself alone on it, also while it gets its history back. A list is
+        // void as a whole if anybody on it was no member or had a rank. What
+        // anybody said about somebody else can fall months later, and then
+        // this server would be off the list, with everybody who came since.
+        if let (Some(me), Ok(Body::ServerList(l))) =
+            (&self.cfg.signer, Body::decode(f.kind, &f.body))
+            && l.servers != [me.identity]
+        {
+            return Some(NotTaken::OtherServer);
+        }
         if f.kind == Kind::IDENTITY_RECOVER {
             // It may not wait for itself, so before `held`.
             return if self.lost_something() {
@@ -2560,9 +2572,7 @@ impl SyncNode {
             (!voided.iter().all(|id| new.contains(id))).then_some(NotTaken::HasntSeen)
         };
         if f.kind == Kind::SERVER_LIST {
-            let me = self.cfg.signer.as_ref().map(|me| me.identity);
-            return unseen(view.voided_by_list(e))
-                .or_else(|| (view.list_can_fall(e, me.as_ref())).then_some(NotTaken::CanFall));
+            return unseen(view.voided_by_list(e));
         }
         if f.kind != Kind::DEVICE_REMOVE {
             // This server lets everybody in. Whether it is in, and as what,
@@ -2697,7 +2707,7 @@ impl SyncNode {
                 | NotTaken::HasntSeen
                 | NotTaken::OutAlready
                 | NotTaken::NeverCounted
-                | NotTaken::CanFall
+                | NotTaken::OtherServer
                 | NotTaken::AboveOurs,
             ) => {
                 self.turn_away(id);

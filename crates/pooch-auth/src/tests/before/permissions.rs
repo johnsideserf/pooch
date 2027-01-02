@@ -893,7 +893,8 @@ pub(crate) fn fold(
                         if *value == MemberValue::NotMember)
             })
         };
-        let lifted: Vec<usize> = all_top.iter().copied().filter(lifts).collect();
+        // (Every one that counts, not only the latest.)
+        let lifted: Vec<usize> = writes.iter().copied().filter(lifts).collect();
         let known = |n: usize| lifted.iter().any(|&u| graph.before(n, u));
         let puts_out = |n: usize| {
             src.effective(n).is_some_and(|(f, _)| {
