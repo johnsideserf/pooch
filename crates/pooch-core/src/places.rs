@@ -141,6 +141,19 @@ impl ProfileConfig {
         Some(true)
     }
 
+    /// Every address the server is called at, as far as it is given as a
+    /// number.
+    pub(crate) fn all_addrs(&self) -> Vec<SocketAddr> {
+        let places = self.earlier.iter().chain(&self.on_trial);
+        let mut all = crate::setup::server_addrs(&self.server);
+        for p in places {
+            let mut there = self.server.clone();
+            (there.relays, there.direct) = (p.relays.clone(), p.direct.clone());
+            all.extend(crate::setup::server_addrs(&there));
+        }
+        all
+    }
+
     /// Puts a link's addresses on trial. False if there is nothing to try.
     pub(crate) fn try_place(&mut self, place: Place) -> bool {
         if place.is_empty() || self.current().is_here() {
@@ -355,6 +368,20 @@ mod tests {
         c.server_is_at(at(1));
         c.server_is_at(with(51));
         assert_eq!(c.earlier, [with(50)]);
+    }
+
+    /// Somebody who is connected at an earlier address read "This computer is
+    /// offline", because there is no way from there to the newest one.
+    #[test]
+    fn an_earlier_address_is_a_way_to_the_server_too() {
+        let mut c = member(at(1));
+        c.server_is_at(at(1));
+        c.server_is_at(at(2));
+        c.try_place(at(3));
+        for n in 1..=3 {
+            let to: SocketAddr = at(n).direct[0].parse().unwrap();
+            assert!(c.all_addrs().contains(&to), "{n}");
+        }
     }
 
     /// Anybody can write a link.

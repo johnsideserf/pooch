@@ -264,9 +264,7 @@ impl Session {
     /// Whether the system knows a way to the server or out of this
     /// computer at all (see [`crate::reach::has_route`]).
     pub fn has_route(&self) -> bool {
-        crate::reach::has_route(&crate::setup::server_addrs(
-            &self.core.profile().config.server,
-        ))
+        crate::reach::has_route(&self.core.profile().config.all_addrs())
     }
 
     /// Waits for the next network event or tick, handles it and sends
