@@ -883,8 +883,9 @@ pub(crate) fn fold(
 
     for (target, writes) in &member_w {
         let all_top = latest(graph, writes);
-        // Lifting a ban puts nobody out: if they were let in, and nobody
-        // who lifted one has seen that, then those words say nothing.
+        // Lifting a ban puts nobody out: if they were let in after every ban
+        // and removal that whoever lifted one had seen, and none of those
+        // has seen that, then those words say nothing.
         let lifts = |n: &usize| {
             src.effective(*n).is_some_and(|(f, _)| {
                 f.removal_of.is_none()
@@ -893,9 +894,18 @@ pub(crate) fn fold(
             })
         };
         let lifted: Vec<usize> = all_top.iter().copied().filter(lifts).collect();
+        let known = |n: usize| lifted.iter().any(|&u| graph.before(n, u));
+        let puts_out = |n: usize| {
+            src.effective(n).is_some_and(|(f, _)| {
+                f.removal_of.is_some()
+                    && matches!(&f.effect, Effect::Member { value, .. }
+                        if !matches!(value, MemberValue::Member(_)))
+            })
+        };
         let back = writes.iter().any(|&a| {
-            src.effective(a).is_some_and(|(f, _)| f.enters)
-                && !lifted.iter().any(|&u| graph.before(a, u))
+            let enters = src.effective(a).is_some_and(|(f, _)| f.enters);
+            let mut before = writes.iter().filter(|&&o| puts_out(o) && known(o));
+            enters && !known(a) && before.all(|&o| graph.before(o, a))
         });
         let top: Vec<usize> = all_top.into_iter().filter(|n| !back || !lifts(n)).collect();
         let winner = top

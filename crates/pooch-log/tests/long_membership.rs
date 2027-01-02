@@ -429,6 +429,50 @@ fn voids(log: &mut Log, owner: &Who, len: usize) {
     }
 }
 
+/// A moderator bans somebody and lifts it, and they are back. Then the
+/// moderator lifts that same ban over and over, each time as if nobody had
+/// yet and with something of their own that nobody else has seen, while the
+/// one who is back does one thing after the other, in so many lines.
+fn lifted_side_by_side<const LINES: usize>(log: &mut Log, owner: &Who, len: usize) {
+    let carol = log.with_role(owner, 0, Role::Mod);
+    let dave = log.joined(owner, 1);
+    let lift = || Body::Unban(Unban { target: dave.id });
+    let ban = log.write(&carol, ban(&dave), &[log.last()]);
+    let lifted = log.write(&carol, lift(), &[ban]);
+    let mut on = [log.write(owner, add(&dave), &[lifted]); LINES];
+    let mut n = 0;
+    while !log.full(len) {
+        let mut seen = ban;
+        if LINES > 1 {
+            seen = log.write(&carol, name(n), &[ban]);
+        }
+        let again = log.write(&carol, lift(), &[seen]);
+        on[n % LINES] = log.write(&dave, name(n), &[on[n % LINES], again]);
+        n += 1;
+    }
+}
+
+/// The same, and a server lets them in over and over as well, each time as
+/// if nobody had yet. Most of those returns are none: they haven't seen the
+/// second ban.
+fn returns_side_by_side(log: &mut Log, owner: &Who, len: usize) {
+    let carol = log.with_role(owner, 0, Role::Mod);
+    let dave = log.joined(owner, 1);
+    let lift = || Body::Unban(Unban { target: dave.id });
+    let first = log.write(&carol, ban(&dave), &[log.last()]);
+    let once = log.write(&carol, lift(), &[first]);
+    let second = log.write(&carol, ban(&dave), &[once]);
+    let twice = log.write(&carol, lift(), &[second]);
+    let mut on = log.write(owner, add(&dave), &[twice]);
+    let mut n = 0;
+    while !log.full(len) {
+        let again = log.write(&carol, lift(), &[second]);
+        let back = log.write(owner, add(&dave), &[once]);
+        on = log.write(&dave, name(n), &[on, again, back]);
+        n += 1;
+    }
+}
+
 /// Somebody adds a device and removes it, over and over.
 fn devices_in_a_line(log: &mut Log, owner: &Who, len: usize) {
     let who = log.joined(owner, 0);
@@ -556,7 +600,10 @@ fn recoveries(log: &mut Log, owner: &Who, len: usize) {
 
 type Shape = (&'static str, fn(&mut Log, &Who, usize));
 
-const SHAPES: [Shape; 25] = [
+const SHAPES: [Shape; 28] = [
+    ("lifted side by side", lifted_side_by_side::<1>),
+    ("lifted in 30 lines side", lifted_side_by_side::<30>),
+    ("returns side by side", returns_side_by_side),
     ("voids", voids),
     ("names in a line", names::<1>),
     ("names in 2 lines", names::<2>),

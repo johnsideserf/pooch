@@ -43,6 +43,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 use std::rc::Rc;
 
 use pooch_wire::body::{AgentCaps, AgentCert, Body, Role};
@@ -357,6 +358,8 @@ pub(crate) struct Written {
     enters: BitSet,
     /// What lifted a ban.
     lifts: BitSet,
+    /// Bans and removals, also those that wait for the owner.
+    puts_out: BitSet,
     /// What stops an agent.
     on: BitSet,
 }
@@ -387,6 +390,8 @@ impl Written {
             }
             if facts.enters {
                 self.enters.insert(n);
+            } else if !lifts && !matches!(v, MemberValue::Member(_)) {
+                self.puts_out.insert(n);
             }
             if !facts.was_out && !lifts {
                 self.was_in.insert(n);
@@ -450,33 +455,74 @@ enum Of {
 /// register for the last few entries that asked, to go on from there. The
 /// next entry in a line has seen one or two writes more.
 #[derive(Default)]
-pub(crate) struct Kept(RefCell<HashMap<(Of, IdentityId), Vec<KeptTop>>>);
+pub(crate) struct Kept {
+    tops: Lines<(Of, IdentityId), Rc<BitSet>>,
+    /// The same for [`Seen::only_forgiven`].
+    lifted: Lines<IdentityId, Forgiven>,
+}
 
-/// The entry that asked, and what it was told.
-type KeptTop = (usize, Rc<BitSet>);
+/// By what was asked about: the entries that asked, and what each was told.
+struct Lines<K, T>(RefCell<HashMap<K, Vec<(usize, T)>>>);
 
 /// So many lines side by side are followed.
 const LINES: usize = 8;
 
-impl Kept {
+impl<K, T> Default for Lines<K, T> {
+    fn default() -> Self {
+        Lines(RefCell::default())
+    }
+}
+
+impl<K: Eq + Hash, T> Lines<K, T> {
     /// What is known for the past of `n`, or the most that is known for one
     /// that `n` has seen.
-    fn take(&self, graph: &CausalGraph, key: (Of, IdentityId), n: usize) -> Option<KeptTop> {
+    fn take(&self, graph: &CausalGraph, key: K, n: usize) -> Option<(usize, T)> {
         let mut all = self.0.borrow_mut();
         let all = all.get_mut(&key)?;
-        let fits = |(_, (m, _)): &(usize, &KeptTop)| *m == n || graph.before(*m, n);
+        let fits = |(_, (m, _)): &(usize, &(usize, T))| *m == n || graph.before(*m, n);
         let best = all.iter().enumerate().filter(fits);
         let best = best.max_by_key(|(_, (m, _))| *m).map(|(at, _)| at)?;
         Some(all.remove(best))
     }
 
-    fn keep(&self, key: (Of, IdentityId), top: KeptTop) {
+    fn keep(&self, key: K, told: (usize, T)) {
         let mut all = self.0.borrow_mut();
         let all = all.entry(key).or_default();
         if all.len() == LINES {
             all.remove(0);
         }
-        all.push(top);
+        all.push(told);
+    }
+}
+
+/// What whoever lifted somebody's ban had seen. It only grows with what an
+/// entry has seen, so the next one in a line goes on from there.
+#[derive(Default)]
+struct Forgiven {
+    /// All of that, and those words themselves.
+    seen: BitSet,
+    /// Of what let the person in, and isn't in there, what hasn't seen every
+    /// ban and removal that is. That stays so.
+    no_return: BitSet,
+}
+
+impl Forgiven {
+    fn add(&mut self, graph: &CausalGraph, lifts: &BitSet) {
+        let mut lifts: Vec<usize> = lifts.iter().collect();
+        if self.seen.is_empty()
+            && let Some(last) = lifts.pop()
+        {
+            graph.past(last).add_to(&mut self.seen);
+            self.seen.insert(last);
+        }
+        // Only what isn't there yet is looked at. What is there has its
+        // whole past there.
+        while let Some(n) = lifts.pop() {
+            if !self.seen.contains(n) {
+                self.seen.insert(n);
+                lifts.extend(graph.parents(n));
+            }
+        }
     }
 }
 
@@ -528,7 +574,7 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
             return Top::Many(writes.latest_set(graph, self.past, counts, None).into());
         };
         let key = (of, *who);
-        let top = match kept.take(graph, key, n) {
+        let top = match kept.tops.take(graph, key, n) {
             Some((m, top)) if m == n => top,
             earlier => {
                 let own = |t: Rc<BitSet>| Rc::try_unwrap(t).unwrap_or_else(|t| (*t).clone());
@@ -536,7 +582,7 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
                 Rc::new(writes.latest_set(graph, self.past, counts, earlier))
             }
         };
-        kept.keep(key, (n, top.clone()));
+        kept.tops.keep(key, (n, top.clone()));
         Top::Many(top)
     }
 
@@ -587,21 +633,73 @@ impl<S: Effective, P: Nodes> Seen<'_, S, P> {
     /// If they have, and nobody who lifted one knew that (two people may
     /// lift the same ban), it takes nothing from them, nor from who gave them
     /// a role since: lifting a ban puts nobody out. And it lets nobody in:
-    /// a role from the same time as the ban isn't enough.
+    /// a role from the same time as the ban isn't enough, nor is it that a
+    /// server lets them in as if from before the ban. They came back if that
+    /// has seen every ban and removal that whoever lifted one had seen.
     fn only_forgiven(&self, who: &IdentityId, top: &Top) -> bool {
         let written = self.src.written();
         if !top.any(&written.lifts) {
             return false;
         }
-        let writes = self.registers.members.get(who).map(NodeList::nodes);
-        let counts = self.src.counts();
-        let back =
-            |a: &&usize| written.enters.contains(**a) && counts.contains(**a) && self.past.has(**a);
-        let mut back = writes.into_iter().flatten().filter(back);
-        let mut lifted = top.nodes();
-        lifted.retain(|n| written.lifts.contains(*n));
-        let known = self.graph.closure(&lifted);
-        back.all(|a| known.contains(*a))
+        let Some(writes) = self.registers.members.get(who) else {
+            return false;
+        };
+        if matches!(top, Top::Few(all) if all.len() == 1) {
+            // It has seen all the others.
+            return true;
+        }
+        let (graph, counts) = (self.graph, self.src.counts());
+        let Some(all) = writes.bits() else {
+            let here = |n: &&usize| counts.contains(**n) && self.past.has(**n);
+            let all: Vec<usize> = writes.nodes().iter().filter(here).copied().collect();
+            let of = |set: &BitSet| all.iter().copied().filter(|n| set.contains(*n)).collect();
+            let lifts: Vec<usize> = of(&written.lifts);
+            let known = |n: &usize| lifts.iter().any(|&u| graph.before(*n, u));
+            let (mut out, mut enters): (Vec<usize>, Vec<usize>) =
+                (of(&written.puts_out), of(&written.enters));
+            out.retain(known);
+            enters.retain(|a| !known(a));
+            return !enters
+                .iter()
+                .any(|&a| out.iter().all(|&o| graph.before(o, a)));
+        };
+        let here = |set: &BitSet| {
+            let mut some = all.clone();
+            some.keep_in(set);
+            some
+        };
+        let mut lifts = here(&written.lifts);
+        self.past.narrow(&mut lifts);
+        let line = self.kept.zip(self.past.node());
+        let earlier = line.and_then(|(kept, n)| kept.lifted.take(graph, *who, n));
+        let mut known = match earlier {
+            Some((m, known)) => {
+                graph.past(m).take_from(&mut lifts);
+                known
+            }
+            None => Forgiven::default(),
+        };
+        known.add(graph, &lifts);
+        let mut out = here(&written.puts_out);
+        out.keep_in(&known.seen);
+        let mut enters = here(&written.enters);
+        self.past.narrow(&mut enters);
+        enters.take_out(&known.seen);
+        enters.take_out(&known.no_return);
+        let last = out.last();
+        let back = enters.iter().find(|&a| {
+            let past = graph.past(a);
+            let after = last.is_none_or(|o| past.contains(o))
+                && past.last_of(&[&out], usize::MAX, false).is_none();
+            if !after {
+                known.no_return.insert(a);
+            }
+            after
+        });
+        if let Some((kept, n)) = line {
+            kept.lifted.keep(*who, (n, known));
+        }
+        back.is_none()
     }
 
     /// Whose register it is, as what they stand there.

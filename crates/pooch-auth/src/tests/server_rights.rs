@@ -406,6 +406,118 @@ fn a_second_unban_puts_nobody_out_who_came_back() {
     }
 }
 
+/// A server signs that it lets somebody in, as if from before they were
+/// banned. Whoever lifted the ban hasn't seen that, but it is no return: it
+/// hasn't seen the ban. Otherwise a role from the time of the ban would be
+/// theirs, and nobody had let them in.
+#[test]
+fn an_old_dated_add_by_the_server_is_no_return() {
+    let mut f = founded();
+    let dave = f.log.identity(40, &[f.head]);
+    let on = f.log.add(&f.server, &dave, &[dave.id]);
+    let ban = f.log.ban(&f.alice, &dave, &[on]);
+    f.log.role(&f.bob, &dave, Role::Mod, &[on]);
+    f.log.unban(&f.alice, &dave, &[ban]);
+    assert!(!agreed(&f.log).is_member(&dave.id));
+    f.log.add(&f.server, &dave, &[dave.id]);
+    assert_eq!(agreed(&f.log).role(&dave.id), None);
+}
+
+/// Nobody has to be dishonest for it. Dave is back and an admin. Alice
+/// hasn't heard of that, bans him again and lifts it again. He came back
+/// after the first ban and not after the second.
+#[test]
+fn a_return_counts_after_every_ban_that_was_lifted() {
+    let mut f = founded();
+    let dave = f.log.identity(40, &[f.head]);
+    let first = f.log.ban(&f.alice, &dave, &[dave.id]);
+    let lifted = f.log.unban(&f.alice, &dave, &[first]);
+    let back = f.log.add(&f.server, &dave, &[lifted]);
+    f.log.role(&f.bob, &dave, Role::Admin, &[back]);
+    let second = f.log.ban(&f.alice, &dave, &[lifted]);
+    f.log.unban(&f.alice, &dave, &[second]);
+    assert_eq!(agreed(&f.log).role(&dave.id), None);
+    // The next time they come back is after both.
+    let all = f.log.view().heads();
+    f.log.add(&f.server, &dave, &all);
+    assert_eq!(agreed(&f.log).role(&dave.id), Some(Role::Member));
+}
+
+/// The same with a removal that whoever lifted the ban had seen.
+#[test]
+fn a_return_counts_after_every_removal_too() {
+    let mut f = founded();
+    let dave = f.log.identity(40, &[f.head]);
+    let first = f.log.ban(&f.alice, &dave, &[dave.id]);
+    let lifted = f.log.unban(&f.alice, &dave, &[first]);
+    let back = f.log.add(&f.server, &dave, &[lifted]);
+    // Another return, from the same time, and that one is taken back.
+    let other = f.log.add(&f.bob, &dave, &[lifted]);
+    let gone = f.log.remove(&f.bob, &dave, &[other]);
+    let again = f.log.ban(&f.bob, &dave, &[gone]);
+    f.log.unban(&f.bob, &dave, &[again]);
+    assert_eq!(agreed(&f.log).role(&dave.id), None);
+    assert!(f.log.view().is_effective(&back));
+}
+
+/// Whether a list can become void later: if an admin let somebody on it in,
+/// or said anything else about them that the list has seen. Not for the
+/// server that asks: it takes nobody else's word about itself, and if it was
+/// let in by an admin before it was a server, no list could ever name it.
+#[test]
+fn a_list_can_fall_if_an_admin_had_a_say() {
+    let mut f = founded();
+    let [by_server, by_owner, by_admin, back] =
+        [40, 41, 42, 43].map(|n| f.log.identity(n, &[f.head]));
+    let mut on = f.log.add(&f.server, &by_server, &[by_server.id]);
+    on = f.log.add(&f.owner, &by_owner, &[on, by_owner.id]);
+    on = f.log.add(&f.bob, &by_admin, &[on, by_admin.id]);
+    on = f.log.add(&f.server, &back, &[on, back.id]);
+    let seen = on;
+    on = f.log.ban(&f.bob, &back, &[on]);
+    on = f.log.unban(&f.owner, &back, &[on]);
+    on = f.log.add(&f.server, &back, &[on]);
+    let mut can_fall = |who: &[&Who], on, me: Option<&Who>| {
+        let mut servers: Vec<IdentityId> = who.iter().map(|w| w.id).collect();
+        servers.push(f.server.id);
+        servers.sort();
+        let id = f
+            .log
+            .write(&f.owner, Body::ServerList(ServerList { servers }), &[on]);
+        let view = f.log.view();
+        let e = view.entries().iter().find(|e| e.id() == id).unwrap();
+        view.list_can_fall(e, me.map(|w| &w.id))
+    };
+    assert!(!can_fall(&[], on, None));
+    assert!(!can_fall(&[&by_server, &by_owner], on, None));
+    assert!(can_fall(&[&by_server, &by_admin], on, None));
+    assert!(can_fall(&[&back], on, None));
+    assert!(!can_fall(&[&back], seen, None), "it hasn't seen the ban");
+    assert!(!can_fall(&[&by_admin], on, Some(&by_admin)));
+    assert!(can_fall(&[&by_admin, &back], on, Some(&by_admin)));
+}
+
+/// What the outline says about an old word that arrives late. Alice meant
+/// the first ban, and hadn't heard that Dave was back and banned again. An
+/// admin's word voids a moderator's all the same, and whoever means the ban
+/// signs it again.
+#[test]
+fn a_late_unban_voids_a_newer_ban_by_somebody_below() {
+    let mut f = founded();
+    let on = f.log.role(&f.owner, &f.carol, Role::Mod, &[f.head]);
+    let dave = f.log.identity(40, &[on]);
+    let ban = f.log.ban(&f.carol, &dave, &[dave.id]);
+    let lifted = f.log.unban(&f.bob, &dave, &[ban]);
+    let back = f.log.add(&f.server, &dave, &[lifted]);
+    let again = f.log.ban(&f.carol, &dave, &[back]);
+    f.log.unban(&f.alice, &dave, &[ban]);
+    assert_eq!(agreed(&f.log).role(&dave.id), Some(Role::Member));
+    assert!(!f.log.view().is_effective(&again));
+    let all = f.log.view().heads();
+    f.log.ban(&f.carol, &dave, &all);
+    assert!(agreed(&f.log).is_banned(&dave.id));
+}
+
 /// Lifting a ban lets nobody in, and still beats another ban by somebody
 /// below (spike 10).
 #[test]
