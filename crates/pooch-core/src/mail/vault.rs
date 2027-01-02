@@ -12,7 +12,7 @@
 //! private/private.keys = "POOCHKY1"  done:u64le  key:32*   a place for each text
 //! private/private.kv   : records (`kv.rs`). Of a text:
 //!         value = place:u32le  XChaCha20-Poly1305(key, 0, name of the record, …)
-//!         g     = number:u64le  flushed:u64le              with every transaction
+//!         ~     = number:u64le  flushed:u64le              with every transaction
 //! ```
 //!
 //! - A key is used once, so the nonce can be zero. A text that changes gets
@@ -82,6 +82,11 @@ const MAGIC: &[u8; 8] = b"POOCHKY1";
 /// Where the keys begin.
 const HEAD: usize = MAGIC.len() + 8;
 const KEY: usize = 32;
+/// The name of the record with the number of the last transaction. When the
+/// file is written anew, the records go into it in the order of their names,
+/// in several pieces. This one has to be in the last, or nobody would notice
+/// that the last is missing.
+const LAST: &[u8] = b"~";
 /// Changes if an app from before would take the records for damaged.
 const VERSION: u8 = 1;
 /// Records with a text in them, by how their names begin.
@@ -294,7 +299,7 @@ impl Vault {
             if keys.is_none() && is_there {
                 return Err(DAMAGED);
             }
-            (number, flushed) = match map.get(&b"g"[..]) {
+            (number, flushed) = match map.get(LAST) {
                 None => (0, 0),
                 Some(g) => pair(g).ok_or(DAMAGED)?,
             };
@@ -377,7 +382,7 @@ impl Vault {
         }
         let keys = read_optional(&path)?.unwrap_or_default();
         let all = salvage(&file)?.into_iter();
-        let all = all.filter(|(k, _)| !matches!(&k[..], b"v" | b"g"));
+        let all = all.filter(|(k, _)| k != b"v" && k != LAST);
         // Of a text whose record is gone the key is still there, unless it was
         // deleted.
         let places = keys.get(HEAD..).unwrap_or(&[]).as_chunks::<KEY>().0;
@@ -543,7 +548,7 @@ impl Vault {
         }
         let number = self.number + 1;
         let g = [number.to_le_bytes(), self.flushed.to_le_bytes()].concat();
-        out.push(KvOp::Put(b"g".to_vec(), g.into()));
+        out.push(KvOp::Put(LAST.to_vec(), g.into()));
         if let Some((kv, _)) = &mut self.files {
             kv.commit(out)?;
         }
@@ -954,6 +959,42 @@ mod tests {
         std::fs::remove_file(d.path().join(FILE)).unwrap();
         std::fs::remove_file(d.path().join(KEYS)).unwrap();
         assert!(Vault::start_anew(d.path(), keep).is_err());
+    }
+
+    /// The file was just written anew, in several pieces, and nothing was
+    /// added since. Damage anywhere in it is damage.
+    #[test]
+    fn damage_right_after_it_was_written_anew_is_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        for t in ["a", "b", "c"] {
+            let text = "x".repeat(3 << 20);
+            v.commit(vec![put(&format!("l/{t}"), &text)], false)
+                .unwrap();
+        }
+        v.files.as_mut().unwrap().0.compact().unwrap();
+        drop(v);
+        let good = both(d.path()).0.unwrap();
+        // Where the first piece ends.
+        let first = 8 + 12 + u32::from_le_bytes(*good[8..].first_chunk().unwrap()) as usize;
+        assert!(first < good.len());
+        let mut late = good.clone();
+        let end = late.len();
+        late[end - 10] ^= 1;
+        let mut long = good.clone();
+        long[first + 2] ^= 0x10;
+        let all = [
+            ("the last piece", late),
+            ("a length", long),
+            ("half of it", good[..good.len() / 2].to_vec()),
+            ("only the first piece", good[..first].to_vec()),
+        ];
+        for (what, bytes) in all {
+            std::fs::write(d.path().join(FILE), bytes).unwrap();
+            is_left_alone(d.path(), what);
+        }
+        std::fs::write(d.path().join(FILE), good).unwrap();
+        assert!(Vault::open(d.path()).is_ok());
     }
 
     /// Everything that can happen to the two files, in any order, against a

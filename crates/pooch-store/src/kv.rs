@@ -522,7 +522,8 @@ impl KvStore {
     }
 
     /// Rewrites the file with only the live data (atomically), a few
-    /// megabytes at a time.
+    /// megabytes at a time. The records come in the order of their keys; the
+    /// file of the private messages relies on that.
     pub fn compact(&mut self) -> Result<(), StoreError> {
         let mut written = MAGIC.len();
         let mut most = self.most;
