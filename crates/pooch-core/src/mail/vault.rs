@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 
 use pooch_crypto::{aead, random_bytes};
 use pooch_store::files::{
-    Privacy, PrivacyCheck, check_private, create_dir_private, make_private, read_optional,
+    Privacy, PrivacyCheck, check_private, create_dir_private, make_private, read_what_can,
     sync_dir, write_atomic,
 };
 use pooch_store::{End, KvOp, KvStore, StoreError, Value, salvage};
@@ -194,10 +194,15 @@ pub(crate) struct Vault {
 /// What these tests break on this thread.
 #[cfg(test)]
 pub(crate) mod broken {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::ops::Range;
+
     thread_local! {
         /// The messages can't be flushed when they are opened.
         pub(crate) static FLUSH: Cell<bool> = const { Cell::new(false) };
+        /// This part of this file can't be read.
+        pub(crate) static UNREADABLE: RefCell<Option<(&'static str, Range<u64>)>> =
+            const { RefCell::new(None) };
         /// Starting anew stops before this step.
         pub(crate) static STEP: Cell<Option<u8>> = const { Cell::new(None) };
     }
@@ -224,6 +229,48 @@ fn io<'a>(path: &'a Path, doing: &'static str) -> impl Fn(std::io::Error) -> Cor
 }
 
 const DAMAGED: CoreError = CoreError::Private(PrivateTrouble::Damaged);
+
+/// Whether the disk let somebody open a file and couldn't read it. If that
+/// stays so, the file is damaged: that is how a bad sector shows.
+pub(crate) fn cant_read(e: &CoreError) -> bool {
+    matches!(e, CoreError::Store(StoreError::Io { doing: "read", .. }))
+}
+
+/// Fails if a test wants that `path` can't be read.
+fn readable(_path: &Path) -> Result<(), CoreError> {
+    #[cfg(test)]
+    if broken::UNREADABLE.with_borrow(|u| u.as_ref().is_some_and(|(n, _)| _path.ends_with(n))) {
+        return Err(io(_path, "read")(std::io::ErrorKind::Other.into()));
+    }
+    Ok(())
+}
+
+/// All of a file, or nothing if it isn't there.
+fn read_all(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    readable(path)?;
+    let mut all = Vec::new();
+    match File::open(path) {
+        Ok(mut f) => f.read_to_end(&mut all).map_err(io(path, "read"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(path, "open")(e)),
+    };
+    Ok(Some(all))
+}
+
+/// What can be read of it, and how many blocks can't.
+fn read_some(path: &Path) -> Result<(Vec<u8>, usize), CoreError> {
+    #[allow(unused_mut)]
+    let (mut all, mut bad) = read_what_can(path)?;
+    #[cfg(test)]
+    if broken::UNREADABLE.with_borrow(|u| u.as_ref().is_some_and(|(n, _)| path.ends_with(n)))
+        && let Some((_, r)) = broken::UNREADABLE.take()
+    {
+        // (The next one of that name is a new file.)
+        all[r.start as usize..r.end as usize].fill(0);
+        bad += 1;
+    }
+    Ok((all, bad))
+}
 
 impl Vault {
     /// One without files: `trouble` says why, or they are off.
@@ -273,7 +320,7 @@ impl Vault {
     fn open_in(folder: &Path) -> Result<Vault, CoreError> {
         let (file, path) = (folder.join("private.kv"), folder.join("private.keys"));
         let is_there = file.try_exists().map_err(io(&file, "look for"))?;
-        let keys = read_optional(&path)?;
+        let keys = read_all(&path)?;
         let done = match &keys {
             None => 0,
             Some(k) if !k.starts_with(MAGIC) || k.len() < HEAD => return Err(DAMAGED),
@@ -313,6 +360,7 @@ impl Vault {
             }
             Ok(())
         };
+        readable(&file)?;
         let (kv, _repair) = KvStore::open_if(&file, fits).map_err(|e| match e {
             CoreError::Store(StoreError::NotAPoochLog(_)) => DAMAGED,
             e => e,
@@ -379,8 +427,9 @@ impl Vault {
         if none(&file)? && none(&path)? {
             return Err(DAMAGED);
         }
-        let keys = read_optional(&path)?.unwrap_or_default();
-        let all = salvage(&file)?.into_iter();
+        let (keys, bad_keys) = read_some(&path)?;
+        let (records, bad) = read_some(&file)?;
+        let all = salvage(&records).into_iter();
         let all = all.filter(|(k, _)| k != b"v" && k != LAST);
         // Of a text whose record is gone the key is still there, unless it was
         // deleted.
@@ -401,6 +450,8 @@ impl Vault {
         // (A record and a key that belong together can both be damaged: one
         // text is lost then, and not two.)
         let lost = unread.max(alone.len() as u64);
+        // (Where neither can be read, nobody can tell how many.)
+        let lost = lost.max(u64::from(bad + bad_keys > 0));
         let mut ops = choose(there, lost);
         let mut v = Vault::open_in(&new)?;
         while !ops.is_empty() {
@@ -457,6 +508,7 @@ impl Vault {
         let Some((kv, keys)) = &self.files else {
             return Ok(Vec::new());
         };
+        readable(&self.path)?;
         let mut file = keys;
         let mut all = Vec::new();
         let read = file.seek(SeekFrom::Start(0));
@@ -650,7 +702,7 @@ mod tests {
         let keys = std::fs::read(d.path().join(KEYS)).unwrap();
         let old = d.path().join("old");
         std::fs::write(&old, &bytes).unwrap();
-        let then = salvage(&old).unwrap().into_iter();
+        let then = salvage(&std::fs::read(&old).unwrap()).into_iter();
         let then = then.filter(|(k, _)| is_text(k));
         let then: Vec<_> = then.map(|(k, v)| text_of(&keys, &k, &v)).collect();
         assert_eq!(then, [None, Some(b"two again".to_vec())]);
@@ -994,6 +1046,39 @@ mod tests {
         }
         std::fs::write(d.path().join(FILE), good).unwrap();
         assert!(Vault::open(d.path()).is_ok());
+    }
+
+    /// A part of a file can't be read, as on a disk with a bad sector. All
+    /// outside of it goes on.
+    #[test]
+    fn a_block_that_cant_be_read_costs_only_itself() {
+        for name in [FILE, KEYS] {
+            let d = tempfile::tempdir().unwrap();
+            let mut v = Vault::open(d.path()).unwrap();
+            let text = |n| format!("{n} {}", "x".repeat(60));
+            for n in 0..300 {
+                v.commit(vec![put(&format!("l/{n:03}"), &text(n))], false)
+                    .unwrap();
+            }
+            drop(v);
+            broken::UNREADABLE.set(Some((name, 4096..8192)));
+            let why = Vault::open(d.path()).err();
+            assert!(why.is_some_and(|e| cant_read(&e)), "{name}");
+            let mut lost = 0;
+            let v = Vault::start_anew(d.path(), |all, n| {
+                lost = n;
+                keep(all, n)
+            });
+            broken::UNREADABLE.set(None);
+            let there = all(&v.unwrap());
+            assert!(there.len() > 150, "{name}: {}", there.len());
+            assert_eq!(there.len() as u64 + lost, 300, "{name}");
+            for t in there {
+                let t = t.unwrap();
+                let n: u32 = t.split(' ').next().unwrap().parse().unwrap();
+                assert_eq!(t, text(n));
+            }
+        }
     }
 
     /// Everything that can happen to the two files, in any order, against a

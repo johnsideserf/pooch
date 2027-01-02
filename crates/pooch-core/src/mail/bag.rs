@@ -102,7 +102,7 @@ use super::letter::{
     MAX_TEXT, Place, Signed, Start, Stated, Unread, conversation, envelope_info, join, pad, split,
     unpad,
 };
-use super::vault::{Op as KvOp, PrivateTrouble, Vault};
+use super::vault::{Op as KvOp, PrivateTrouble, Vault, cant_read};
 use super::{EnvelopeId, KEEP_DAYS, MAX_IDS, MailMsg, NotTaken, Receipt, Run, sized};
 use crate::Out;
 use crate::error::CoreError;
@@ -143,6 +143,16 @@ const NEWER_EACH: usize = 2 << 20;
 const MAX_JUNK: usize = 2000;
 /// Ticks until what was overwritten is flushed to the disk (a second).
 const TIDY: u64 = 20;
+/// Ticks after which a file that can be opened and not read counts as
+/// damaged (a minute).
+const UNREAD: u64 = 60 * TIDY;
+
+/// For how long it is left alone after so many failures in a row: a second,
+/// then longer and longer, at most 16 seconds. Each try reads
+/// everything, and a disk that can't read can take seconds to say so.
+fn rest(failures: u32) -> u64 {
+    TIDY << failures.min(4)
+}
 /// Why something waits when nobody it is for can get it.
 const NO_DEVICE: &str = "they haven't signed in with their device yet";
 /// More than this is just "many".
@@ -629,6 +639,10 @@ pub struct Private {
     came: Came,
     /// The files can't be opened: when it is tried again.
     try_at: Option<u64>,
+    /// So often in a row something went wrong with the files.
+    failures: u32,
+    /// Since when they can be opened and not read.
+    unread_since: Option<u64>,
 }
 
 /// Says how much there is, never who or what.
@@ -806,11 +820,14 @@ impl Private {
     /// they are closed, and everything else in the app works.
     pub(crate) fn open(dir: &Path, me: IdentityId) -> Private {
         Private::read(Vault::open(dir), me).unwrap_or_else(|e| {
+            let since = cant_read(&e).then_some(0);
             let why = match e {
                 CoreError::Private(why) => why,
                 _ => PrivateTrouble::Disk,
             };
-            Private::empty(Vault::closed(Some(why)), me)
+            let mut p = Private::empty(Vault::closed(Some(why)), me);
+            p.unread_since = since;
+            p
         })
     }
 
@@ -859,6 +876,8 @@ impl Private {
             heard: Vec::new(),
             came: Came::new(),
             try_at: None,
+            failures: 0,
+            unread_since: None,
             kv,
         }
     }
@@ -2222,6 +2241,7 @@ impl MemberCore {
         if !self.private.kv.failed() {
             return done;
         }
+        let tick = self.ticks();
         let was = &self.private;
         #[cfg(test)]
         let out = was.locked_out;
@@ -2238,14 +2258,21 @@ impl MemberCore {
             Err(CoreError::Private(why)) if why != PrivateTrouble::Disk => {
                 Private::empty(Vault::closed(Some(why)), was.me)
             }
-            Err(_) => {
-                let tick = self.ticks();
+            Err(e) => {
                 let p = &mut self.private;
-                p.changed |= p.try_at.is_none();
-                p.try_at = Some(tick + TIDY);
-                return done.and(Err(CoreError::Private(PrivateTrouble::Disk)));
+                let since = p.unread_since.unwrap_or(tick);
+                p.unread_since = cant_read(&e).then_some(since);
+                if !cant_read(&e) || tick < since + UNREAD {
+                    p.changed |= p.try_at.is_none();
+                    p.try_at = Some(tick + rest(p.failures));
+                    p.failures += 1;
+                    return done.and(Err(CoreError::Private(PrivateTrouble::Disk)));
+                }
+                // It won't get better by itself.
+                Private::empty(Vault::closed(Some(PrivateTrouble::Damaged)), p.me)
             }
         };
+        let was = &self.private;
         p.day_at = was.day_at;
         p.changed = true;
         #[cfg(test)]

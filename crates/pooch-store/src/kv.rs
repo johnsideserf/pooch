@@ -43,9 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::StoreError;
-use crate::files::{
-    Privacy, PrivacyCheck, check_private, make_private, read_optional, replace, sync_dir,
-};
+use crate::files::{Privacy, PrivacyCheck, check_private, make_private, replace, sync_dir};
 use crate::log::{RECORD_HEADER, Repair, check};
 
 const MAGIC: &[u8; 8] = b"POOCHKV1";
@@ -267,11 +265,10 @@ fn record_at(data: &[u8]) -> Option<(Vec<KvOp>, usize)> {
     Some((decode_txn(body)?, RECORD_HEADER + body.len()))
 }
 
-/// Everything in a damaged file that can still be read: the good records in
+/// Everything in `data`, a damaged file, that can still be read: the good records in
 /// their order, also those behind the damage. Changes nothing. What a lost
 /// record set, replaced or removed is as it was before it.
-pub fn salvage(path: &Path) -> Result<BTreeMap<Vec<u8>, Value>, StoreError> {
-    let data = read_optional(path)?.unwrap_or_default();
+pub fn salvage(data: &[u8]) -> BTreeMap<Vec<u8>, Value> {
     let (mut map, mut at) = (BTreeMap::new(), 0);
     while at < data.len() {
         match record_at(&data[at..]) {
@@ -282,7 +279,7 @@ pub fn salvage(path: &Path) -> Result<BTreeMap<Vec<u8>, Value>, StoreError> {
             None => at += 1,
         }
     }
-    Ok(map)
+    map
 }
 
 fn size(k: &[u8], v: &[u8]) -> u64 {
@@ -732,16 +729,16 @@ mod tests {
             // (With a wrong length it looks as if it went on beyond the end.)
             let long = (at - ends[1]) < 4;
             assert!(n == 1 && (end == End::Damaged || long), "{at}");
-            let there: Vec<_> = salvage(&p).unwrap().into_keys().collect();
+            let there: Vec<_> = salvage(&std::fs::read(&p).unwrap()).into_keys().collect();
             assert_eq!(there, [b"a", b"c"], "{at}");
             assert_eq!(std::fs::read(&p).unwrap(), bad);
         }
         let mut bad = whole.clone();
         bad[2] ^= 1;
         assert_eq!(ask(&bad), None);
-        assert_eq!(salvage(&p).unwrap().len(), 3);
+        assert_eq!(salvage(&std::fs::read(&p).unwrap()).len(), 3);
         std::fs::remove_file(&p).unwrap();
-        assert!(salvage(&p).unwrap().is_empty() && !p.exists());
+        assert!(salvage(&[]).is_empty() && !p.exists());
     }
 
     /// What somebody hands over is shared with them, not copied.

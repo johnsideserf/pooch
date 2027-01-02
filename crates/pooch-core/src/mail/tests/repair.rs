@@ -63,3 +63,38 @@ fn a_message_that_still_waited_doesnt_pass_for_sent() {
     let sent = |m: &bag::PrivateMessage| m.state == Some(bag::PrivateState::Sent);
     assert!(v.messages.iter().all(sent));
 }
+/// A bad sector: the file is there and can't be read. That isn't a disk that
+/// works again in a moment. After a minute it says so, and there is a way
+/// out.
+#[test]
+fn a_file_that_cant_be_read_counts_as_damaged_after_a_minute() {
+    for name in [vault::FILE, vault::KEYS] {
+        let (_d, mut c) = pack(802);
+        say(&mut c, "alice", "bob", "one");
+        steps(&mut c, 100);
+        c.go_offline("bob2").unwrap();
+        c.go_offline("bob").unwrap();
+        vault::broken::UNREADABLE.set(Some((name, 0..8)));
+        // (Only Bob opens his files meanwhile.)
+        c.come_back("bob").unwrap();
+        let trouble = |c: &MemCommunity| c.nodes["bob"].core.private_trouble();
+        for _ in 0..600 {
+            let _ = c.step();
+        }
+        assert_eq!(trouble(&c), Some(PrivateTrouble::Disk), "half a minute");
+        say(&mut c, "alice", "bob", "two");
+        for _ in 0..1400 {
+            let _ = c.step();
+        }
+        assert_eq!(trouble(&c), Some(PrivateTrouble::Damaged), "{name}");
+        let core = &mut c.node("bob").unwrap().core;
+        core.private_start_anew().unwrap();
+        vault::broken::UNREADABLE.set(None);
+        steps(&mut c, 300);
+        assert_eq!(trouble(&c), None);
+        let there = texts(&c, "bob", "alice");
+        assert!(there.contains(&"two".into()), "{there:?}");
+        let said = c.nodes["bob"].core.private_unreadable().unopened;
+        assert!(there.contains(&"one".into()) || said > 0, "{there:?}");
+    }
+}
