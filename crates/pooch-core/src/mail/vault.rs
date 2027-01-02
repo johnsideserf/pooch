@@ -357,11 +357,26 @@ impl Vault {
         choose: impl FnOnce(Vec<(Vec<u8>, Vec<u8>)>, u64) -> Vec<Op>,
     ) -> Result<Vault, CoreError> {
         let (now, new) = (dir.join(DIR), dir.join(NEW));
-        if new.try_exists().map_err(io(&new, "look for"))? {
+        let is_new = new.try_exists().map_err(io(&new, "look for"))?;
+        if !now.try_exists().map_err(io(&now, "look for"))? {
+            // An attempt before this one got as far as putting them aside:
+            // what there is now is what it has put together.
+            return if is_new {
+                Vault::open(dir)
+            } else {
+                Err(DAMAGED)
+            };
+        }
+        if is_new {
             std::fs::remove_dir_all(&new).map_err(io(&new, "remove"))?;
         }
-        let keys = read_optional(&now.join("private.keys"))?.unwrap_or_default();
-        let all = salvage(&now.join("private.kv"))?.into_iter();
+        let (file, path) = (now.join("private.kv"), now.join("private.keys"));
+        let none = |p: &Path| Ok::<_, CoreError>(!p.try_exists().map_err(io(p, "look for"))?);
+        if none(&file)? && none(&path)? {
+            return Err(DAMAGED);
+        }
+        let keys = read_optional(&path)?.unwrap_or_default();
+        let all = salvage(&file)?.into_iter();
         let all = all.filter(|(k, _)| !matches!(&k[..], b"v" | b"g"));
         // Of a text whose record is gone the key is still there, unless it was
         // deleted.
@@ -915,6 +930,30 @@ mod tests {
         std::fs::write(d.path().join(FILE), good.unwrap()).unwrap();
         assert_eq!(all(&Vault::open(d.path()).unwrap()).len(), 3);
         assert!(!d.path().join(NEW).exists());
+    }
+
+    /// The second step of starting anew fails, and somebody presses the
+    /// button again.
+    #[test]
+    fn starting_anew_twice_empties_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let ends = three(d.path());
+        let path = d.path().join(FILE);
+        let mut bad = std::fs::read(&path).unwrap();
+        bad[ends[0] + 30] ^= 1;
+        std::fs::write(&path, bad).unwrap();
+        broken::STEP.set(Some(2));
+        assert!(Vault::start_anew(d.path(), keep).is_err());
+        assert!(Vault::start_anew(d.path(), keep).is_err() || !d.path().join(NEW).exists());
+        broken::STEP.set(None);
+        let _ = Vault::start_anew(d.path(), keep);
+        let v = Vault::open(d.path()).unwrap();
+        assert_eq!(all(&v), [some("a"), some("c")]);
+        drop(v);
+        // And with neither file there is nothing to start from.
+        std::fs::remove_file(d.path().join(FILE)).unwrap();
+        std::fs::remove_file(d.path().join(KEYS)).unwrap();
+        assert!(Vault::start_anew(d.path(), keep).is_err());
     }
 
     /// Everything that can happen to the two files, in any order, against a
