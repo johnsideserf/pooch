@@ -40,8 +40,7 @@
 //! - Each text has a place of its own, and that is there.
 //!
 //! Otherwise neither file is touched, and private messages stay closed until
-//! somebody puts the right files back or starts anew
-//! ([`Vault::start_anew`]). That puts both aside and goes on with what can
+//! somebody starts anew ([`Vault::start_anew`]). That puts both aside and goes on with what can
 //! still be read.
 //!
 //! Two files from the same earlier moment can't be told from the newest.

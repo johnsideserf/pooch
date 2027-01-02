@@ -198,7 +198,7 @@ impl CoreError {
             }
             CoreError::Private(why) => match why {
                 PrivateTrouble::Damaged => {
-                    "If you have a copy of Pooch's folder from today, put it back. Otherwise start anew: Pooch keeps what can still be read, and the damaged files stay beside it."
+                    "Start anew. Pooch keeps everything that can still be read, and the damaged files stay beside it."
                 }
                 PrivateTrouble::Newer => "Update Pooch.",
                 PrivateTrouble::Disk => {
