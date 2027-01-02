@@ -124,6 +124,8 @@ pub struct Client {
     source: DataDirSource,
     /// One clone per community it opened whose connection isn't closed yet.
     running: Arc<()>,
+    /// See [`Client::for_a_command`].
+    hurry: bool,
 }
 
 /// Between looks for joins that are over ([`forget_old_joins`]).
@@ -172,7 +174,16 @@ impl Client {
             data,
             source,
             running: Arc::new(()),
+            hurry: false,
         })
+    }
+
+    /// For commands that are over soon: they look for the community at its
+    /// earlier addresses at once ([`Session::hurry`]).
+    #[must_use]
+    pub fn for_a_command(mut self) -> Client {
+        self.hurry = true;
+        self
     }
 
     /// Waits up to `limit` until every community opened with this client
@@ -278,6 +289,9 @@ impl Client {
                 port_mapping: None,
                 tunnel_requested: false,
                 mapping_wait: None,
+                lan: None,
+                router: None,
+                public_address: None,
             },
         )
         .await?;
@@ -311,7 +325,9 @@ impl Client {
             JOIN_WAIT,
         )
         .await?;
-        if let Some(n) = your_name {
+        if let Some(n) = your_name
+            && !s.was_in
+        {
             s.core.set_name_soon(&n)?;
         }
         let info = CommunityInfo {
@@ -398,7 +414,14 @@ impl Client {
         let rt = tokio::runtime::Handle::current();
         aside(move || {
             let facts = rt.block_on(pooch_core::doctor::gather(&opts));
-            pooch_doctor::diagnose(&facts).iter().map(finding).collect()
+            // How people reach a community hosted here is in the app's own
+            // words beside this, from the running host ([`Host::reach_info`]).
+            // The doctor would only guess: it doesn't ask the router again.
+            pooch_doctor::diagnose(&facts)
+                .iter()
+                .filter(|f| !f.code.starts_with("reach.") && !f.code.starts_with("firewall."))
+                .map(finding)
+                .collect()
         })
         .await
     }
@@ -452,13 +475,13 @@ impl Host {
 
     /// How people reach it, in plain words.
     pub fn reach(&self) -> String {
-        self.running.reach.summary()
+        self.running.reach.borrow().summary()
     }
 
     /// How people reach it: the case, a plain sentence, and whether
     /// people outside this network can probably join.
     pub fn reach_info(&self) -> HostReach {
-        convert::host_reach(&self.running.reach)
+        convert::host_reach(&self.running.reach.borrow())
     }
 
     /// Who is connected right now, and how many invites are open.
@@ -484,6 +507,14 @@ impl Host {
                 max_total: limits.max_total,
             })
             .await?)
+    }
+
+    /// Enters the public address after opening both ports in the router by
+    /// hand, or forgets it (`None`). Links name it from now on, and members
+    /// who are connected are told. Nobody here can check it.
+    pub async fn set_public_address(&self, address: Option<&str>) -> Result<(), ClientError> {
+        let ip = address.map(pooch_core::reach::public_address).transpose()?;
+        Ok(self.running.set_public_address(ip).await?)
     }
 
     /// A new invite link.
@@ -572,6 +603,9 @@ enum At {
 impl Community {
     fn spawn(mut s: Session, info: CommunityInfo, client: Client) -> Community {
         s.core.enable_events();
+        if client.hurry {
+            s.hurry();
+        }
         let (events, first) = broadcast::channel(EVENT_BUFFER);
         let (jobs, mut rx) = mpsc::channel::<Job>(64);
         let visible = s.core.channels().iter().map(|c| c.id).collect();

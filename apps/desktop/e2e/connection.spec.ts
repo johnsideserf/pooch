@@ -25,6 +25,115 @@ async function openClub(page: Page, theme = 'dark') {
   await expect(page.getByRole('button', { name: /^Book club$/ }).last()).toBeVisible();
 }
 
+// Many Linux desktops come with a closed firewall, and a host there waits
+// for friends who never arrive.
+for (const theme of ['dark', 'light']) {
+  test(`a host sees the ports, and what to type for the firewall, ${theme}`, async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await openSeeded(page, `/?theme=${theme}`);
+    const dlg = await openPanel(page, 'Pack');
+    await expect(dlg.getByText(/26248 \(TCP\) and 22342 \(UDP\)/)).toBeVisible();
+    await expect(dlg.getByText(/a firewall on this computer may keep them out/)).toBeVisible();
+    await expect(dlg.getByRole('button', { name: 'Copy the lines' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
+    await page.evaluate(() => {
+      const m = window.__poochMock!;
+      m.ufw = true;
+      m.setReach(m.order[0], {
+        case: 'same_network_only',
+        summary: 'Only people on your network (192.168.1.20) can join right now.',
+        outside_can_join: false,
+        router_silent: true,
+      });
+    });
+    await openPanel(page, 'Pack');
+    await expect(dlg.getByText(/UPnP may be off/)).toBeVisible();
+    await expect(dlg.getByText(/firewall, ufw, is on/)).toBeVisible();
+    await dlg.getByRole('button', { name: 'Copy the lines' }).click();
+    await expect(dlg.getByRole('button', { name: 'Copied' })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      "sudo ufw allow 26248/tcp comment 'Pooch'\nsudo ufw allow 22342/udp comment 'Pooch'",
+    );
+    await page.screenshot({ path: `${DIR}connection-firewall-${theme}.png` });
+  });
+}
+
+test('a host enters the public address after opening the ports by hand', async ({ page }) => {
+  await openSeeded(page);
+  const dlg = await openPanel(page, 'Pack');
+  // The router did it: nothing to enter.
+  await expect(dlg.getByText('Hosting on this computer')).toBeVisible();
+  await expect(dlg.getByLabel('Public address')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    const m = window.__poochMock!;
+    m.setReach(m.order[0], { case: 'same_network_only', summary: 'Only people on your network.', outside_can_join: false });
+  });
+  await openPanel(page, 'Pack');
+  const field = dlg.getByLabel('Public address');
+  await expect(dlg.getByText(/Pooch can't check whether it works from outside/)).toBeVisible();
+  await field.fill('192.168.1.20');
+  await field.press('Enter');
+  await expect(page.getByText(/isn't a public address/)).toBeVisible();
+  await field.fill('81.2.3.4');
+  await dlg.getByRole('button', { name: 'Save' }).first().click();
+  await expect(dlg.getByText(/Invite links lead to 81\.2\.3\.4/)).toBeVisible();
+  await page.screenshot({ path: `${DIR}connection-address-dark.png` });
+  await dlg.getByRole('button', { name: 'Remove' }).click();
+  await expect(dlg.getByText(/Only people on your own network can join/)).toBeVisible();
+  await expect(field).toHaveValue('');
+});
+
+// The host has a new address: somebody who is in pastes a new link.
+test('a new link for a community you are in only brings its address', async ({ page }) => {
+  await openSeeded(page);
+  const before = await page.evaluate(() => {
+    const m = window.__poochMock!;
+    m.linkOf = m.order[1];
+    return m.order.length;
+  });
+  await page.getByRole('button', { name: 'Start or join a community' }).click();
+  await page.getByRole('button', { name: /Join with a link/ }).click();
+  // Nobody who only needs the new address may be scared off.
+  await expect(page.getByText(/already in the community here, you stay who you are/)).toBeVisible();
+  await expect(page.getByText(/Were you in it on another computer\?/)).toBeVisible();
+  await page.getByLabel('Invite link').fill('https://pooch.chat/join#abcdefgh12345678');
+  await page.evaluate(() => window.__poochMock!.networkDown());
+  await page.getByRole('button', { name: 'Join', exact: true }).click();
+  await expect(page.getByText(/You're connected to Book club\. You were in already/)).toBeVisible();
+  // No second membership, and no new recovery code to save.
+  expect(await page.evaluate(() => window.__poochMock!.order.length)).toBe(before);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+async function pasteLink(page: Page) {
+  await page.getByRole('button', { name: 'Start or join a community' }).click();
+  await page.getByRole('button', { name: /Join with a link/ }).click();
+  await page.getByLabel('Invite link').fill('https://pooch.chat/join#abcdefgh12345678');
+  await page.getByRole('button', { name: 'Join', exact: true }).click();
+}
+
+test('a new link while you are connected takes nothing, and says so', async ({ page }) => {
+  await openSeeded(page);
+  await page.evaluate(() => void (window.__poochMock!.linkOf = window.__poochMock!.order[1]));
+  await pasteLink(page);
+  await expect(page.getByText(/You're connected to Book club already, so the link wasn't used/)).toBeVisible();
+  await expect(page.getByText(/was taken from the link/)).toHaveCount(0);
+});
+
+test('somebody who was put out comes back with the invite, and reads that', async ({ page }) => {
+  await openSeeded(page);
+  await page.evaluate(() => {
+    const m = window.__poochMock!;
+    m.linkOf = m.order[1];
+    m.youAre('removed', { community: m.order[1] });
+  });
+  await pasteLink(page);
+  await expect(page.getByText("You're back in Book club.")).toBeVisible();
+  await expect(page.getByText(/was taken from the link/)).toHaveCount(0);
+});
+
 // On a Windows computer the check-up stayed on "Checking…" for good,
 // because it found the same thing twice.
 test('the check-up finishes with what Windows finds', async ({ page }) => {

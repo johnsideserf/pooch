@@ -59,6 +59,7 @@
     "allow-stop-file",
     "allow-set-agent-files",
     "allow-set-file-limits",
+    "allow-set-public-address",
     "allow-remove-member",
     "allow-ban-member",
     "allow-unban-member",

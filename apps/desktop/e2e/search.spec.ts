@@ -155,6 +155,11 @@ test('closing with files that were not sent asks, and Enter stays', async ({ pag
   await page.locator('input[type=file]').setInputFiles({ name: 'plan.pdf', mimeType: '', buffer: Buffer.from('%PDF-1.7 x') });
   await expect(page.getByText('plan.pdf', { exact: true })).toBeVisible();
   await expect.poll(() => page.evaluate(() => window.__poochMock!.unsent)).toBe(true);
+  // (A host is asked about that first: tray.spec.ts.)
+  await page.evaluate(async () => {
+    const m = window.__poochMock!;
+    for (const community of m.order) await m.handle('stop_hosting', { community });
+  });
   await page.evaluate(() => window.__poochMock!.closing());
   const dialog = page.getByRole('dialog', { name: 'Close Pooch?' });
   await expect(dialog.getByRole('button', { name: 'Stay' })).toBeFocused();

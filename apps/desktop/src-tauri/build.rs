@@ -57,6 +57,7 @@ fn main() {
         "stop_file",
         "set_agent_files",
         "set_file_limits",
+        "set_public_address",
         "remove_member",
         "ban_member",
         "unban_member",

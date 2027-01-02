@@ -54,6 +54,7 @@ pub mod entries;
 pub mod error;
 pub mod faces;
 pub mod files;
+pub mod firewall;
 pub mod group;
 pub mod host;
 pub mod joining;
@@ -66,6 +67,9 @@ mod moderation_tests;
 pub mod net;
 pub mod outbox;
 pub mod people;
+pub mod places;
+#[cfg(test)]
+mod places_tests;
 pub mod profile;
 pub mod reach;
 pub mod recovery;
@@ -87,6 +91,7 @@ mod spike7_tests;
 pub mod threads;
 #[cfg(test)]
 mod threads_tests;
+mod upnp;
 
 pub use error::CoreError;
 

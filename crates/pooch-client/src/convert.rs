@@ -616,6 +616,7 @@ pub(crate) fn host_reach(r: &pooch_core::reach::ReachReport) -> HostReach {
     let case = match &r.case {
         Case::Loopback => ReachCase::ThisComputer,
         Case::PublicIp(_) => ReachCase::Internet,
+        Case::Entered(_) => ReachCase::AddressEntered,
         Case::Mapped {
             relay_mapped: true, ..
         } => ReachCase::RouterOpened,
@@ -630,10 +631,23 @@ pub(crate) fn host_reach(r: &pooch_core::reach::ReachReport) -> HostReach {
         outside_can_join: matches!(
             case,
             ReachCase::Internet
+                | ReachCase::AddressEntered
                 | ReachCase::RouterOpened
                 | ReachCase::RouterPartly
                 | ReachCase::BackupServer
         ),
+        ports: (case != ReachCase::ThisComputer).then(|| {
+            let (ufw, lines) =
+                pooch_core::firewall::here(r.relay_port, r.quic_port, r.router_silent());
+            HostPorts {
+                tcp: r.relay_port,
+                udp: r.quic_port,
+                ufw: ufw == pooch_core::firewall::Ufw::On,
+                lines,
+            }
+        }),
+        router_silent: r.router_silent(),
+        public_address: r.entered.map(|ip| ip.to_string()),
     }
 }
 
@@ -723,6 +737,8 @@ fn action_kind(k: pooch_doctor::ActionKind) -> ActionKind {
         D::LeaveTestMode => ActionKind::LeaveTestMode,
         D::AskJoinerToCheck => ActionKind::AskJoinerToCheck,
         D::UseBackupServer => ActionKind::UseBackupServer,
+        D::OpenPorts => ActionKind::OpenPorts,
+        D::AskProvider => ActionKind::AskProvider,
         D::EnableRouterMapping => ActionKind::EnableRouterMapping,
         D::SelfRepairs => ActionKind::SelfRepairs,
         D::MakeRoomForFiles => ActionKind::MakeRoomForFiles,

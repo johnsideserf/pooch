@@ -15,12 +15,17 @@
 //! works but is reported as LAN-only.
 //!
 //! [`decide`] is a pure function of what was found ([`LadderInput`]), so
-//! every case is tested without a router. [`probe_mapping`] is the only
-//! part that talks to the network.
+//! every case is tested without a router. [`Router`] is the only part that
+//! talks to the network.
 
+use crate::error::CoreError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU16;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
 
 /// What port mapping achieved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,11 +51,17 @@ pub struct LadderInput {
     pub backup_relay: Option<String>,
     /// `--tunnel` was asked for.
     pub tunnel_requested: bool,
+    /// The public address the host entered, after opening both ports in the
+    /// router by hand.
+    pub public_address: Option<Ipv4Addr>,
 }
 
 /// Which case applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Case {
+    /// The host opened the ports by hand and entered this public address.
+    /// Nobody here can check either.
+    Entered(Ipv4Addr),
     /// Bound to this machine only.
     Loopback,
     /// This machine has a public address.
@@ -87,6 +98,12 @@ pub struct ReachReport {
     pub mapping: Option<MappingResult>,
     /// The tunnel was asked for (not built yet).
     pub tunnel_requested: bool,
+    /// The port of our relay (TCP), on this computer.
+    pub relay_port: u16,
+    /// The port of our connections (UDP), on this computer.
+    pub quic_port: u16,
+    /// The public address the host entered, whether or not it counts now.
+    pub entered: Option<Ipv4Addr>,
 }
 
 impl ReachReport {
@@ -98,6 +115,9 @@ impl ReachReport {
     /// A short, plain description for the console and `doctor`.
     pub fn summary(&self) -> String {
         match &self.case {
+            Case::Entered(ip) => format!(
+                "Invite links lead to {ip}, the public address you entered. Pooch can't check from here whether it is right and your router lets people in."
+            ),
             Case::Loopback => "Only this computer can connect (local test mode).".into(),
             Case::PublicIp(ip) => format!("Reachable from the internet at {ip}."),
             Case::Mapped {
@@ -119,16 +139,28 @@ impl ReachReport {
     pub fn action(&self) -> Option<&'static str> {
         match &self.case {
             Case::DoubleNat { .. } => Some(
-                "Ask a member who has a server to run `pooch relay`, then start again with `pooch host --backup-relay <its address>`.",
+                "Ask your internet provider for a public IPv4 address of your own. Until then, only people on your own network can join.",
             ),
-            Case::LanOnly(_) if self.mapping.is_none() => Some(
-                "Let Pooch ask your router by starting without --no-port-mapping, or use a member's backup server with --backup-relay.",
+            Case::LanOnly(_) if self.mapping.is_none() => {
+                Some("Let Pooch ask your router by starting without --no-port-mapping.")
+            }
+            Case::LanOnly(_) if self.router_silent() => Some(
+                "Your router gave no answer. UPnP may be off in its settings, or a firewall on this computer kept the answer out. Or open both ports in the router by hand, and start with --public-address <your public address>.",
             ),
             Case::LanOnly(_) => Some(
-                "Turn on UPnP in your router's settings, or ask a member who has a server to run `pooch relay`.",
+                "Turn on UPnP in your router's settings. Or open both ports in it by hand, and start with --public-address <your public address>.",
             ),
             _ => None,
         }
+    }
+
+    /// The router was asked, and nothing answered at all: it may not do
+    /// such things, or the answer didn't get through to us.
+    pub fn router_silent(&self) -> bool {
+        self.mapping.as_ref().is_some_and(|m| {
+            let said = m.protocols.is_some_and(|(u, n, p)| u || n || p);
+            !said && m.udp.is_none() && m.tcp.is_none()
+        })
     }
 }
 
@@ -149,6 +181,24 @@ pub fn is_public(ip: Ipv4Addr) -> bool {
         || (o[0] == 198 && (o[1] & 0xFE) == 18))
 }
 
+/// The public address a host types in, as their router or provider names it.
+pub fn public_address(text: &str) -> Result<Ipv4Addr, CoreError> {
+    let Ok(ip) = text.trim().parse::<Ipv4Addr>() else {
+        return Err(CoreError::Cannot(
+            "That isn't an address Pooch can use.".into(),
+            "Enter the public IPv4 address only: four numbers with dots, such as 81.2.3.4. Your router's settings show it. Names, ports and IPv6 addresses don't work here.",
+        ));
+    };
+    // (From 224 on they are for other things.)
+    if !is_public(ip) || ip.octets()[0] >= 224 || ip.octets()[0] == 0 {
+        return Err(CoreError::Cannot(
+            format!("{ip} isn't a public address: it works only on your own network, if at all."),
+            "Look in your router's settings for its address on the internet. If that one begins with 10, 100.64 to 100.127, 172.16 to 172.31 or 192.168, your provider has another router in front, and opening ports can't help.",
+        ));
+    }
+    Ok(ip)
+}
+
 /// Decides the case and the invite addresses.
 pub fn decide(input: &LadderInput, relay_port: u16, quic_port: u16) -> ReachReport {
     let url = |ip: IpAddr, port: u16| format!("http://{}", SocketAddr::new(ip, port));
@@ -158,6 +208,9 @@ pub fn decide(input: &LadderInput, relay_port: u16, quic_port: u16) -> ReachRepo
         invite_direct: Vec::new(),
         mapping: input.mapping.clone(),
         tunnel_requested: input.tunnel_requested,
+        relay_port,
+        quic_port,
+        entered: input.public_address,
     };
     if input.loopback_only {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -177,6 +230,24 @@ pub fn decide(input: &LadderInput, relay_port: u16, quic_port: u16) -> ReachRepo
     };
     if let Some(ip) = input.lan_ip.filter(|ip| is_public(*ip)) {
         report.case = Case::PublicIp(ip);
+        add_lan(&mut report);
+        return report;
+    }
+    // The router's own word counts more than what somebody typed once: it
+    // knows its address now.
+    let opened_all = input.mapping.as_ref().is_some_and(|m| {
+        m.udp.is_some_and(|u| {
+            is_public(*u.ip())
+                && (m.tcp.is_some_and(|t| t.ip() == u.ip())
+                    || input.public_address != Some(*u.ip()))
+        })
+    });
+    if let Some(ip) = input.public_address.filter(|_| !opened_all) {
+        report.case = Case::Entered(ip);
+        report.invite_relays.push(url(ip.into(), relay_port));
+        report
+            .invite_direct
+            .push(SocketAddr::new(ip.into(), quic_port));
         add_lan(&mut report);
         return report;
     }
@@ -243,7 +314,7 @@ pub fn has_route(servers: &[SocketAddr]) -> bool {
 }
 
 /// The address the system would use to reach `to`, if it knows a way.
-fn route_to(to: SocketAddr) -> Option<IpAddr> {
+pub(crate) fn route_to(to: SocketAddr) -> Option<IpAddr> {
     let any: IpAddr = match to {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
@@ -254,55 +325,176 @@ fn route_to(to: SocketAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
-/// Asks the local router to forward `quic_port` (UDP) and `relay_port`
-/// (TCP), waiting up to `wait` for answers. Returns the mappings and the
-/// clients, which keep the mappings alive (and renew them) until dropped.
-pub async fn probe_mapping(
-    relay_port: u16,
-    quic_port: u16,
-    wait: Duration,
-) -> (MappingResult, Vec<portmapper::Client>) {
-    let mk = |protocol| {
-        portmapper::Client::new(portmapper::Config {
-            enable_upnp: true,
-            enable_pcp: true,
-            enable_nat_pmp: true,
-            protocol,
-        })
-    };
-    let udp = mk(portmapper::Protocol::Udp);
-    let tcp = mk(portmapper::Protocol::Tcp);
-    let probe = udp.probe();
-    if let Some(p) = NonZeroU16::new(quic_port) {
-        udp.update_local_port(p);
-    }
-    if let Some(p) = NonZeroU16::new(relay_port) {
-        tcp.update_local_port(p);
-    }
-    let mut udp_w = udp.watch_external_address();
-    let mut tcp_w = tcp.watch_external_address();
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        let (u, t) = (*udp_w.borrow(), *tcp_w.borrow());
-        if u.is_some() && t.is_some() {
-            break;
+/// A router that isn't there, for tests: the only one that is asked then.
+#[derive(Clone, Debug)]
+pub struct StandIn {
+    /// Where UPnP's search for anybody goes.
+    pub at: SocketAddr,
+    /// Where its search for the gateway goes, if there is one.
+    pub gateway: Option<SocketAddr>,
+    /// How often it is asked where it is.
+    pub every: Duration,
+    /// How many seconds the clock on the wall is ahead: a computer that
+    /// slept.
+    pub ahead: Arc<AtomicU64>,
+}
+
+/// What the router is asked for.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    /// This computer's address on its network.
+    pub here: Ipv4Addr,
+    /// The port of our relay (TCP), on this computer.
+    pub relay_port: u16,
+    /// The port of our connections (UDP), on this computer.
+    pub quic_port: u16,
+    /// The public ports that people know, for the relay and for connections.
+    pub public_ports: Option<(u16, u16)>,
+    /// How the router lists what it opened.
+    pub name: String,
+    /// Another router to ask, in tests.
+    pub stand_in: Option<StandIn>,
+}
+
+/// How often the router is asked where it is, and for what is missing.
+const ASK_EVERY: Duration = Duration::from_secs(60);
+/// How long a router may take to open both ports before somebody is told
+/// that it didn't.
+const SLOW_ROUTER: Duration = Duration::from_secs(10);
+
+/// The router's two ports, kept open and looked at again and again until
+/// this is dropped or [closed](Router::close). UPnP first
+/// (`upnp.rs`). If that doesn't do, also NAT-PMP and PCP, which
+/// `portmapper` speaks.
+#[derive(Debug)]
+pub struct Router {
+    ask: Ask,
+    since: Instant,
+    upnp: crate::upnp::Upnp,
+    other: Option<Other>,
+}
+
+/// NAT-PMP and PCP.
+#[derive(Debug)]
+struct Other {
+    udp: portmapper::Client,
+    tcp: portmapper::Client,
+    probe: Option<oneshot::Receiver<Result<portmapper::ProbeOutput, portmapper::ProbeError>>>,
+    /// Which of them answered: (NAT-PMP, PCP).
+    answered: (bool, bool),
+    asked: Instant,
+}
+
+impl Other {
+    fn new() -> Other {
+        let mk = |protocol| {
+            portmapper::Client::new(portmapper::Config {
+                enable_upnp: false,
+                enable_pcp: true,
+                enable_nat_pmp: true,
+                protocol,
+            })
+        };
+        let (udp, tcp) = (mk(portmapper::Protocol::Udp), mk(portmapper::Protocol::Tcp));
+        // (It chooses between the two by what it heard last. So the ports
+        // are only asked for when the answer is there.)
+        let probe = Some(udp.probe());
+        drop(tcp.probe());
+        Other {
+            udp,
+            tcp,
+            probe,
+            answered: (false, false),
+            asked: Instant::now(),
         }
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break,
-            r = udp_w.changed() => if r.is_err() { break },
-            r = tcp_w.changed() => if r.is_err() { break },
+    }
+
+    fn now(&mut self, ask: &Ask) -> (Option<SocketAddrV4>, Option<SocketAddrV4>) {
+        let heard = match self.probe.as_mut().map(oneshot::Receiver::try_recv) {
+            Some(Ok(answer)) => Some(answer.ok()),
+            Some(Err(oneshot::error::TryRecvError::Closed)) => Some(None),
+            _ => None,
+        };
+        if let Some(answer) = heard {
+            self.probe = None;
+            self.answered = answer.map_or((false, false), |p| (p.nat_pmp, p.pcp));
+            for (client, port) in [(&self.udp, ask.quic_port), (&self.tcp, ask.relay_port)] {
+                if let Some(port) = NonZeroU16::new(port) {
+                    client.update_local_port(port);
+                }
+            }
+        }
+        let udp = *self.udp.watch_external_address().borrow();
+        let tcp = *self.tcp.watch_external_address().borrow();
+        if (udp.is_none() || tcp.is_none()) && self.asked.elapsed() >= ASK_EVERY {
+            self.asked = Instant::now();
+            self.udp.procure_mapping();
+            self.tcp.procure_mapping();
+        }
+        (udp, tcp)
+    }
+}
+
+impl Router {
+    /// Asks. The answers come later ([`Router::now`]).
+    pub fn ask(ask: Ask) -> Router {
+        let wanted = crate::upnp::Wanted {
+            here: ask.here,
+            ports: (ask.relay_port, ask.quic_port),
+            public: ask.public_ports,
+            name: ask.name.clone(),
+        };
+        let every = ask.stand_in.as_ref().map_or(ASK_EVERY, |s| s.every);
+        Router {
+            upnp: crate::upnp::Upnp::ask(wanted, every, ask.stand_in.clone()),
+            other: None,
+            since: Instant::now(),
+            ask,
         }
     }
-    let protocols = match tokio::time::timeout(Duration::from_millis(100), probe).await {
-        Ok(Ok(Ok(p))) => Some((p.upnp, p.nat_pmp, p.pcp)),
-        _ => None,
-    };
-    let result = MappingResult {
-        udp: *udp_w.borrow(),
-        tcp: *tcp_w.borrow(),
-        protocols,
-    };
-    (result, vec![udp, tcp])
+
+    /// Waits for both ports, up to `wait`.
+    pub async fn answers(&mut self, wait: Duration) -> MappingResult {
+        let deadline = Instant::now() + wait;
+        loop {
+            let now = self.now();
+            if (now.udp.is_some() && now.tcp.is_some()) || Instant::now() >= deadline {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// What it has agreed to at this moment.
+    pub fn now(&mut self) -> MappingResult {
+        let f = self.upnp.found();
+        if f.udp.is_some() && f.tcp.is_some() {
+            self.other = None;
+        } else if f.tried && self.other.is_none() && self.ask.stand_in.is_none() {
+            self.other = Some(Other::new());
+        }
+        let (udp, tcp) = self
+            .other
+            .as_mut()
+            .map_or((None, None), |o| o.now(&self.ask));
+        let (pmp, pcp) = self.other.as_ref().map_or((false, false), |o| o.answered);
+        MappingResult {
+            udp: f.udp.or(udp),
+            tcp: f.tcp.or(tcp),
+            protocols: f.tried.then_some((f.answered, pmp, pcp)),
+        }
+    }
+
+    /// It may still be at it: what it says now is perhaps only half of it.
+    pub fn may_take_longer(&mut self) -> bool {
+        let now = self.now();
+        (now.udp.is_none() || now.tcp.is_none()) && self.since.elapsed() < SLOW_ROUTER
+    }
+
+    /// Gives the ports back.
+    pub async fn close(self) {
+        self.upnp.close().await;
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +503,81 @@ mod tests {
 
     fn lan() -> Option<Ipv4Addr> {
         Some(Ipv4Addr::new(192, 168, 1, 20))
+    }
+
+    /// The ports were opened by hand, and the address entered.
+    #[test]
+    fn an_entered_address_counts_where_the_router_says_nothing_better() {
+        let mine = Ipv4Addr::new(81, 2, 3, 4);
+        let with = |mapping: Option<MappingResult>, lan_ip| {
+            decide(
+                &LadderInput {
+                    lan_ip,
+                    mapping,
+                    public_address: Some(mine),
+                    ..Default::default()
+                },
+                4433,
+                4434,
+            )
+        };
+        let at = |ip: [u8; 4], port| Some(SocketAddrV4::new(ip.into(), port));
+        let silent = MappingResult::default();
+        let second_router = MappingResult {
+            udp: at([100, 70, 0, 1], 4434),
+            ..MappingResult::default()
+        };
+        let partly = MappingResult {
+            udp: at([81, 2, 3, 4], 4434),
+            ..MappingResult::default()
+        };
+        for m in [None, Some(silent), Some(second_router), Some(partly)] {
+            let r = with(m.clone(), lan());
+            assert_eq!(r.case, Case::Entered(mine), "{m:?}");
+            assert_eq!(
+                r.invite_relays,
+                ["http://81.2.3.4:4433", "http://192.168.1.20:4433"]
+            );
+            assert_eq!(r.invite_direct[0].to_string(), "81.2.3.4:4434");
+            assert_eq!(r.invite_direct.len(), 2);
+            assert!(r.summary().contains("can't check"), "{}", r.summary());
+        }
+        // The router knows better: it opened the ports, at its address now.
+        let moved = MappingResult {
+            udp: at([81, 9, 9, 9], 50001),
+            tcp: at([81, 9, 9, 9], 50002),
+            ..MappingResult::default()
+        };
+        let r = with(Some(moved), lan());
+        assert!(matches!(r.case, Case::Mapped { .. }));
+        assert!(!r.invite_relays.iter().any(|u| u.contains("81.2.3.4")));
+        let r = with(None, Some(Ipv4Addr::new(203, 0, 114, 7)));
+        assert!(matches!(r.case, Case::PublicIp(_)));
+    }
+
+    #[test]
+    fn only_a_public_address_can_be_entered() {
+        assert_eq!(
+            public_address(" 81.2.3.4 ").unwrap(),
+            Ipv4Addr::new(81, 2, 3, 4)
+        );
+        for no in [
+            "192.168.1.20",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "240.0.0.1",
+            "81.2.3.4:4433",
+            "2001:db8::1",
+            "home.example.org",
+            "",
+        ] {
+            assert!(public_address(no).is_err(), "{no}");
+        }
+        let e = public_address("192.168.1.20").unwrap_err().to_string();
+        assert!(e.contains("only on your own network"), "{e}");
     }
 
     #[test]
@@ -433,7 +700,24 @@ mod tests {
         );
         assert_eq!(r.case, Case::LanOnly(lan()));
         assert!(r.tunnel_requested);
-        assert!(r.action().is_some_and(|a| a.contains("UPnP")));
+        // No answer: that may be this computer's own firewall.
+        assert!(r.router_silent());
+        let what = r.action().unwrap();
+        assert!(what.contains("UPnP may be off") && what.contains("firewall"));
+        let refused = decide(
+            &LadderInput {
+                lan_ip: lan(),
+                mapping: Some(MappingResult {
+                    protocols: Some((true, false, false)),
+                    ..MappingResult::default()
+                }),
+                ..Default::default()
+            },
+            4433,
+            4434,
+        );
+        assert!(!refused.router_silent());
+        assert!(!refused.action().unwrap().contains("firewall"));
         let not_tried = decide(
             &LadderInput {
                 lan_ip: lan(),

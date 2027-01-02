@@ -104,6 +104,61 @@ async fn what_joining_needs_goes_through_at_once() {
     relay.shutdown().await;
 }
 
+/// Nobody is thrown off for it, and nothing starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_address_disturbs_nobody_on_the_relay() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut relay = community().await;
+    let mut on_it = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    let ping = b"GET /ping HTTP/1.1\r\nHost: a\r\n\r\n";
+    let mut answer = [0; 512];
+    on_it.write_all(ping).await.unwrap();
+    assert!(on_it.read(&mut answer).await.unwrap() > 0);
+    let other = format!("http://localhost:{}", relay.addr().port());
+    relay.answer_to(std::slice::from_ref(&other)).unwrap();
+    // The same connection goes on.
+    on_it.write_all(ping).await.unwrap();
+    let n = tokio::time::timeout(WAIT, on_it.read(&mut answer)).await;
+    let n = n.unwrap().unwrap_or(0);
+    assert!(
+        answer[..n].starts_with(b"HTTP/1.1 200"),
+        "the relay hung up"
+    );
+    relay.shutdown().await;
+}
+
+/// The host's address changed: the same relay answers under the new one as
+/// well, and who was on it finds back by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_answers_to_a_new_address_without_stopping() {
+    let mut relay = community().await;
+    let mut server = endpoint(&relay, "server").await;
+    let port = relay.addr().port();
+    let other = format!("http://localhost:{port}");
+    let at_other = |label: &str| {
+        let mut cfg = IrohConfig::new(key(label), Some(other.clone()));
+        cfg.relay_only = true;
+        IrohTransport::bind(cfg)
+    };
+    let early = at_other("early").await.unwrap();
+    let wait = Duration::from_secs(3);
+    let refused = tokio::time::timeout(wait, early.online()).await;
+    assert!(refused.is_err(), "it doesn't know that name yet");
+    early.shutdown().await;
+
+    relay.answer_to(std::slice::from_ref(&other)).unwrap();
+    let mut ann = at_other("ann").await.unwrap();
+    tokio::time::timeout(WAIT, ann.online()).await.unwrap();
+    // And the server came back to it.
+    tokio::time::timeout(WAIT, server.online()).await.unwrap();
+    let took = send(&mut ann, &mut server, 1024, WAIT).await;
+    assert!(took.is_some());
+    for t in [ann, server] {
+        t.shutdown().await;
+    }
+    relay.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relay_stops_with_people_on_it_and_its_port_is_free_again() {
     let relay = community().await;

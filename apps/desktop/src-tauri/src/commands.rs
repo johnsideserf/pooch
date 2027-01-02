@@ -78,6 +78,7 @@ pub const COMMANDS: &[&str] = &[
     "stop_file",
     "set_agent_files",
     "set_file_limits",
+    "set_public_address",
     "remove_member",
     "ban_member",
     "unban_member",
@@ -873,6 +874,19 @@ pub async fn set_file_limits(
     state.set_file_limits(&community, limits).await
 }
 
+/// Changes the public address of a community hosted here, after opening both
+/// ports in the router by hand; `null` forgets it.
+#[tauri::command]
+pub async fn set_public_address(
+    state: State<'_, Backend>,
+    community: String,
+    address: Option<String>,
+) -> Result<(), UiError> {
+    state
+        .set_public_address(&community, address.as_deref())
+        .await
+}
+
 /// Removes someone, and maybe turns off the open invite links (spike 10).
 #[tauri::command]
 pub async fn remove_member(
@@ -1180,6 +1194,7 @@ macro_rules! pooch_handler {
             $crate::commands::stop_file,
             $crate::commands::set_agent_files,
             $crate::commands::set_file_limits,
+            $crate::commands::set_public_address,
             $crate::commands::remove_member,
             $crate::commands::ban_member,
             $crate::commands::unban_member,

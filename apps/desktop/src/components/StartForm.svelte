@@ -71,7 +71,11 @@
 {#if done}
   <div class="done" role="status">
     <h2>{done.community.info.name} is ready</h2>
-    {#if done.hosting.running && done.hosting.reach}
+    {#if done.hosting.running && done.hosting.reach?.case === 'same_network_only'}
+      <!-- (Nothing is wrong yet, so no warning on the first page.) -->
+      <p class="reach">People on your own network can join.</p>
+      <p class="hint">For friends elsewhere, your router has to let them in. Connection, in the community's menu, says how.</p>
+    {:else if done.hosting.running && done.hosting.reach}
       <p class={['reach', { ok: done.hosting.reach.outside_can_join }]}>{done.hosting.reach.summary}</p>
       <p class="hint">{reachAction(done.hosting.reach)}</p>
     {:else if done.hosting.problem}

@@ -22,7 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pooch_client::{
     BannedPerson, ChannelInfo, CleanUp, Client, Community, CommunityInfo, ConnectionStatus,
@@ -41,6 +41,9 @@ use crate::notices::{Notices, Place};
 use crate::prefs::Prefs;
 use crate::recovering::Recoveries;
 use crate::tray::{Choice, Press};
+
+/// How long to wait for another Pooch to let go of a community.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// The longest message the app sends, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 4000;
@@ -81,9 +84,14 @@ pub enum UiEvent {
     /// Someone closes the window while a message box holds files that
     /// weren't sent: ask them (spike 11).
     Closing,
-    /// Someone presses X for the first time: ask whether to keep running
-    /// in the background.
-    AskClose,
+    /// Someone closes the window, and has to be asked first: whether to keep
+    /// running in the background or, where there is no tray, whether to take
+    /// the community they host offline.
+    AskClose {
+        /// What is hosted here, by name. The window may not know of it: its
+        /// own profile there can be open in another program.
+        hosting: Vec<String>,
+    },
     /// Someone clicked a notification: show what it was about (spike 13).
     Open {
         /// Where.
@@ -258,9 +266,14 @@ enum Closing {
     Free,
     /// Files in a message box that weren't sent.
     Unsent,
-    /// The window was told to ask, and hasn't said that it does.
-    Asked,
+    /// The window was told to ask, at that time, and hasn't said that it
+    /// does.
+    Asked(Instant),
 }
+
+/// A window that hasn't said for this long that it asks is taken to hang,
+/// and the next press closes it. (Less, and a double click would do.)
+const HANGS_AFTER: Duration = Duration::from_secs(2);
 
 impl std::fmt::Debug for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -356,11 +369,19 @@ impl Backend {
         self.ask_with(false)
     }
 
-    /// Someone pressed X. `tray`: there is an icon in the tray
-    /// to bring the window back.
+    /// Someone closes the window, with its X or through the desktop (a
+    /// tiling one has no X). `tray`: there is an icon in the tray to bring
+    /// the window back. Without one, whoever hosts from here is asked, each
+    /// time: a shortcut that closes windows would take the community offline
+    /// without a word. Some desktops end a session with the same request to
+    /// every window (KDE, Omarchy), and can't be told apart. So the window
+    /// closes by itself if nobody answers (OnCloseDialog.svelte), and is
+    /// closed if it doesn't react ([`crate::tray::close_if_ignored`]).
     pub fn press_x(&self, tray: bool) -> Press {
         let choice = if tray {
             crate::tray::choice(&self.prefs())
+        } else if !self.hosted_now().is_empty() {
+            Choice::Ask
         } else {
             Choice::Close
         };
@@ -376,21 +397,29 @@ impl Backend {
     fn ask_with(&self, choice: bool) -> bool {
         let mut closing = self.closing();
         let ask = match *closing {
-            Closing::Asked => false,
+            Closing::Asked(at) if at.elapsed() < HANGS_AFTER => return true,
+            Closing::Asked(_) => false,
             Closing::Unsent => true,
             Closing::Free => choice,
         };
         if !ask {
             return false;
         }
-        *closing = Closing::Asked;
+        *closing = Closing::Asked(Instant::now());
         drop(closing);
         self.emit(if choice {
-            UiEvent::AskClose
+            let hosting = self.hosted_now();
+            UiEvent::AskClose { hosting }
         } else {
             UiEvent::Closing
         });
         true
+    }
+
+    /// Whether the window was told at least `wait` ago to ask, and hasn't
+    /// said that it does.
+    pub fn ignores_the_question(&self, wait: Duration) -> bool {
+        matches!(*self.closing(), Closing::Asked(at) if at.elapsed() >= wait)
     }
 
     /// The data folder.
@@ -475,6 +504,20 @@ impl Backend {
     /// Opens a community (or returns it if it's open already). What's
     /// saved is readable at once; the connection comes up by itself.
     pub async fn open_community(&self, id: &str) -> Result<Snapshot, UiError> {
+        // A window that was just closed may still be putting its things
+        // away: that takes a moment, and isn't worth an error.
+        let until = Instant::now() + LOCK_WAIT;
+        loop {
+            match self.open_once(id).await {
+                Err(e) if e.code == "store.locked" && Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn open_once(&self, id: &str) -> Result<Snapshot, UiError> {
         let c = {
             let mut open = self.open.lock().await;
             if self.recovering.keeps_closed(id) {
@@ -534,9 +577,16 @@ impl Backend {
         // (A damaged link is refused by the join below, in plain words.)
         if let Ok(id) = Client::community_of_link(&link)
             && let Ok(c) = self.community(&id).await
-            && matches!(c.connection().await?, ConnectionStatus::Ended { .. })
         {
-            return self.rejoin(&id, &link).await;
+            if !matches!(c.connection().await?, ConnectionStatus::Ended { .. }) {
+                // In already: perhaps the host has a new address.
+                c.look_at(&link).await?;
+            }
+            // (Or put out meanwhile: then the invite itself counts.)
+            return match c.connection().await? {
+                ConnectionStatus::Ended { .. } => self.rejoin(&id, &link).await,
+                _ => Backend::snapshot(&c).await,
+            };
         }
         let c = self.client.join(&link, DEVICE_NAME, your_name).await?;
         self.take_in(c).await
@@ -573,7 +623,15 @@ impl Backend {
             }
         }
         self.say_hosting(&info.id, &Hosting::starting());
-        let started = self.client.start_host(Some(&info.id)).await;
+        let until = Instant::now() + LOCK_WAIT;
+        let started = loop {
+            match self.client.start_host(Some(&info.id)).await {
+                Err(e) if e.code == "store.locked" && Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => break other,
+            }
+        };
         let result = {
             let mut hosts = self.hosts.lock().await;
             self.starting().remove(&info.id);
@@ -592,11 +650,46 @@ impl Backend {
                 Ok(hosting)
             }
             Err(e) => {
-                let e = UiError::from(e);
+                let mut e = UiError::from(e);
+                if e.code == "store.locked" {
+                    e.message =
+                        "Another Pooch program on this computer hosts this community.".into();
+                    e.action = "If you started it yourself, all is well. To host here instead, close it first.".into();
+                }
                 self.say_hosting(&info.id, &Hosting::failed(e.clone()));
                 Err(e)
             }
         }
+    }
+
+    /// The communities that this computer serves now, or is about to, by
+    /// name.
+    fn hosted_now(&self) -> Vec<String> {
+        let mut ids = self.starting().clone();
+        // (The list is in use only while hosting starts or stops. If it
+        // stays so, whoever hosts here at all is asked.)
+        let mut known = false;
+        for _ in 0..20 {
+            if let Ok(hosts) = self.hosts.try_lock() {
+                ids.extend(hosts.keys().cloned());
+                known = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if known && ids.is_empty() {
+            return Vec::new();
+        }
+        let all = self.client.communities().unwrap_or_default();
+        let mut names: Vec<String> = all
+            .into_iter()
+            .filter(|c| ids.contains(&c.id) || (!known && c.hosted_here))
+            .map(|c| c.name)
+            .collect();
+        if names.is_empty() && known {
+            names.push("a community".into());
+        }
+        names
     }
 
     fn starting(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
@@ -659,6 +752,13 @@ impl Backend {
         let hosts = self.hosts.lock().await;
         let h = hosts.get(id).ok_or_else(UiError::not_hosting)?;
         Ok(h.set_file_limits(limits).await?)
+    }
+
+    /// Changes the public address of a community hosted here.
+    pub async fn set_public_address(&self, id: &str, address: Option<&str>) -> Result<(), UiError> {
+        let hosts = self.hosts.lock().await;
+        let h = hosts.get(id).ok_or_else(UiError::not_hosting)?;
+        Ok(h.set_public_address(address).await?)
     }
 
     // ---- Files (spike 9) ----

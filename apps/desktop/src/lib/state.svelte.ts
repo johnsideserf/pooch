@@ -180,7 +180,7 @@ export type Modal =
   | { kind: 'moderation-log' }
   | { kind: 'picture'; message: MessageRef; file: FileInfo }
   | { kind: 'closing' }
-  | { kind: 'on-close' }
+  | { kind: 'on-close'; asked: number; hosting: string[] }
   | { kind: 'start-thread'; channel: string; root: MessageRef; text: string }
   | { kind: 'assign'; thread: string }
   /** A change to your devices wasn't you: what to do. */
@@ -1474,6 +1474,18 @@ export class AppState {
     }
   }
 
+  /** The public address of a host who opened the ports by hand. */
+  async setPublicAddress(cid: string, address: string | null): Promise<boolean> {
+    try {
+      await api.setPublicAddress(cid, address);
+      await this.refreshOnline(cid);
+      return true;
+    } catch (e) {
+      this.error(e);
+      return false;
+    }
+  }
+
   async edit(cid: string, chid: string, target: MessageRef, text: string): Promise<boolean> {
     try {
       this.applyEntry(cid, await api.edit(cid, chid, target, text));
@@ -1640,8 +1652,21 @@ export class AppState {
       // At once: the save above waits a moment, and Pooch may be gone.
       await api.setPrefs($state.snapshot(this.prefs));
       if (choice === 'keep') await api.hideWindow();
-      else if (this.unsent.length) this.show({ kind: 'closing' });
-      else await api.closeWindow();
+      else await this.closeNow();
+    } catch (e) {
+      this.error(e);
+    }
+  }
+
+  /** Closes Pooch, unless files in a message box would be lost: then that
+   * is asked first. `anyway`: nobody is there to be asked. */
+  async closeNow(anyway = false) {
+    if (this.unsent.length && !anyway) {
+      this.show({ kind: 'closing' });
+      return;
+    }
+    try {
+      await api.closeWindow();
     } catch (e) {
       this.error(e);
     }
@@ -2011,14 +2036,21 @@ export class AppState {
         this.show({ kind: 'closing' });
         return;
       case 'ask_close':
-        // Nothing to keep running for before there is a community.
-        if (this.screen !== 'main' || !this.current) {
+        // Nothing to keep running for before there is a community, unless
+        // one is hosted that the window can't show.
+        if (!e.hosting.length && (this.screen !== 'main' || !this.current)) {
           void api.closeWindow().catch((x) => this.error(x));
           return;
         }
         // (As above: this tells Rust that the question is on screen.)
         void api.setUnsent(this.unsent.length > 0).catch(() => undefined);
-        this.show({ kind: 'on-close' });
+        // Without a tray only a host is asked, and hosting may have just
+        // stopped.
+        if (!this.tray && !e.hosting.length && !this.hostedNow().length) void this.closeNow();
+        else {
+          const asked = this.modal?.kind === 'on-close' ? this.modal.asked + 1 : 1;
+          this.show({ kind: 'on-close', asked, hosting: e.hosting });
+        }
         return;
       case 'open':
         void this.openPlace(e.place);

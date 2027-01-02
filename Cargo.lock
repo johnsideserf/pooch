@@ -5272,7 +5272,9 @@ dependencies = [
 name = "pooch-core"
 version = "0.1.0"
 dependencies = [
+ "igd-next",
  "image",
+ "netwatch",
  "pooch-auth",
  "pooch-crypto",
  "pooch-doctor",

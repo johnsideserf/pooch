@@ -174,7 +174,12 @@ fn try_run() -> Result<(), Box<dyn std::error::Error>> {
                     ..
                 } => match backend.press_x(tray::exists(app)) {
                     Press::Close => {}
-                    Press::Asked => api.prevent_close(),
+                    Press::Asked => {
+                        api.prevent_close();
+                        if !tray::exists(app) {
+                            tray::close_if_ignored(app);
+                        }
+                    }
                     // (If it can't be hidden, it closes.)
                     Press::Hide => {
                         if tray::hide(app) {

@@ -3,14 +3,16 @@
 //!
 //! The window is only ever hidden while an icon exists to bring it back.
 //! There is none on Linux: many desktops show no such icons, the library
-//! can't tell, and it panics where a system library is missing. X closes
-//! there, as before.
+//! can't tell, and it panics where a system library is missing. Closing the
+//! window closes Pooch there. Whoever hosts is asked first, each time
+//! ([`Backend::press_x`]).
 //!
 //! What X does is the person's choice ([`Choice`]). It is kept with the
 //! app's settings, which belong to the window; this side reads it.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -169,6 +171,34 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>) -> bool {
         });
     }
     hidden
+}
+
+/// How long a window without a tray has to say that it asks. (KDE holds a
+/// logout up when a window is still there after 10 s.)
+const MUST_REACT: Duration = Duration::from_secs(8);
+
+/// Whether the window, told just now to ask before closing, doesn't even say
+/// after a while that it does: then its page hangs, and so does the clock
+/// that would close it.
+pub async fn is_ignored(backend: &Backend) -> bool {
+    tokio::time::sleep(MUST_REACT).await;
+    // (Asked again since: that one has a clock of its own.)
+    backend.ignores_the_question(MUST_REACT)
+}
+
+/// Closes the window if it [ignores the question](is_ignored).
+pub fn close_if_ignored<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(backend) = app.try_state::<Backend>() else {
+            return;
+        };
+        if is_ignored(&backend).await
+            && let Some(w) = app.get_webview_window("main")
+        {
+            let _ = w.destroy();
+        }
+    });
 }
 
 /// Quits, unless files in a message box weren't sent: that is asked first,

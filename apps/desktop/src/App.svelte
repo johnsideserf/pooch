@@ -267,7 +267,9 @@
   </div>
 {/if}
 
-{#if app.modal && cid}
+{#if app.modal?.kind === 'on-close' && !cid}
+  <OnCloseDialog asked={app.modal.asked} hosting={app.modal.hosting} />
+{:else if app.modal && cid}
   {#if app.modal.kind === 'switcher'}
     <QuickSwitcher />
   {:else if app.modal.kind === 'invite'}
@@ -314,7 +316,7 @@
   {:else if app.modal.kind === 'closing'}
     <ClosingDialog />
   {:else if app.modal.kind === 'on-close'}
-    <OnCloseDialog />
+    <OnCloseDialog asked={app.modal.asked} hosting={app.modal.hosting} />
   {:else if app.modal.kind === 'start-thread'}
     <StartThreadDialog {cid} channel={app.modal.channel} root={app.modal.root} text={app.modal.text} />
   {:else if app.modal.kind === 'assign'}

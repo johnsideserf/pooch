@@ -122,6 +122,15 @@ pub struct HostConfig {
     pub backup_relay: Option<String>,
     /// Try UPnP / NAT-PMP / PCP on the local router (ladder step 1).
     pub port_mapping: bool,
+    /// The public IPv4 address the host entered, after opening both ports in
+    /// the router by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_address: Option<std::net::Ipv4Addr>,
+    /// The public ports that the router opened last, for the relay (TCP) and
+    /// the server (UDP). People outside know these, so it is asked for the
+    /// same again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ports: Option<(u16, u16)>,
     /// Limits on files (spike 9).
     #[serde(default)]
     pub files: crate::files::FileLimits,
@@ -230,6 +239,21 @@ pub struct ProfileConfig {
     /// The code itself is never in this file.
     #[serde(default)]
     pub recovery: Option<crate::recovery::CodeNote>,
+    /// Members: the addresses in `server` are the server's own word, not
+    /// only a link's ([`crate::places`]).
+    #[serde(default)]
+    pub server_said: bool,
+    /// Members: where the server said it was before, newest first.
+    #[serde(default)]
+    pub earlier: Vec<crate::places::Place>,
+    /// Members: addresses from a link that was pasted here, until the server
+    /// answers.
+    #[serde(default)]
+    pub on_trial: Option<crate::places::Place>,
+    /// Members: the place on trial was called at least once. After a start
+    /// the known places come first then.
+    #[serde(default)]
+    pub trial_called: bool,
 }
 
 /// Parses 64 hex characters.

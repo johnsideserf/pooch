@@ -1,6 +1,24 @@
 // The main flows, as a person would do them.
 import { expect, messages, openSeeded, saveCode, test } from './fixtures';
 
+test('a new community for the network at home starts without an alarm', async ({ page }) => {
+  await page.goto('/?fresh');
+  await expect(page.getByRole('heading', { name: 'Welcome to Pooch' })).toBeVisible();
+  await page.evaluate(() => {
+    window.__poochMock!.reachOfNew = {
+      case: 'same_network_only',
+      summary: 'Only people on your own network can join right now.',
+      outside_can_join: false,
+    };
+  });
+  await page.getByRole('button', { name: /Start a community/ }).click();
+  await page.getByLabel('Community name').fill('Friday games');
+  await page.getByRole('button', { name: 'Start community' }).click();
+  await expect(page.getByText('People on your own network can join.')).toBeVisible();
+  await expect(page.getByText(/For friends elsewhere, your router has to let them in\. Connection/)).toBeVisible();
+  await expect(page.getByText(/UPnP|Only people/)).toHaveCount(0);
+});
+
 test('first run: start a community and get an invite link', async ({ page }) => {
   await page.goto('/?fresh');
   await expect(page.getByRole('heading', { name: 'Welcome to Pooch' })).toBeVisible();
