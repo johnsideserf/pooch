@@ -77,6 +77,8 @@ pub const KEYS: &str = "private/private.keys";
 pub const FILE: &str = "private/private.kv";
 /// What is put together to take their place.
 const NEW: &str = "private.new";
+/// The same as long as it isn't whole.
+const HALF: &str = "private.half";
 /// Where they are put aside, with a number.
 const ASIDE: &str = "private.damaged";
 
@@ -282,6 +284,20 @@ fn read_some(path: &Path) -> Result<(Vec<u8>, usize), CoreError> {
     Ok((all, bad))
 }
 
+/// Deletes a folder with both files. The keys are overwritten first.
+fn destroy(folder: &Path) -> Result<(), CoreError> {
+    if !folder.try_exists().map_err(io(folder, "look for"))? {
+        return Ok(());
+    }
+    let path = folder.join("private.keys");
+    if let Ok(mut f) = OpenOptions::new().write(true).open(&path) {
+        let len = f.metadata().map_or(0, |m| m.len());
+        let _ = std::io::copy(&mut std::io::repeat(0).take(len), &mut f);
+        let _ = f.sync_data();
+    }
+    std::fs::remove_dir_all(folder).map_err(io(folder, "remove"))
+}
+
 impl Vault {
     /// One without files: `trouble` says why, or they are off.
     pub(crate) fn closed(trouble: Option<PrivateTrouble>) -> Vault {
@@ -315,6 +331,7 @@ impl Vault {
         #[cfg(test)]
         broken::OPENED.set(broken::OPENED.get() + 1);
         let (now, new) = (dir.join(DIR), dir.join(NEW));
+        destroy(&dir.join(HALF))?;
         let is_new = new.try_exists().map_err(io(&new, "look for"))?;
         if is_new && !now.try_exists().map_err(io(&now, "look for"))? {
             // It was stopped between the two steps of starting anew.
@@ -325,7 +342,7 @@ impl Vault {
         let v = Vault::open_in(&now)?;
         if is_new {
             // It was stopped before that, and isn't needed any more.
-            std::fs::remove_dir_all(&new).map_err(io(&new, "remove"))?;
+            destroy(&new)?;
         }
         Ok(v)
     }
@@ -449,9 +466,7 @@ impl Vault {
                 Err(DAMAGED)
             };
         }
-        if is_new {
-            std::fs::remove_dir_all(&new).map_err(io(&new, "remove"))?;
-        }
+        destroy(&new)?;
         let (file, path) = (now.join("private.kv"), now.join("private.keys"));
         let none = |p: &Path| Ok::<_, CoreError>(!p.try_exists().map_err(io(p, "look for"))?);
         if none(&file)? && none(&path)? {
@@ -483,17 +498,13 @@ impl Vault {
         let lost = unread.max(alone.len() as u64);
         // (Where neither can be read, nobody can tell how many.)
         let lost = lost.max(u64::from(bad + bad_keys > 0));
-        let mut ops = choose(there, lost);
-        let mut v = Vault::open_in(&new)?;
-        while !ops.is_empty() {
-            let rest = ops.split_off(ops.len().min(AT_ONCE));
-            v.commit(std::mem::replace(&mut ops, rest), false)?;
+        let half = dir.join(HALF);
+        destroy(&half)?;
+        if let Err(e) = Vault::write_anew(&half, choose(there, lost)) {
+            let _ = destroy(&half);
+            return Err(e);
         }
-        v.flush().map_err(io(&v.path, "flush"))?;
-        if let Some((kv, _)) = &mut v.files {
-            kv.compact()?;
-        }
-        drop(v);
+        std::fs::rename(&half, &new).map_err(io(&new, "replace"))?;
         step(1)?;
         // If the keys are from an earlier day, they have some of texts that
         // were deleted since. Those go: what is put aside stays there.
@@ -519,6 +530,20 @@ impl Vault {
         std::fs::rename(&new, &now).map_err(io(&now, "replace"))?;
         sync_dir(dir)?;
         Vault::open(dir)
+    }
+
+    /// Makes both files in `folder`, with `ops` in them.
+    fn write_anew(folder: &Path, mut ops: Vec<Op>) -> Result<(), CoreError> {
+        let mut v = Vault::open_in(folder)?;
+        while !ops.is_empty() {
+            let rest = ops.split_off(ops.len().min(AT_ONCE));
+            v.commit(std::mem::replace(&mut ops, rest), false)?;
+        }
+        v.flush().map_err(io(&v.path, "flush"))?;
+        if let Some((kv, _)) = &mut v.files {
+            kv.compact()?;
+        }
+        step(0)
     }
 
     /// Whether a write failed, or they couldn't be opened. What is in memory
@@ -1243,6 +1268,33 @@ mod tests {
         std::fs::write(d.path().join(KEYS), keys).unwrap();
         drop(Vault::open(d.path()).unwrap());
         assert!(both(d.path()).1.unwrap() == right);
+    }
+
+    /// The disk is full while it starts anew. Nothing of the attempt stays,
+    /// and nobody takes half of it for all.
+    #[test]
+    fn half_an_attempt_is_never_used() {
+        for stops in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            three(d.path());
+            std::fs::write(d.path().join(FILE), b"whatever").unwrap();
+            broken::STEP.set(Some(0));
+            assert!(Vault::start_anew(d.path(), |_, _| vec![put("l/a", "a")]).is_err());
+            broken::STEP.set(None);
+            let names = std::fs::read_dir(d.path()).unwrap();
+            let names = names.map(|f| f.unwrap().file_name());
+            assert_eq!(names.collect::<Vec<_>>(), [DIR]);
+            if stops {
+                // As if it had stopped just there.
+                let half = d.path().join(HALF);
+                std::fs::create_dir(&half).unwrap();
+                std::fs::write(half.join("private.keys"), b"POOCHKY1").unwrap();
+                std::fs::rename(d.path().join(DIR), d.path().join("mine")).unwrap();
+                let v = Vault::open(d.path()).unwrap();
+                assert_eq!(all(&v), []);
+                assert!(!half.exists());
+            }
+        }
     }
 
     /// Everything that can happen to the two files, in any order, against a
