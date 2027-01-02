@@ -104,6 +104,29 @@ async fn what_joining_needs_goes_through_at_once() {
     relay.shutdown().await;
 }
 
+/// Nobody is thrown off for it, and nothing starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_address_disturbs_nobody_on_the_relay() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut relay = community().await;
+    let mut on_it = tokio::net::TcpStream::connect(relay.addr()).await.unwrap();
+    let ping = b"GET /ping HTTP/1.1\r\nHost: a\r\n\r\n";
+    let mut answer = [0; 512];
+    on_it.write_all(ping).await.unwrap();
+    assert!(on_it.read(&mut answer).await.unwrap() > 0);
+    let other = format!("http://localhost:{}", relay.addr().port());
+    relay.answer_to(std::slice::from_ref(&other)).unwrap();
+    // The same connection goes on.
+    on_it.write_all(ping).await.unwrap();
+    let n = tokio::time::timeout(WAIT, on_it.read(&mut answer)).await;
+    let n = n.unwrap().unwrap_or(0);
+    assert!(
+        answer[..n].starts_with(b"HTTP/1.1 200"),
+        "the relay hung up"
+    );
+    relay.shutdown().await;
+}
+
 /// The host's address changed: the same relay answers under the new one as
 /// well, and who was on it finds back by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -123,7 +146,7 @@ async fn a_relay_answers_to_a_new_address_without_stopping() {
     assert!(refused.is_err(), "it doesn't know that name yet");
     early.shutdown().await;
 
-    relay.answer_to(std::slice::from_ref(&other)).await.unwrap();
+    relay.answer_to(std::slice::from_ref(&other)).unwrap();
     let mut ann = at_other("ann").await.unwrap();
     tokio::time::timeout(WAIT, ann.online()).await.unwrap();
     // And the server came back to it.

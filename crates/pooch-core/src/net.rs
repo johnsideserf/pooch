@@ -1136,7 +1136,7 @@ pub async fn start_host(dir: &Path, opts: HostStart) -> Result<RunningHost, Core
                             .filter(|u| !now.case_is_backup(u))
                             .cloned()
                             .collect();
-                        if let Err(e) = relay.answer_to(&ours).await {
+                        if let Err(e) = relay.answer_to(&ours) {
                             eprintln!("pooch: {e}");
                         }
                         let dial = dial_of(local, &now, local_ip, ports);

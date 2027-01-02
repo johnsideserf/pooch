@@ -28,7 +28,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -322,9 +321,8 @@ impl AccessControl for Hook {
 // ---------------------------------------------------------------------------
 
 /// Takes connections on `listener` and passes them on to the relay on this
-/// computer's port `to` names at that moment. Dropping the future closes all
-/// of them.
-pub(crate) async fn serve(gate: Arc<Gate>, listener: TcpListener, to: Arc<AtomicU16>) {
+/// computer's `port`. Dropping the future closes all of them.
+pub(crate) async fn serve(gate: Arc<Gate>, listener: TcpListener, port: u16) {
     let places = Arc::new(Semaphore::new(CONNECTIONS));
     let mut open = JoinSet::new();
     loop {
@@ -340,7 +338,6 @@ pub(crate) async fn serve(gate: Arc<Gate>, listener: TcpListener, to: Arc<Atomic
                     continue;
                 };
                 let gate = gate.clone();
-                let port = to.load(Ordering::Relaxed);
                 open.spawn(async move {
                     pass(&gate, stream, port).await;
                     drop(place);
