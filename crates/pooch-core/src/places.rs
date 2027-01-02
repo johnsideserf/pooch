@@ -12,7 +12,7 @@
 //!   may come back, or still be right at home. At most [`MOST_EARLIER`].
 //! - **A place on trial**, from an invite link that somebody pasted who is
 //!   in already. Anybody can write such a link. So it is only ever tried
-//!   in turn with the known places ([`Calls`]), never instead of them, and it
+//!   in turn with the known places (`Calls`), never instead of them, and it
 //!   is gone as soon as the server says where it is.
 //!
 //! What a link or the server names is looked through first

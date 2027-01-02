@@ -78,6 +78,7 @@ impl Upnp {
             gateway: None,
             open: [None, None],
             at: None,
+            from: None,
             looks: 0,
             silent: 0,
             answered: false,
@@ -129,6 +130,8 @@ struct Keeper {
     open: [Option<u16>; 2],
     /// The router's public address.
     at: Option<Ipv4Addr>,
+    /// The address here that the ports were last opened for.
+    from: Option<IpAddr>,
     /// Since the ports were last asked for.
     looks: u32,
     silent: u32,
@@ -169,8 +172,11 @@ impl Keeper {
         self.silent = 0;
         self.looks += 1;
         let missing = self.open.iter().any(Option::is_none);
-        if missing || self.at != Some(at) || self.looks >= RENEW {
+        let from = self.gateway.as_ref().map(|g| self.here(g));
+        let moved = self.at != Some(at) || self.from != from;
+        if missing || moved || self.looks >= RENEW {
             self.looks = 0;
+            self.from = from;
             for which in [SERVER, RELAY] {
                 self.open[which] = self.opened(which).await;
             }

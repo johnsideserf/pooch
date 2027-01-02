@@ -357,7 +357,7 @@ const SLOW_ROUTER: Duration = Duration::from_secs(10);
 
 /// The router's two ports, kept open and looked at again and again until
 /// this is dropped or [closed](Router::close). UPnP first
-/// ([`crate::upnp`]). If that doesn't do, also NAT-PMP and PCP, which
+/// (`upnp.rs`). If that doesn't do, also NAT-PMP and PCP, which
 /// `portmapper` speaks.
 #[derive(Debug)]
 pub struct Router {
