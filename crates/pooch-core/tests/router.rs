@@ -174,6 +174,35 @@ async fn another_address_at_home_keeps_the_public_ports() {
     host.stop().await.unwrap();
 }
 
+/// As before, but the router lets nobody touch an entry of another address,
+/// not even the one this computer had. It is in the way until its time is
+/// over, and then friends find the ports they know again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_known_ports_come_back_when_a_strict_router_frees_them() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = community(data.path());
+    let r = FakeRouter::new([81, 2, 3, 4]).await;
+    r.now().only_for = Some("127.0.0.1".into());
+    let (lan, at) = watch::channel(HOME);
+    let host = start(&dir, &r, Some(at)).await;
+    let first = link(&host).await;
+    assert!(r.now().open.iter().all(|e| (1..=1200).contains(&e.lease)));
+    r.now().only_for = Some("127.0.0.2".into());
+    lan.send("127.0.0.2".parse().unwrap()).unwrap();
+    until("other ports meanwhile", || {
+        let now = host.reach.borrow().clone();
+        matches!(now.case, Case::Mapped { .. }) && now.invite_direct[0] != first.direct[0]
+    })
+    .await;
+    r.now().open.retain(|e| e.client == "127.0.0.2");
+    until("the known ports", || {
+        host.reach.borrow().invite_direct[0] == first.direct[0]
+    })
+    .await;
+    assert_eq!(link(&host).await.relays[0], first.relays[0]);
+    host.stop().await.unwrap();
+}
+
 /// It was switched off and on, and has forgotten everything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_router_that_started_anew_is_asked_again() {

@@ -19,7 +19,9 @@ use tokio::time::Instant;
 use crate::reach::StandIn;
 
 /// How long the router keeps a port open without hearing of us (seconds).
-const LEASE: u32 = 2 * 60 * 60;
+/// Short, because an entry for an address that this computer had is in our
+/// way until then, if the router lets nobody else remove it.
+const LEASE: u32 = 15 * 60;
 /// After this many looks both ports are asked for again, although the router
 /// seems to be the same: it may have started anew.
 const RENEW: u32 = 5;
@@ -35,7 +37,8 @@ const GIVE_BACK: Duration = Duration::from_secs(2);
 /// What is asked for.
 #[derive(Clone, Debug)]
 pub(crate) struct Wanted {
-    /// This computer's address on its network.
+    /// This computer's address on its network, if the way to the router
+    /// doesn't say another one.
     pub here: Ipv4Addr,
     /// The relay's port (TCP) and the server's (UDP), on this computer.
     pub ports: (u16, u16),
@@ -196,8 +199,9 @@ impl Keeper {
     async fn opened(&self, which: usize) -> Option<u16> {
         let gateway = self.gateway.as_ref()?;
         let (protocol, inside, before) = self.side(which);
-        // The one we have, the one of last time, or the same as here.
-        for public in [self.open[which], before, Some(inside)] {
+        // The one of last time, which people know, the one we have, or the
+        // same as here.
+        for public in [before, self.open[which], Some(inside)] {
             let Some(public) = public else { continue };
             match self.add(gateway, which, public, LEASE).await {
                 Ok(()) => return Some(public),
@@ -212,10 +216,19 @@ impl Keeper {
                 Err(_) => {}
             }
         }
-        let here = SocketAddr::new(self.wanted.here.into(), inside);
+        let here = SocketAddr::new(self.here(gateway), inside);
         let name = &self.wanted.name;
         let any = gateway.add_any_port(protocol, here, LEASE, name).await;
         any.ok().filter(|p| *p != 0)
+    }
+
+    /// The address that the router knows this computer by. With a VPN, or
+    /// with two networks at once, the system may prefer another one; and a
+    /// careful router opens ports only for whoever asks.
+    fn here(&self, gateway: &Gateway<Tokio>) -> IpAddr {
+        let way = crate::reach::route_to(gateway.addr);
+        way.filter(|_| self.stand_in.is_none())
+            .unwrap_or(self.wanted.here.into())
     }
 
     async fn add(
@@ -226,7 +239,7 @@ impl Keeper {
         lease: u32,
     ) -> Result<(), AddPortError> {
         let (protocol, inside, _) = self.side(which);
-        let here = SocketAddr::new(self.wanted.here.into(), inside);
+        let here = SocketAddr::new(self.here(gateway), inside);
         let name = &self.wanted.name;
         match gateway.add_port(protocol, public, here, lease, name).await {
             // (It knows no time limits. We give it back when we stop.)

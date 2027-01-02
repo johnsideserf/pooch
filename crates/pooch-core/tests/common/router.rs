@@ -32,6 +32,9 @@ pub struct State {
     pub refuses: bool,
     /// It knows no time limits.
     pub permanent_only: bool,
+    /// It lets a computer open and close only ports of its own, and this is
+    /// the one that asks.
+    pub only_for: Option<String>,
     /// Before each answer.
     pub slow: Duration,
 }
@@ -51,6 +54,7 @@ impl FakeRouter {
             silent: false,
             refuses: false,
             permanent_only: false,
+            only_for: None,
             slow: Duration::ZERO,
         }));
         let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -240,6 +244,9 @@ fn call(text: &str, s: &mut State) -> Result<(String, String), u16> {
             if s.refuses {
                 return Err(606);
             }
+            if s.only_for.as_ref().is_some_and(|a| *a != e.client) {
+                return Err(606);
+            }
             if s.permanent_only && e.lease != 0 {
                 return Err(725);
             }
@@ -253,6 +260,13 @@ fn call(text: &str, s: &mut State) -> Result<(String, String), u16> {
         }
         "DeletePortMapping" => {
             let (p, port) = (field("NewProtocol"), number("NewExternalPort")? as u16);
+            let of_others = |o: &Entry| {
+                let this = o.public == port && Some(&o.protocol) == p.as_ref();
+                this && s.only_for.as_ref().is_some_and(|a| *a != o.client)
+            };
+            if s.open.iter().any(of_others) {
+                return Err(606);
+            }
             let before = s.open.len();
             s.open
                 .retain(|o| o.public != port || Some(&o.protocol) != p.as_ref());

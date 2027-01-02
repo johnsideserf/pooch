@@ -312,7 +312,7 @@ pub fn has_route(servers: &[SocketAddr]) -> bool {
 }
 
 /// The address the system would use to reach `to`, if it knows a way.
-fn route_to(to: SocketAddr) -> Option<IpAddr> {
+pub(crate) fn route_to(to: SocketAddr) -> Option<IpAddr> {
     let any: IpAddr = match to {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
