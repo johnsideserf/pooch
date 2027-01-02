@@ -180,33 +180,6 @@ impl MembershipView {
         all.filter(falls).map(|(_, x)| x.id()).collect()
     }
 
-    /// Whether the owner's list of servers `e` could become void later, and
-    /// with it all that rests on it. It is void as a whole if anybody on it
-    /// was no member or had a rank. If that rests on an admin's word, it
-    /// turns with a ban of that admin as if from before, or a ban of whoever
-    /// banned them. So whoever becomes a server beside this one (`me`) has to
-    /// be in by the owner's word or a server's, and nobody else may have said
-    /// anything about them. (About `me` a server takes nobody else's.)
-    /// `false` for anything but a `server_list`.
-    pub fn list_can_fall(&self, e: &SignedEntry, me: Option<&IdentityId>) -> bool {
-        let f = e.entry();
-        let Ok(Body::ServerList(list)) = Body::decode(f.kind, &f.body) else {
-            return false;
-        };
-        let past = self.closure(&f.parents);
-        let facts = &self.resolution().facts;
-        let by_a_server = |n: usize| facts[n].as_ref().is_some_and(|f| f.let_in);
-        self.entries().iter().enumerate().any(|(n, x)| {
-            let about = self.checked_body(n).and_then(structural_target);
-            matches!(about, Some(TargetKey::Member(who))
-                if Some(&who) != me && list.servers.contains(&who))
-                && x.author_identity() != self.owner()
-                && !by_a_server(n)
-                && past.contains(n)
-                && self.can_count(n)
-        })
-    }
-
     /// What a recovery of `identity` has to cite: the last of everything of
     /// theirs, but for what `beside` has seen already. Nobody else's
     /// entries are among it.

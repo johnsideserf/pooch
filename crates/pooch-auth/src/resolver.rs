@@ -912,8 +912,8 @@ impl Conflicts {
     /// doesn't matter: that isn't known yet. (So one that is void, or becomes
     /// it later, ends this as well, also for a server on the list before it,
     /// which is in force then. An admin could ban that server or give it a
-    /// role. An honest server takes neither about itself, and no list that
-    /// could become void later.)
+    /// role. An honest server takes neither about itself, and no list but the
+    /// one with itself alone on it.)
     pub(crate) fn is_listed(
         &self,
         graph: &CausalGraph,

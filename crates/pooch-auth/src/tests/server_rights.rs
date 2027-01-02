@@ -2,8 +2,9 @@
 //! nobody but the owner may do about it (protocol-outline §5.4, rules 11 and
 //! 12). Whoever has taken a server over signs here as `server`.
 
+use super::before::Tally;
 use super::props::shuffled;
-use super::same::{Dice, cases, first_case, history_with_server};
+use super::same::{Dice, cases, compare, first_case, history_with_server};
 use super::servers::listing;
 use super::*;
 
@@ -460,6 +461,31 @@ fn a_return_counts_after_every_removal_too() {
     assert_eq!(agreed(&f.log).role(&dave.id), None);
 }
 
+/// Dave was banned twice at once, each ban was lifted by itself, and two
+/// people let him in who hadn't heard of each other. A late word that lifts
+/// the first ban once more puts him out: nobody who let him in had seen both
+/// bans. Whoever lets him in again on top of everything ends that.
+#[test]
+fn two_returns_that_each_know_one_ban() {
+    let mut f = founded();
+    let dave = f.log.identity(40, &[f.head]);
+    let on = f.log.add(&f.server, &dave, &[dave.id]);
+    let b1 = f.log.ban(&f.alice, &dave, &[on]);
+    let b2 = f.log.ban(&f.bob, &dave, &[on]);
+    let u1 = f.log.unban(&f.alice, &dave, &[b1]);
+    let u2 = f.log.unban(&f.bob, &dave, &[b2]);
+    f.log.add(&f.alice, &dave, &[u1]);
+    f.log.add(&f.bob, &dave, &[u2]);
+    assert!(agreed(&f.log).is_member(&dave.id));
+    f.log.unban(&f.alice, &dave, &[b1]);
+    compare(&f.log, 1, &mut Dice::new(1), &mut Tally::default());
+    assert!(!agreed(&f.log).is_member(&dave.id));
+    let all = f.log.view().heads();
+    f.log.add(&f.server, &dave, &all);
+    compare(&f.log, 2, &mut Dice::new(2), &mut Tally::default());
+    assert!(agreed(&f.log).is_member(&dave.id));
+}
+
 /// What one entry of Dave's has seen is the start for the next one in the
 /// same line: what came since still counts, for him and against him.
 #[test]
@@ -505,43 +531,6 @@ fn a_line_of_entries_hears_of_every_return_and_every_ban() {
     let back = f.log.add(&f.server, &dave, &[lifted]);
     let on = [first, vec![back]].concat();
     assert_eq!(says(&mut f, &dave, &on), Some(Verdict::Valid));
-}
-
-/// Whether a list can become void later: if an admin let somebody on it in,
-/// or said anything else about them that the list has seen. Not for the
-/// server that asks: it takes nobody else's word about itself, and if it was
-/// let in by an admin before it was a server, no list could ever name it.
-#[test]
-fn a_list_can_fall_if_an_admin_had_a_say() {
-    let mut f = founded();
-    let [by_server, by_owner, by_admin, back] =
-        [40, 41, 42, 43].map(|n| f.log.identity(n, &[f.head]));
-    let mut on = f.log.add(&f.server, &by_server, &[by_server.id]);
-    on = f.log.add(&f.owner, &by_owner, &[on, by_owner.id]);
-    on = f.log.add(&f.bob, &by_admin, &[on, by_admin.id]);
-    on = f.log.add(&f.server, &back, &[on, back.id]);
-    let seen = on;
-    on = f.log.ban(&f.bob, &back, &[on]);
-    on = f.log.unban(&f.owner, &back, &[on]);
-    on = f.log.add(&f.server, &back, &[on]);
-    let mut can_fall = |who: &[&Who], on, me: Option<&Who>| {
-        let mut servers: Vec<IdentityId> = who.iter().map(|w| w.id).collect();
-        servers.push(f.server.id);
-        servers.sort();
-        let id = f
-            .log
-            .write(&f.owner, Body::ServerList(ServerList { servers }), &[on]);
-        let view = f.log.view();
-        let e = view.entries().iter().find(|e| e.id() == id).unwrap();
-        view.list_can_fall(e, me.map(|w| &w.id))
-    };
-    assert!(!can_fall(&[], on, None));
-    assert!(!can_fall(&[&by_server, &by_owner], on, None));
-    assert!(can_fall(&[&by_server, &by_admin], on, None));
-    assert!(can_fall(&[&back], on, None));
-    assert!(!can_fall(&[&back], seen, None), "it hasn't seen the ban");
-    assert!(!can_fall(&[&by_admin], on, Some(&by_admin)));
-    assert!(can_fall(&[&by_admin, &back], on, Some(&by_admin)));
 }
 
 /// What the outline says about an old word that arrives late. Alice meant
