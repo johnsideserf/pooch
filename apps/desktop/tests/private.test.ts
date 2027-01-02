@@ -310,4 +310,8 @@ it('with the switch off nothing of this is there', async () => {
   await t.app.send(t.cid, dm.id, 'as always');
   await t.screen.findByText('as always');
   expect(t.screen.queryByTitle('Sent')).toBeNull();
+  // The dialog for a new one is as it was, for screen readers too.
+  t.app.show({ kind: 'new-dm' });
+  const box = await t.screen.findByRole('dialog', { name: 'Message someone' });
+  expect(t.within(box).getAllByRole('status')).toHaveLength(1);
 });

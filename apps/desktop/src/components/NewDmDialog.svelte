@@ -66,10 +66,12 @@
       {/each}
     </ul>
     <PickedWarning {cid} picked={chosen} />
-    <div role="status">
-      {#if tooMany}<p class="hint about">A group can have at most 10 people, you included.</p>
-      {:else if along}<p class="hint about">{along}</p>{/if}
-    </div>
+    {#if app.privately}
+      <div role="status">
+        {#if tooMany}<p class="hint about">A group can have at most 10 people, you included.</p>
+        {:else if along}<p class="hint about">{along}</p>{/if}
+      </div>
+    {/if}
     <div class="row">
       <button type="submit" class="btn primary" disabled={!chosen.length || busy || tooMany}>
         {chosen.length > 1 ? 'Start group message' : 'Start message'}
