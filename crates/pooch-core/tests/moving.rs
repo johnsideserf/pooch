@@ -254,10 +254,22 @@ async fn an_agent_gets_the_new_address_with_the_same_command() {
     host.stop().await.unwrap();
 }
 
+/// What a [`forwarder`] passes on once a connection is open.
+#[derive(Clone, Copy)]
+enum Passes {
+    /// Nothing more.
+    Nothing,
+    /// From the member everything, and from the server what is small. So the
+    /// connection stays up, and the server's answer never comes. (Without
+    /// the packets that come along with its repeated answer, all would be
+    /// silent, and the connection would end by itself.)
+    Small,
+}
+
 /// Passes on what comes, in both directions, as long as it belongs to the
 /// opening of a connection (QUIC's long headers). So the server proves its
-/// key through it, and then nothing more arrives.
-async fn forwarder(to: std::net::SocketAddr) -> std::net::SocketAddr {
+/// key through it. Then it depends.
+async fn forwarder(to: std::net::SocketAddr, then: Passes) -> std::net::SocketAddr {
     let here = tokio::net::UdpSocket::bind("127.0.0.8:0").await.unwrap();
     let there = tokio::net::UdpSocket::bind("127.0.0.8:0").await.unwrap();
     let at = here.local_addr().unwrap();
@@ -268,12 +280,13 @@ async fn forwarder(to: std::net::SocketAddr) -> std::net::SocketAddr {
             tokio::select! {
                 Ok((n, who)) = here.recv_from(&mut a) => {
                     from = Some(who);
-                    if a[0] & 0x80 != 0 {
+                    if a[0] & 0x80 != 0 || matches!(then, Passes::Small) {
                         let _ = there.send_to(&a[..n], to).await;
                     }
                 }
                 Ok((n, _)) = there.recv_from(&mut b) => {
-                    if let (Some(who), true) = (from, b[0] & 0x80 != 0) {
+                    let small = matches!(then, Passes::Small) && n <= 230;
+                    if let (Some(who), true) = (from, b[0] & 0x80 != 0 || small) {
                         let _ = here.send_to(&b[..n], who).await;
                     }
                 }
@@ -283,8 +296,8 @@ async fn forwarder(to: std::net::SocketAddr) -> std::net::SocketAddr {
     at
 }
 
-/// Two false links that kept a member out for good, also after a start: one
-/// with a relay that can't be read, and one to a [`forwarder`].
+/// False links that kept a member out for good, some also after a start: one
+/// with a relay that can't be read, and two to a [`forwarder`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_false_link_keeps_a_member_out() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -299,12 +312,15 @@ async fn no_false_link_keeps_a_member_out() {
     s.close().await;
     let good = read_config(&dir).unwrap();
     let port = good.server.direct[0].parse().unwrap();
-    let middle = forwarder(port).await;
+    let middle = forwarder(port, Passes::Nothing).await;
+    let small = forwarder(port, Passes::Small).await;
     let none: Vec<String> = Vec::new();
     for (relays, direct) in [
         (vec!["x".to_string()], "127.0.0.9:9".parse().unwrap()),
+        (none.clone(), small),
         (none, middle),
     ] {
+        let began = std::time::Instant::now();
         let mut i = Invite::from_link(&host.link).unwrap();
         for t in &mut i.transports {
             if let TransportDial::Iroh(d) = t {
@@ -323,6 +339,12 @@ async fn no_false_link_keeps_a_member_out() {
         .unwrap();
         s.close().await;
         assert_eq!(read_config(&dir).unwrap().server, good.server);
+        // (Or this forwarder held nothing up, and the test shows nothing.)
+        let took = began.elapsed();
+        assert!(
+            direct != small || took > Duration::from_secs(25),
+            "{took:?}"
+        );
     }
     host.stop().await.unwrap();
 }

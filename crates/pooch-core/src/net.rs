@@ -142,6 +142,7 @@ impl Session {
     /// Opens a profile, connects to the server and signs in.
     pub async fn open(dir: &Path, limit: Duration) -> Result<Session, CoreError> {
         let mut s = Session::start(dir).await?;
+        s.hurry();
         let _ = tokio::time::timeout(ONLINE_WAIT, s.net.online()).await;
         s.wait(limit, "the community to let you in", |c| {
             matches!(c.auth(), AuthState::Ready | AuthState::Refused { .. })
@@ -173,6 +174,12 @@ impl Session {
         let local = net.local_peer();
         let core = MemberCore::new(profile, store, local, server, key, false)?;
         Ok(Session::from_parts(core, net))
+    }
+
+    /// For a command that is over soon: the first call goes to the server's
+    /// earlier addresses too ([`crate::places`]).
+    pub fn hurry(&mut self) {
+        self.core.call_everywhere();
     }
 
     /// Opens a profile without connecting, for as long as it is open:

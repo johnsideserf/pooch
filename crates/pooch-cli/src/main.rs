@@ -845,7 +845,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Failure> {
         community: cli.community,
         verbose: cli.verbose,
     };
-    let client = pooch_client::Client::open(Some(&ctx.data))?;
+    let client = pooch_client::Client::open(Some(&ctx.data))?.for_a_command();
     let r = run_command(ctx, client.clone(), cli.cmd).await;
     // A command that failed halfway still hangs up properly, or the next
     // one can't connect for a moment.

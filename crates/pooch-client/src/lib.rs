@@ -124,6 +124,8 @@ pub struct Client {
     source: DataDirSource,
     /// One clone per community it opened whose connection isn't closed yet.
     running: Arc<()>,
+    /// See [`Client::for_a_command`].
+    hurry: bool,
 }
 
 /// Between looks for joins that are over ([`forget_old_joins`]).
@@ -172,7 +174,16 @@ impl Client {
             data,
             source,
             running: Arc::new(()),
+            hurry: false,
         })
+    }
+
+    /// For commands that are over soon: they look for the community at its
+    /// earlier addresses at once ([`Session::hurry`]).
+    #[must_use]
+    pub fn for_a_command(mut self) -> Client {
+        self.hurry = true;
+        self
     }
 
     /// Waits up to `limit` until every community opened with this client
@@ -592,6 +603,9 @@ enum At {
 impl Community {
     fn spawn(mut s: Session, info: CommunityInfo, client: Client) -> Community {
         s.core.enable_events();
+        if client.hurry {
+            s.hurry();
+        }
         let (events, first) = broadcast::channel(EVENT_BUFFER);
         let (jobs, mut rx) = mpsc::channel::<Job>(64);
         let visible = s.core.channels().iter().map(|c| c.id).collect();

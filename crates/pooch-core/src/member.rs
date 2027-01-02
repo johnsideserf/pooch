@@ -15,7 +15,7 @@ use pooch_crypto::{PublicKey, SigningKey};
 use pooch_invite::{Invite, JoinTranscript, join_proof};
 use pooch_log::{ChannelView, CommunityStore, EntryStatus, Invalid, LogStatus};
 use pooch_sync::{NodeConfig, SyncNode};
-use pooch_transport::{DialInfo, MAX_FRAME, PeerId, TransportEvent};
+use pooch_transport::{DialInfo, GoneReason, MAX_FRAME, PeerId, TransportEvent};
 use pooch_wire::body::IdentityGenesis;
 use pooch_wire::body::{
     AgentCap, AgentCaps, AgentCert, Body, ChannelScope, DeviceChange, Message, Scope, TaskSet,
@@ -48,6 +48,8 @@ const RECONNECT_EVERY: u64 = 40;
 pub(crate) const MAX_UNCONFIRMED: usize = 20;
 /// Ticks [`MemberCore::check_again`] gives its one attempt (10 s).
 const ONE_TRY: u64 = 200;
+/// How long hanging up may take.
+const HANG_UP: u64 = 20;
 
 /// How an [`Enroll`] signs in.
 #[derive(Debug)]
@@ -561,6 +563,13 @@ pub struct MemberCore {
     last_dial: Option<u64>,
     /// Which of the server's addresses are called next.
     calls: Calls,
+    /// While a connection is up: the tick since which we wait for the
+    /// server's answer.
+    up: Option<u64>,
+    /// The server sent its addresses on this connection, of use or not.
+    heard: bool,
+    /// We hung up at that tick, and haven't heard yet that it is done.
+    hanging_up: Option<u64>,
     invite: Option<Result<String, CoreError>>,
     connect_count: u64,
     /// Presence messages the server hasn't answered yet
@@ -708,6 +717,9 @@ impl MemberCore {
             files,
             files_due: false,
             calls: Calls::new(&profile.config),
+            up: None,
+            heard: false,
+            hanging_up: None,
             files_error: None,
             profile,
             node,
@@ -853,6 +865,41 @@ impl MemberCore {
         }
     }
 
+    /// For a command that is over soon: every call goes to the earlier
+    /// addresses too, because there may be no second one.
+    pub(crate) fn call_everywhere(&mut self) {
+        self.calls.everywhere();
+    }
+
+    /// Ends the connection, or the call for one. The next call waits until
+    /// that is done, or the two could be mistaken for each other.
+    fn hang_up(&mut self) {
+        self.out.push_back(Out::Disconnect(self.server.peer));
+        if self.up.take().is_some() {
+            self.hanging_up = Some(self.tick);
+        }
+        self.calls.over();
+    }
+
+    /// A connection is up and the server's answer doesn't come: whoever
+    /// passes our packets on may hold it back ([`Calls::patience`]). With a
+    /// place on trial, the word on where the server is counts as the answer,
+    /// because only that ends the trial.
+    fn give_up_waiting(&mut self) {
+        let waits = match self.auth {
+            AuthState::Authenticating => true,
+            AuthState::Ready => !self.heard && self.profile.config.on_trial.is_some(),
+            _ => false,
+        };
+        if let Some(since) = self.up
+            && waits
+            && self.tick >= since + self.calls.patience()
+        {
+            self.calls.stalled();
+            self.hang_up();
+        }
+    }
+
     /// Comes back to this community with a new invite after a removal
     /// (spike 10), as the same person: same keys, history and name, and an
     /// ordinary member. See [`MemberCore::rejoin_result`].
@@ -883,6 +930,7 @@ impl MemberCore {
                 self.put_on_trial(Place::of(dial))?;
             }
         }
+        self.hang_up();
         self.rejoin = Some(invite);
         self.rejoined = None;
         self.auth = AuthState::Offline;
@@ -913,8 +961,14 @@ impl MemberCore {
                 "Ask the host for a new link, in a way that you know is really them.",
             ));
         }
-        if self.auth == AuthState::Ready {
+        let on_trial = self.profile.config.on_trial.is_some();
+        if self.auth == AuthState::Ready && (self.heard || !on_trial) {
             return Ok(());
+        }
+        if self.up.is_some() {
+            // Somebody is there, and it isn't sure yet that it's the server.
+            self.hang_up();
+            self.auth = AuthState::Offline;
         }
         self.put_on_trial(Place::of(dial))
     }
@@ -938,6 +992,7 @@ impl MemberCore {
             && let Some(e) = self.ended()
         {
             self.auth = ended_state(e);
+            self.hang_up();
         }
     }
 
@@ -967,6 +1022,7 @@ impl MemberCore {
         let entries = mine.iter().map(|e| e.bytes().to_vec()).collect();
         self.appealed = true;
         self.auth = AuthState::Authenticating;
+        self.up = Some(self.tick);
         self.node.peer_gone(self.server.peer);
         self.out.push_back(Out::Send {
             to: self.server.peer,
@@ -1580,6 +1636,8 @@ impl Core for MemberCore {
     fn handle(&mut self, ev: TransportEvent) {
         match ev {
             TransportEvent::PeerUp { peer, .. } if peer == self.server.peer => {
+                self.up = Some(self.tick);
+                self.heard = false;
                 if self.auth != AuthState::Ready {
                     self.auth = AuthState::Authenticating;
                 }
@@ -1715,6 +1773,7 @@ impl Core for MemberCore {
                         Ok(Control::Addresses { relays, direct })
                             if self.auth == AuthState::Ready =>
                         {
+                            self.heard = true;
                             let place = Place::named(&relays, &direct);
                             if let Some(news) = self.profile.config.server_is_at(place) {
                                 self.calls.told();
@@ -1732,6 +1791,7 @@ impl Core for MemberCore {
             }
             TransportEvent::PeerGone { peer, reason } if peer == self.server.peer => {
                 self.calls.gone();
+                (self.up, self.hanging_up) = (None, None);
                 if !matches!(self.auth, AuthState::Refused { .. }) {
                     self.auth = AuthState::Offline;
                 }
@@ -1760,6 +1820,15 @@ impl Core for MemberCore {
         if let Err(e) = self.run_replacement(self.tick) {
             self.files_error = Some(e);
         }
+        self.give_up_waiting();
+        // (It is done at once. This is for the case that nobody says so.)
+        if let Some(since) = self.hanging_up {
+            if self.tick < since + HANG_UP {
+                return;
+            }
+            let (peer, reason) = (self.server.peer, GoneReason::Closed);
+            self.handle(TransportEvent::PeerGone { peer, reason });
+        }
         // Out of the community: one attempt when asked, never a loop.
         if self.auth == AuthState::Offline
             && self.rejoin.is_none()
@@ -1776,7 +1845,9 @@ impl Core for MemberCore {
             .is_none_or(|t| self.tick >= t + RECONNECT_EVERY);
         if self.auth == AuthState::Offline && due {
             self.last_dial = Some(self.tick);
-            let turn = self.calls.next(&self.profile.config, self.tick);
+            // (Out of the community and only asking: one call.)
+            let asks_once = self.ended().is_some() && self.rejoin.is_none();
+            let turn = self.calls.next(&self.profile.config, self.tick, asks_once);
             if matches!(turn, Turn::Trial(_)) && !self.profile.config.trial_called {
                 self.profile.config.trial_called = true;
                 self.save_or_report();

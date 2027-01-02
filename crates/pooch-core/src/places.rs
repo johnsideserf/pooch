@@ -173,14 +173,19 @@ impl ProfileConfig {
                 joined(&p.direct, [].iter()),
                 n,
             ),
-            (Turn::Known(n) | Turn::Trial(n), _) => {
-                let more: &[Place] = if n == 0 { &[] } else { &self.earlier };
+            (Turn::Known(n, true) | Turn::Trial(n), _) => {
+                let more = &self.earlier;
                 (
                     joined(&self.server.relays, more.iter().flat_map(|p| &p.relays)),
                     joined(&self.server.direct, more.iter().flat_map(|p| &p.direct)),
                     n,
                 )
             }
+            (Turn::Known(n, false), _) => (
+                joined(&self.server.relays, [].iter()),
+                joined(&self.server.direct, [].iter()),
+                n,
+            ),
         };
         let relay = (!relays.is_empty()).then(|| relays[n as usize % relays.len()].clone());
         let direct = direct.iter().filter_map(|a| a.parse::<SocketAddr>().ok());
@@ -200,9 +205,9 @@ impl ProfileConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Turn {
     /// The known ones. First the current place alone: whoever has an earlier
-    /// address now needn't hear of us while that works. Then all of them
-    /// together, with another relay each time.
-    Known(u32),
+    /// address now needn't hear of us while that works. Then (`true`) all of
+    /// them together, with another relay each time.
+    Known(u32, bool),
     /// The place on trial.
     Trial(u32),
 }
@@ -210,6 +215,17 @@ pub(crate) enum Turn {
 /// A call that nobody hears of again is over after this many ticks. (The
 /// transport itself gives up after 10 s.)
 const LOST: u64 = 300;
+
+/// How long a connection may be up without the server's answer: 30 s, as the
+/// server itself gives a member to sign in.
+///
+/// Nothing smaller counts as a sign of life. Whoever passes packets on can
+/// pass the small ones, and hold the connection up with them for ever. But
+/// an honest server may be busy or far away, so each call of the same kind
+/// that ends like this gets twice the time of the one before, up to
+/// 4 minutes.
+const ANSWER: u64 = 600;
+const MOST_DOUBLED: u32 = 3;
 
 /// Whose turn it is. A place on trial and the known ones take turns, whatever
 /// becomes of a call: it may fail, be given up for the next one, end without
@@ -227,6 +243,11 @@ pub(crate) struct Calls {
     out: Option<(Turn, u64)>,
     /// The server said on this connection where it is.
     told: bool,
+    /// How many connections came up and were given up without an answer.
+    known_stalls: u32,
+    trial_stalls: u32,
+    /// The earlier addresses are called from the first call on.
+    everywhere: bool,
 }
 
 impl Calls {
@@ -238,18 +259,27 @@ impl Calls {
         }
     }
 
+    /// For a command that is over soon: there may be no second call.
+    pub(crate) fn everywhere(&mut self) {
+        self.everywhere = true;
+    }
+
     /// Who is to be called now. The same again until that call is over.
-    pub(crate) fn next(&mut self, cfg: &ProfileConfig, tick: u64) -> Turn {
+    /// `only_known`: this is the only call, so it goes where the server is
+    /// known to be.
+    pub(crate) fn next(&mut self, cfg: &ProfileConfig, tick: u64, only_known: bool) -> Turn {
         if self.out.is_some_and(|(_, since)| tick >= since + LOST) {
             self.over();
         }
         if let Some((turn, _)) = self.out {
             return turn;
         }
-        let turn = if cfg.on_trial.is_some() && !self.last_was_trial {
+        let turn = if cfg.on_trial.is_some() && !self.last_was_trial && !only_known {
             Turn::Trial(self.trial)
         } else {
-            Turn::Known(self.known)
+            // (With a place on trial every other call is lost already.)
+            let all = self.everywhere || cfg.on_trial.is_some();
+            Turn::Known(self.known, all || self.known > 0)
         };
         self.out = Some((turn, tick));
         turn
@@ -262,9 +292,27 @@ impl Calls {
         };
         self.last_was_trial = matches!(turn, Turn::Trial(_));
         match turn {
-            Turn::Known(n) => self.known = n.wrapping_add(1),
+            Turn::Known(n, _) => self.known = n.wrapping_add(1),
             Turn::Trial(n) => self.trial = n.wrapping_add(1),
         }
+    }
+
+    /// How long the connection of this call may be up without an answer.
+    pub(crate) fn patience(&self) -> u64 {
+        let stalls = match self.out {
+            Some((Turn::Trial(_), _)) => self.trial_stalls,
+            _ => self.known_stalls,
+        };
+        ANSWER << stalls.min(MOST_DOUBLED)
+    }
+
+    /// This connection is given up because no answer came.
+    pub(crate) fn stalled(&mut self) {
+        let stalls = match self.out {
+            Some((Turn::Trial(_), _)) => &mut self.trial_stalls,
+            _ => &mut self.known_stalls,
+        };
+        *stalls = stalls.saturating_add(1);
     }
 
     /// The server said where it is ([`ProfileConfig::server_is_at`]).
@@ -275,7 +323,10 @@ impl Calls {
     /// The connection, or the call for one, has ended.
     pub(crate) fn gone(&mut self) {
         if std::mem::take(&mut self.told) {
-            *self = Calls::default();
+            *self = Calls {
+                everywhere: self.everywhere,
+                ..Calls::default()
+            };
         } else {
             self.over();
         }
@@ -335,8 +386,8 @@ mod tests {
             "nothing new to write down"
         );
         assert_eq!(c.server_is_at(at(2)), Some(true));
-        assert_eq!(tried(&c, Turn::Known(0)), only(&at(2)));
-        let (relay, direct) = tried(&c, Turn::Known(1));
+        assert_eq!(tried(&c, Turn::Known(0, false)), only(&at(2)));
+        let (relay, direct) = tried(&c, Turn::Known(1, true));
         assert_eq!(relay, at(1).relays[0]);
         assert_eq!(direct, [at(2).direct, at(1).direct].concat());
         // Back to where it was: no copy is kept of the current one.
@@ -394,13 +445,17 @@ mod tests {
         assert_eq!(c.server, good.server);
         let mut calls = Calls::new(&c);
         for n in 0..3 {
-            let turn = calls.next(&c, 0);
+            let turn = calls.next(&c, 0, false);
             assert_eq!(turn, Turn::Trial(n));
             assert_eq!(tried(&c, turn), only(&at(66)));
             calls.over();
-            let turn = calls.next(&c, 0);
-            assert_eq!(turn, Turn::Known(n), "the known one has every other turn");
-            assert_eq!(calls.next(&c, 1), turn, "until it is over");
+            let turn = calls.next(&c, 0, false);
+            assert_eq!(
+                turn,
+                Turn::Known(n, true),
+                "the known ones have every other turn"
+            );
+            assert_eq!(calls.next(&c, 1, false), turn, "until it is over");
             calls.over();
         }
         assert_eq!(c.server_is_at(at(1)), Some(true), "to be saved");
