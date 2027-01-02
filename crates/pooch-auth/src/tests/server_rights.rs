@@ -443,21 +443,68 @@ fn a_return_counts_after_every_ban_that_was_lifted() {
     assert_eq!(agreed(&f.log).role(&dave.id), Some(Role::Member));
 }
 
-/// The same with a removal that whoever lifted the ban had seen.
+/// The same with a removal that whoever lifted the ban had seen. Dave was
+/// banned and removed at the same time, and came back after the ban alone.
+/// The removal beats that, and a second unban doesn't change it.
 #[test]
 fn a_return_counts_after_every_removal_too() {
     let mut f = founded();
     let dave = f.log.identity(40, &[f.head]);
-    let first = f.log.ban(&f.alice, &dave, &[dave.id]);
-    let lifted = f.log.unban(&f.alice, &dave, &[first]);
-    let back = f.log.add(&f.server, &dave, &[lifted]);
-    // Another return, from the same time, and that one is taken back.
-    let other = f.log.add(&f.bob, &dave, &[lifted]);
-    let gone = f.log.remove(&f.bob, &dave, &[other]);
-    let again = f.log.ban(&f.bob, &dave, &[gone]);
-    f.log.unban(&f.bob, &dave, &[again]);
+    let on = f.log.add(&f.server, &dave, &[dave.id]);
+    let ban = f.log.ban(&f.alice, &dave, &[on]);
+    let gone = f.log.remove(&f.bob, &dave, &[on]);
+    let lifted = f.log.unban(&f.alice, &dave, &[ban]);
+    f.log.add(&f.server, &dave, &[lifted]);
     assert_eq!(agreed(&f.log).role(&dave.id), None);
-    assert!(f.log.view().is_effective(&back));
+    f.log.unban(&f.bob, &dave, &[ban, gone]);
+    assert_eq!(agreed(&f.log).role(&dave.id), None);
+}
+
+/// What one entry of Dave's has seen is the start for the next one in the
+/// same line: what came since still counts, for him and against him.
+#[test]
+fn a_line_of_entries_hears_of_every_return_and_every_ban() {
+    let profile = || {
+        Body::ProfileSet(ProfileSet {
+            name: "Dave".into(),
+            avatar: None,
+        })
+    };
+    let says = |f: &mut Founded, dave: &Who, on: &[EntryId]| {
+        let id = f.log.write(dave, profile(), on);
+        agreed(&f.log);
+        f.log.view().verdict(&id)
+    };
+    let out = Some(Verdict::Invalid(Reason::AuthorNotMember));
+
+    // He is back, and then banned and forgiven once more. A role from beside
+    // the second ban doesn't let him in.
+    let mut f = founded();
+    let dave = f.log.identity(40, &[f.head]);
+    let ban = f.log.ban(&f.alice, &dave, &[dave.id]);
+    let lifted = f.log.unban(&f.alice, &dave, &[ban]);
+    let back = f.log.add(&f.server, &dave, &[lifted]);
+    let other = f.log.unban(&f.bob, &dave, &[ban]);
+    assert_eq!(says(&mut f, &dave, &[back, other]), Some(Verdict::Valid));
+    let first = f.log.view().heads();
+    let role = f.log.role(&f.bob, &dave, Role::Mod, &[back]);
+    let second = f.log.ban(&f.alice, &dave, &[back]);
+    let again = f.log.unban(&f.alice, &dave, &[second]);
+    let on = [first, vec![role, again]].concat();
+    assert_eq!(says(&mut f, &dave, &on), out);
+
+    // What lets him in is no return at first, and then there is one.
+    let mut f = founded();
+    let dave = f.log.identity(40, &[f.head]);
+    let ban = f.log.ban(&f.alice, &dave, &[dave.id]);
+    let lifted = f.log.unban(&f.alice, &dave, &[ban]);
+    let other = f.log.unban(&f.bob, &dave, &[ban]);
+    let old = f.log.add(&f.server, &dave, &[dave.id]);
+    assert_eq!(says(&mut f, &dave, &[old, other]), out);
+    let first = f.log.view().heads();
+    let back = f.log.add(&f.server, &dave, &[lifted]);
+    let on = [first, vec![back]].concat();
+    assert_eq!(says(&mut f, &dave, &on), Some(Verdict::Valid));
 }
 
 /// Whether a list can become void later: if an admin let somebody on it in,
