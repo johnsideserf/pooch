@@ -393,13 +393,20 @@ fn a_long_letter_with_a_damaged_piece_is_counted() {
 /// everybody hands over again what was lost with a damaged file.
 #[test]
 fn a_flood_from_one_device_has_a_name() {
-    for damaged in [false, true] {
+    for (damaged, older) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         if damaged {
             std::fs::write(dir.path().join(shelf::FILE), b"whatever").unwrap();
         }
         let [bob, carl] = [2, 3].map(|n| PublicKey([n; 32]));
         let mut d = a_desk(dir.path(), &[bob, carl]);
+        if older {
+            // It is from before it gave this receipt.
+            let receipts = vec![[7; 64]];
+            d.handle(who(bob), MailMsg::Check { receipts }).unwrap();
+            d.drain().unwrap();
+        }
+        let damaged = damaged || older;
         d.limits.points = 20;
         for n in 0..15 {
             give_piece(&mut d, carl, bob, n, SIZES[0]);
