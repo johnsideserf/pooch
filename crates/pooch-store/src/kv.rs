@@ -24,7 +24,10 @@
 //! several times the live data; then the live map is written to a new
 //! file by replacing it (temporary file, `fsync`,
 //! rename, directory `fsync`), so a crash leaves either the old file or
-//! the new one.
+//! the new one. That can take several records, which are only together what
+//! was live. So the first one says how long the file was then (a `put` with
+//! an empty key, which nobody else uses or sees): a file that stops being
+//! good before that wasn't interrupted, it is damaged.
 //!
 //! **Privacy.** The file holds secrets (MLS private keys, epoch secrets),
 //! so it is created owner-only (`0600` on Unix) and made so again on open
@@ -299,7 +302,16 @@ pub fn salvage(data: &[u8]) -> (BTreeMap<Vec<u8>, Value>, Vec<(Vec<u8>, Value)>)
             None => at += bad_record(&data[at..]).unwrap_or(1),
         }
     }
+    map.remove(ANEW);
     (map, over)
+}
+
+/// The name of what says how long the file was when it was written anew.
+const ANEW: &[u8] = b"";
+
+fn written_anew(len: usize) -> Result<Vec<u8>, &'static str> {
+    let len = (len as u64).to_le_bytes();
+    encode_record(&[KvOp::Put(ANEW.to_vec(), len[..].into())])
 }
 
 fn size(k: &[u8], v: &[u8]) -> u64 {
@@ -386,6 +398,7 @@ impl KvStore {
             // One record after the other: the file can be several times as
             // long as what is live.
             let mut records = 0;
+            let mut anew = 0;
             let mut stop = None;
             let mut end = End::Whole;
             let mut from = BufReader::new(&mut file);
@@ -394,7 +407,14 @@ impl KvStore {
                     .map_err(|e| StoreError::io(path, "read", e))?;
                 match next {
                     Ok((ops, size)) => {
-                        apply(&mut map, ops);
+                        if let [KvOp::Put(k, v)] = &ops[..]
+                            && k == ANEW
+                            && records == 0
+                        {
+                            anew = <[u8; 8]>::try_from(&v[..]).map_or(0, u64::from_le_bytes);
+                        } else {
+                            apply(&mut map, ops);
+                        }
                         kept += (RECORD_HEADER + size) as u64;
                         most = most.max(RECORD_HEADER + size);
                         records += 1;
@@ -408,6 +428,10 @@ impl KvStore {
                         break;
                     }
                 }
+            }
+            if kept < anew {
+                end = End::Damaged;
+                stop = stop.or(Some("a part is missing"));
             }
             accept(&map, end)?;
             if let Some(reason) = stop {
@@ -554,6 +578,9 @@ impl KvStore {
         let map = &self.map;
         replace(&self.path, Privacy::OwnerOnly, |file| {
             file.write_all(MAGIC)?;
+            let first = written_anew(0).map_err(std::io::Error::other)?;
+            file.write_all(&first)?;
+            written += first.len();
             let mut flush = |chunk: &mut Vec<KvOp>| {
                 if !chunk.is_empty() {
                     let record = encode_record(chunk).map_err(std::io::Error::other)?;
@@ -575,7 +602,10 @@ impl KvStore {
                 chunk_len += op_len(&op);
                 chunk.push(op);
             }
-            flush(&mut chunk)
+            flush(&mut chunk)?;
+            let first = written_anew(written).map_err(std::io::Error::other)?;
+            file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+            file.write_all(&first)
         })?;
         self.most = most;
         // From here on `self.file` is the old one, which has no name.
@@ -713,6 +743,70 @@ mod tests {
             assert_eq!(repair.dropped_bytes, (whole.len() - good) as u64);
             assert_eq!(std::fs::metadata(&p).unwrap().len(), good as u64);
         }
+    }
+
+    /// A file that was just written anew is whole or damaged, never
+    /// interrupted: it took the place of the old one when all of it was
+    /// there. That holds for every byte and every cut, also between two
+    /// records.
+    #[test]
+    fn a_file_written_anew_was_never_interrupted() {
+        let (_d, p) = scratch();
+        let (mut kv, _) = KvStore::open(&p).unwrap();
+        kv.in_pieces_of(40);
+        kv.commit(vec![
+            put("a", "1"),
+            put("b", &"2".repeat(50)),
+            put("c", "3"),
+        ])
+        .unwrap();
+        kv.compact().unwrap();
+        let anew = kv.file_len() as usize;
+        kv.commit(vec![put("d", "4")]).unwrap();
+        assert_eq!(kv.map().len(), 4);
+        drop(kv);
+        let whole = std::fs::read(&p).unwrap();
+        let ask = |bytes: &[u8]| {
+            std::fs::write(&p, bytes).unwrap();
+            let mut said = None;
+            let no = KvStore::open_if(&p, |map, end| {
+                said = Some((map.len(), end));
+                Err(StoreError::NotAPoochLog(p.clone()))
+            });
+            assert!(no.is_err());
+            said.unwrap()
+        };
+        assert_eq!(ask(&whole), (4, End::Whole));
+        assert_eq!(ask(&whole[..anew]), (3, End::Whole));
+        // (Where it says how long it is, a cut looks like one in a new file:
+        // then there is nothing in front of it.)
+        for cut in 9..anew {
+            let (n, end) = ask(&whole[..cut]);
+            assert!(
+                end == End::Damaged || (end, n) == (End::Interrupted, 0),
+                "{cut}"
+            );
+        }
+        for at in 8..anew {
+            let mut bad = whole[..anew].to_vec();
+            bad[at] ^= 0x10;
+            let (n, end) = ask(&bad);
+            assert!(
+                end == End::Damaged || (end, n) == (End::Interrupted, 0),
+                "{at}"
+            );
+        }
+        for cut in anew + 1..whole.len() {
+            assert_eq!(ask(&whole[..cut]), (3, End::Interrupted), "{cut}");
+        }
+        // What is only for the file itself is nobody else's business.
+        std::fs::write(&p, &whole).unwrap();
+        let (kv, repair) = KvStore::open(&p).unwrap();
+        assert!(repair.is_none());
+        let names: Vec<_> = kv.map().keys().cloned().collect();
+        assert_eq!(names, [b"a", b"b", b"c", b"d"]);
+        let (all, _) = salvage(&whole);
+        assert_eq!(all.into_keys().collect::<Vec<_>>(), names);
     }
 
     /// Whoever asks first can leave a file as it is, and is told whether
